@@ -14,7 +14,7 @@ Code, Cursor, and compatible clients:
 
 ```bash
 npx skills@1 add \
-  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.1/skills/xprobe-perf-profiling \
+  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.2/skills/xprobe-perf-profiling \
   --global
 ```
 
