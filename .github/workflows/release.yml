@@ -171,11 +171,24 @@ jobs:
           # PyPI names X.Y.Z-dev.N as X.Y.Z.devN.
           version=${GITHUB_REF_NAME#v}
           version=${version/-dev./.dev}
+          # The simple index is cached for minutes after an upload; the
+          # per-version JSON is fresh on its first request.
           for attempt in $(seq 1 30); do
-            if python -m pip download --quiet --no-deps --only-binary :all: \
-                --dest public "xprobe==${version}"; then
+            if curl -fsSL -o release.json "https://pypi.org/pypi/xprobe/${version}/json?attempt=${attempt}"; then
               break
             fi
-            sleep 20
+            sleep 10
           done
-          PYTHON=python tests/install/test_wheel.sh public/xprobe-"${version}"-*.whl
+          read -r url digest < <(python - <<'PY'
+          import json
+          files = json.load(open("release.json"))["urls"]
+          wheel, = [f for f in files if f["packagetype"] == "bdist_wheel"]
+          print(wheel["url"], wheel["digests"]["sha256"])
+          PY
+          )
+          mkdir -p public
+          curl -fsSL -o "public/${url##*/}" "$url"
+          # PyPI serves the wheel this run built.
+          echo "${digest}  public/${url##*/}" | sha256sum -c -
+          echo "${digest}  dist/${url##*/}" | sha256sum -c -
+          PYTHON=python tests/install/test_wheel.sh "public/${url##*/}"
