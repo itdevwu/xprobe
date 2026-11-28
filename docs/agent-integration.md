@@ -10,7 +10,7 @@ The Skill follows the open Agent Skills format and works with Codex, Claude Code
 
 ```bash
 npx skills@1 add \
-  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.2/skills/xprobe-perf-profiling \
+  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.3/skills/xprobe-perf-profiling \
   --global
 ```
 

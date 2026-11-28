@@ -21,7 +21,7 @@ Install to `~/.local` without Python or root:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL \
-  https://raw.githubusercontent.com/itdevwu/xprobe/v0.7.0-dev.2/install.sh | sh
+  https://raw.githubusercontent.com/itdevwu/xprobe/v0.7.0-dev.3/install.sh | sh
 ```
 
 The script downloads the release tarball and `.sha256`, verifies the digest, and installs:
@@ -38,14 +38,14 @@ Add `~/.local/bin` to `PATH` if needed. To install elsewhere, download and pass 
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSLO \
-  https://raw.githubusercontent.com/itdevwu/xprobe/v0.7.0-dev.2/install.sh
+  https://raw.githubusercontent.com/itdevwu/xprobe/v0.7.0-dev.3/install.sh
 sh install.sh --prefix /opt/xprobe
 ```
 
 ### Verify checksum, SBOM, and attestation
 
 ```bash
-version=0.7.0-dev.2
+version=0.7.0-dev.3
 base=https://github.com/itdevwu/xprobe/releases/download/v$version
 archive=xprobe-$version-linux-x86_64.tar.gz
 
@@ -84,7 +84,7 @@ Install the `xprobe-perf-profiling` Skill for Claude Code, Codex, Cursor, and co
 
 ```bash
 npx skills@1 add \
-  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.2/skills/xprobe-perf-profiling \
+  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.3/skills/xprobe-perf-profiling \
   --global
 ```
 
@@ -92,7 +92,7 @@ For non-interactive installs:
 
 ```bash
 npx --yes skills@1 add \
-  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.2/skills/xprobe-perf-profiling \
+  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.3/skills/xprobe-perf-profiling \
   --agent codex --global --copy --yes
 ```
 
