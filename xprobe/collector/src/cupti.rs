@@ -1073,7 +1073,9 @@ fn decode_record(
             stream_id: optional_unknown(read_u32(record, 28)).map(u64::from),
             correlation_id: optional_nonzero(read_u32(record, 32)),
             runtime_correlation_id: optional_nonzero(read_u32(record, 68)),
-            callback_domain: optional_nonzero(read_u32(record, 36)).filter(|_| !start_unknown),
+            // On GPU activity the field only marks activity running at STOP.
+            callback_domain: optional_nonzero(read_u32(record, 36))
+                .filter(|_| !matches!(kind, 3..=8)),
             callback_id: optional_nonzero(read_u32(record, 40)),
             kernel_name: is_kernel.then(|| name.to_owned()),
             kernel_name_mangled: None,

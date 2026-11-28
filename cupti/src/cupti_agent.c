@@ -1299,15 +1299,37 @@ static void CUPTIAPI activity_buffer_requested(uint8_t **buffer, size_t *size,
     atomic_fetch_add_explicit(&requested_buffers, 1U, memory_order_relaxed);
 }
 
-/* A raw activity timestamp of zero is an unknown start; see
- * XPROBE_CUPTI_RECORD_START_UNKNOWN. */
-static void mark_unknown_start(struct xprobe_cupti_record *record,
-                               uint64_t raw_timestamp)
+/* Mark the start record of an activity still running at STOP; see
+ * XPROBE_CUPTI_RECORD_START_UNKNOWN. A raw start of zero is unknown. */
+static void mark_running_start(struct xprobe_cupti_record *record,
+                               uint64_t raw_timestamp, int running)
 {
     if (raw_timestamp == 0U) {
         record->timestamp_ns = 0U;
         record->callback_domain = XPROBE_CUPTI_RECORD_START_UNKNOWN;
+    } else if (running != 0) {
+        record->callback_domain = XPROBE_CUPTI_RECORD_RUNNING_AT_STOP;
     }
+}
+
+/* The start CUPTI gave for an activity still running at STOP, or 0 when it
+ * is not a plausible CLOCK_MONOTONIC time. CUPTI can hand over an in-flight
+ * record whose start was never converted by the timestamp callback. */
+static uint64_t running_start(uint64_t raw_start)
+{
+    uint64_t start;
+    uint64_t now_ns;
+
+    if (raw_start == 0U ||
+        monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY) {
+        return 0U;
+    }
+    start = normalize_activity_timestamp(raw_start);
+    if (start > now_ns + XPROBE_CUPTI_CLOCK_MARGIN_NS ||
+        start + XPROBE_CUPTI_CLOCK_MARGIN_NS < capture_start_timestamp_ns) {
+        return 0U;
+    }
+    return raw_start;
 }
 
 static void enqueue_kernel_record(uint32_t device_id, uint32_t context_id,
@@ -1315,12 +1337,12 @@ static void enqueue_kernel_record(uint32_t device_id, uint32_t context_id,
                                   int32_t grid_x, int32_t grid_y, int32_t grid_z,
                                   int32_t block_x, int32_t block_y, int32_t block_z,
                                   const char *name, uint32_t kind,
-                                  uint64_t timestamp_ns)
+                                  uint64_t timestamp_ns, int running)
 {
     struct xprobe_cupti_record record;
 
     initialize_record(&record, kind, normalize_activity_timestamp(timestamp_ns));
-    mark_unknown_start(&record, timestamp_ns);
+    mark_running_start(&record, timestamp_ns, running);
     record.device_id = device_id;
     record.context_id = context_id;
     record.stream_id = stream_id;
@@ -1428,7 +1450,10 @@ static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
             (kernel)->correlationId, (kernel)->gridX, (kernel)->gridY,             \
             (kernel)->gridZ, (kernel)->blockX, (kernel)->blockY,                   \
             (kernel)->blockZ, (kernel)->name, XPROBE_CUPTI_GPU_KERNEL_START,       \
-            (kernel)->start);                                                       \
+            xprobe_in_capture == XPROBE_ACTIVITY_RUNNING                           \
+                ? running_start((kernel)->start)                                   \
+                : (kernel)->start,                                                 \
+            xprobe_in_capture == XPROBE_ACTIVITY_RUNNING);                         \
         if (xprobe_in_capture == XPROBE_ACTIVITY_RUNNING) {                         \
             return;                                                                \
         }                                                                          \
@@ -1437,7 +1462,7 @@ static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
             (kernel)->correlationId, (kernel)->gridX, (kernel)->gridY,             \
             (kernel)->gridZ, (kernel)->blockX, (kernel)->blockY,                   \
             (kernel)->blockZ, (kernel)->name, XPROBE_CUPTI_GPU_KERNEL_END,         \
-            (kernel)->end);                                                         \
+            (kernel)->end, 0);                                                      \
     } while (0)
 
 static void enqueue_kernel_activity(const CUpti_Activity *activity)
@@ -1488,12 +1513,12 @@ struct xprobe_memcpy_activity {
 };
 
 static void enqueue_memcpy_record(const struct xprobe_memcpy_activity *memcpy_record,
-                                  uint32_t kind, uint64_t timestamp_ns)
+                                  uint32_t kind, uint64_t timestamp_ns, int running)
 {
     struct xprobe_cupti_record record;
 
     initialize_record(&record, kind, normalize_activity_timestamp(timestamp_ns));
-    mark_unknown_start(&record, timestamp_ns);
+    mark_running_start(&record, timestamp_ns, running);
     record.device_id = memcpy_record->device_id;
     record.context_id = memcpy_record->context_id;
     record.stream_id = memcpy_record->stream_id;
@@ -1527,21 +1552,24 @@ static void handle_memcpy_activity(const struct xprobe_memcpy_activity *memcpy_r
                            memcpy_record->bytes);
         return;
     }
-    enqueue_memcpy_record(memcpy_record, XPROBE_CUPTI_GPU_MEMCPY_START,
-                          memcpy_record->start);
-    if (in_capture != XPROBE_ACTIVITY_RUNNING) {
-        enqueue_memcpy_record(memcpy_record, XPROBE_CUPTI_GPU_MEMCPY_END,
-                              memcpy_record->end);
+    if (in_capture == XPROBE_ACTIVITY_RUNNING) {
+        enqueue_memcpy_record(memcpy_record, XPROBE_CUPTI_GPU_MEMCPY_START,
+                              running_start(memcpy_record->start), 1);
+        return;
     }
+    enqueue_memcpy_record(memcpy_record, XPROBE_CUPTI_GPU_MEMCPY_START,
+                          memcpy_record->start, 0);
+    enqueue_memcpy_record(memcpy_record, XPROBE_CUPTI_GPU_MEMCPY_END,
+                          memcpy_record->end, 0);
 }
 
 static void enqueue_memset_record(const CUpti_ActivityMemset4 *memset_record,
-                                  uint32_t kind, uint64_t timestamp_ns)
+                                  uint32_t kind, uint64_t timestamp_ns, int running)
 {
     struct xprobe_cupti_record record;
 
     initialize_record(&record, kind, normalize_activity_timestamp(timestamp_ns));
-    mark_unknown_start(&record, timestamp_ns);
+    mark_running_start(&record, timestamp_ns, running);
     record.device_id = memset_record->deviceId;
     record.context_id = memset_record->contextId;
     record.stream_id = memset_record->streamId;
@@ -1632,12 +1660,15 @@ static void CUPTIAPI activity_buffer_completed(CUcontext context, uint32_t strea
                     memset_record->bytes);
                 continue;
             }
-            enqueue_memset_record(memset_record, XPROBE_CUPTI_GPU_MEMSET_START,
-                                  memset_record->start);
-            if (in_capture != XPROBE_ACTIVITY_RUNNING) {
-                enqueue_memset_record(memset_record, XPROBE_CUPTI_GPU_MEMSET_END,
-                                      memset_record->end);
+            if (in_capture == XPROBE_ACTIVITY_RUNNING) {
+                enqueue_memset_record(memset_record, XPROBE_CUPTI_GPU_MEMSET_START,
+                                      running_start(memset_record->start), 1);
+                continue;
             }
+            enqueue_memset_record(memset_record, XPROBE_CUPTI_GPU_MEMSET_START,
+                                  memset_record->start, 0);
+            enqueue_memset_record(memset_record, XPROBE_CUPTI_GPU_MEMSET_END,
+                                  memset_record->end, 0);
         } else {
             atomic_fetch_add_explicit(&unknown_records, 1U, memory_order_relaxed);
         }
@@ -1822,7 +1853,9 @@ static int activity_timestamps_are_host_monotonic(
                      record->kind == XPROBE_CUPTI_GPU_MEMCPY_END ||
                      record->kind == XPROBE_CUPTI_GPU_MEMSET_END;
 
-        if (is_start == 0 && is_end == 0) {
+        /* Activity running at STOP has no end, and its start was checked
+         * when it was recorded; it says nothing about the clock. */
+        if ((is_start == 0 && is_end == 0) || record->callback_domain != 0U) {
             continue;
         }
         /* An activity running at ARM keeps its earlier start, so a start is

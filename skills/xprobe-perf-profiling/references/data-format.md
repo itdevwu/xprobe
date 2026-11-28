@@ -90,7 +90,7 @@ Use it instead of rewriting interval-union math by hand:
 
 ```bash
 # Single trace: per-GPU busy/idle/compute/comm/transfer, kernels, memcpy bandwidth, stream gaps
-scripts/analyze_trace.py trace.jsonl --comm-kernel '^nccl|custom_allreduce'
+scripts/analyze_trace.py trace.jsonl --comm-kernel 'nccl|custom_allreduce'
 
 # Vertical slice around the largest GPU idle gap + concurrent Python stacks
 scripts/analyze_trace.py trace.jsonl --slice-gap 1 --window-ms 2 --python-samples py.jsonl
@@ -103,7 +103,7 @@ scripts/analyze_trace.py trace.jsonl --around 1000000:2000000 --python-samples p
 scripts/analyze_trace.py rank0.jsonl rank1.jsonl rank2.jsonl rank3.jsonl
 ```
 
-Key output fields: `devices[]` (`uuid`, `span`, `busy_ns`, `idle_ns`, `compute_ns`, `communication_ns`, `communication_only_ns`, `transfer_ns`, `top_idle_gaps`, `top_compute_gaps`), `kernels.by_name[]` (with `selector_hint` and `launch_variants`), `memcpy` (`bandwidth_gbps`), `streams[].top_gaps`, `gpu.top_idle_gaps`, `slice` (with `python`), `warnings` (`WALL_CLOCK_DRIFT`, `GPU_ACTIVITY_COVERAGE_UNKNOWN`, `CAPTURE_INCOMPLETE`). Multi-trace mode adds `devices[].shares` and `spread` (`compute_share`, `most_compute`, `most_communication_only`, `most_idle`). Note `--comm-kernel` defaults to `^nccl`; override it for custom collectives (vLLM, TRT-LLM, FlashInfer, NVSHMEM/DeepEP).
+Key output fields: `devices[]` (`uuid`, `span`, `busy_ns`, `idle_ns`, `compute_ns`, `communication_ns`, `communication_only_ns`, `transfer_ns`, `top_idle_gaps`, `top_compute_gaps`), `kernels.by_name[]` (with `selector_hint` and `launch_variants`), `memcpy` (`bandwidth_gbps`), `streams[].top_gaps`, `gpu.top_idle_gaps`, `slice` (with `python`), `warnings` (`WALL_CLOCK_DRIFT`, `GPU_ACTIVITY_COVERAGE_UNKNOWN`, `CAPTURE_INCOMPLETE`). Multi-trace mode adds `devices[].shares` and `spread` (`compute_share`, `most_compute`, `most_communication_only`, `most_idle`). `--comm-kernel` defaults to `nccl`, unanchored so it matches mangled names such as `_Z40ncclDevKernel_AllReduce...`; extend it for custom collectives (vLLM, TRT-LLM, FlashInfer, NVSHMEM/DeepEP).
 
 ## One-off script recipes & RSI loops
 

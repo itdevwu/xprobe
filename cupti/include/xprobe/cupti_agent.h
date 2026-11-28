@@ -135,9 +135,13 @@ struct xprobe_cupti_output_header {
 enum { XPROBE_CUPTI_MAX_DEVICES = 64 };
 
 /* callback_domain of a GPU activity start record whose activity was still
- * running at STOP and for which CUPTI reported no start time: timestamp_ns is
- * 0, and the reader places it no earlier than its stream's previous end. */
-enum { XPROBE_CUPTI_RECORD_START_UNKNOWN = 1 };
+ * running at STOP. With START_UNKNOWN, CUPTI gave no usable start time:
+ * timestamp_ns is 0, and the reader places it no earlier than its stream's
+ * previous end. With RUNNING_AT_STOP, timestamp_ns is the start CUPTI gave. */
+enum {
+    XPROBE_CUPTI_RECORD_START_UNKNOWN = 1,
+    XPROBE_CUPTI_RECORD_RUNNING_AT_STOP = 2
+};
 
 /* With XPROBE_CUPTI_FEATURE_DEVICE_TABLE, the header is followed by this
  * table and `device_count` entries, then the records. */

@@ -105,7 +105,7 @@ def activity_key(kind: str, event: dict) -> tuple:
 
 # Communication kernels are recognized by name; a heuristic that holds for
 # NCCL builds and can be overridden with --comm-kernel.
-DEFAULT_COMM_KERNEL = r"^nccl"
+DEFAULT_COMM_KERNEL = r"nccl"
 
 
 def pair_activities(events: list[dict]) -> tuple[list[dict], int, int]:
@@ -1116,7 +1116,7 @@ def main() -> None:
     parser.add_argument("trace", type=pathlib.Path, nargs="+",
                         help="Event JSONL artifacts; several compare per-GPU budgets across processes")
     parser.add_argument("--comm-kernel", default=DEFAULT_COMM_KERNEL, metavar="REGEX",
-                        help="kernel names counted as communication (default: ^nccl)")
+                        help="kernel names counted as communication (default: nccl, which also matches mangled names)")
     parser.add_argument("--top-gaps", type=positive, default=5,
                         help="idle gaps to rank per device and per stream")
     parser.add_argument("--measurement", type=pathlib.Path,

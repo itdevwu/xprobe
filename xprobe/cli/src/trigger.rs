@@ -5,7 +5,7 @@
 //! fire stays here, on the same span rules `measure` uses, so the hot path is
 //! unchanged and every trigger rule is deterministic Rust.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -45,6 +45,34 @@ struct Pending {
     kept: Vec<Event>,
 }
 
+/// Spans over the retained records at the last evaluation.
+#[derive(Default)]
+struct CurrentSpans {
+    spans: u64,
+    over_threshold: u64,
+    longest: Option<MatchedEventPair>,
+    /// Latency by the sequence numbers of each span's two events.
+    latency: BTreeMap<(u64, u64), u64>,
+}
+
+impl CurrentSpans {
+    fn record(&mut self, span: &spans::Span<'_>, threshold_ns: u64) {
+        self.spans += 1;
+        if span.latency_ns >= threshold_ns {
+            self.over_threshold += 1;
+        }
+        if self
+            .longest
+            .as_ref()
+            .is_none_or(|longest| span.latency_ns > longest.latency_ns)
+        {
+            self.longest = Some(pair(span));
+        }
+        self.latency
+            .insert((span.start.sequence, span.end.sequence), span.latency_ns);
+    }
+}
+
 /// What became of a closed window once the capture stopped.
 enum Cut {
     Written(Box<CutWindow>),
@@ -75,7 +103,11 @@ pub(crate) struct TriggerEngine {
     trimmed_through_ns: Option<u64>,
     last_batch_min_ns: Option<u64>,
     last_dropped: u64,
-    observation: TriggerObservation,
+    /// Spans whose records left retention; their counts are final.
+    settled: TriggerObservation,
+    /// Spans over the retained records as of the last evaluation, recomputed
+    /// each time so late records revise them.
+    current: CurrentSpans,
     pending: Option<Pending>,
     /// Windows whose post-roll has arrived. They are cut only after the
     /// capture stopped, once late records and losses are known.
@@ -105,11 +137,12 @@ impl TriggerEngine {
             trimmed_through_ns: None,
             last_batch_min_ns: None,
             last_dropped: 0,
-            observation: TriggerObservation {
+            settled: TriggerObservation {
                 spans: 0,
                 over_threshold: 0,
                 longest: None,
             },
+            current: CurrentSpans::default(),
             pending: None,
             closed: Vec::new(),
             cooldown_until_ns: 0,
@@ -191,6 +224,7 @@ impl TriggerEngine {
             .take_while(|event| event.timestamp_ns < protected_from)
             .count();
         let removed = self.retained.drain(..removable).collect::<Vec<_>>();
+        self.settle_spans(&removed);
         for window in self.closed.iter_mut().filter(|window| !window.lost) {
             window.kept.extend(
                 removed
@@ -215,6 +249,84 @@ impl TriggerEngine {
         self.seen.retain(|(start, _)| *start >= oldest);
     }
 
+    /// Move spans that touch `removed` records from the current spans to the
+    /// settled counts, before those records leave retention.
+    fn settle_spans(&mut self, removed: &[Event]) {
+        let gone = removed
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<BTreeSet<_>>();
+        let leaving = self
+            .current
+            .latency
+            .iter()
+            .filter(|((start, end), _)| gone.contains(start) || gone.contains(end))
+            .map(|(key, latency)| (*key, *latency))
+            .collect::<Vec<_>>();
+        for (key, latency) in leaving {
+            self.current.latency.remove(&key);
+            self.current.spans -= 1;
+            self.settled.spans += 1;
+            if latency >= self.condition.threshold_ns {
+                self.current.over_threshold -= 1;
+                self.settled.over_threshold += 1;
+            }
+            if self
+                .current
+                .longest
+                .as_ref()
+                .is_some_and(|longest| (longest.start.sequence, longest.end.sequence) == key)
+            {
+                let longest = self.current.longest.take().expect("checked above");
+                if self
+                    .settled
+                    .longest
+                    .as_ref()
+                    .is_none_or(|settled| longest.latency_ns > settled.latency_ns)
+                {
+                    self.settled.longest = Some(longest);
+                }
+            }
+        }
+    }
+
+    /// Recheck open and closed windows against the spans now seen: a window
+    /// whose firing span no longer crosses the threshold is revoked at once
+    /// and its slot freed, so the capture keeps waiting for a real one.
+    fn revoke_stale_windows(&mut self) {
+        let oldest = self
+            .retained
+            .iter()
+            .map(|event| event.sequence)
+            .min()
+            .unwrap_or(u64::MAX);
+        let threshold = self.condition.threshold_ns;
+        let current = &self.current.latency;
+        // Only a span whose records are still retained can be rechecked.
+        let stale = |window: &Pending| {
+            let key = (window.fired.start.sequence, window.fired.end.sequence);
+            key.0 >= oldest
+                && key.1 >= oldest
+                && current.get(&key).is_none_or(|latency| *latency < threshold)
+        };
+        let before = self.closed.len();
+        self.closed.retain(|window| !stale(window));
+        let mut revoked = before - self.closed.len();
+        if self.pending.as_ref().is_some_and(stale) {
+            self.pending = None;
+            revoked += 1;
+        }
+        if revoked != 0 {
+            self.revoked_windows += u32::try_from(revoked).unwrap_or(u32::MAX);
+            self.cooldown_until_ns = self
+                .closed
+                .iter()
+                .map(|window| window.end_ns)
+                .max()
+                .unwrap_or(0);
+        }
+    }
+
     /// Evaluate spans not seen before and arm a window on the first one
     /// that crosses the threshold.
     ///
@@ -230,7 +342,7 @@ impl TriggerEngine {
             condition,
             retained,
             seen,
-            observation,
+            current,
             pending,
             closed,
             cooldown_until_ns,
@@ -240,22 +352,16 @@ impl TriggerEngine {
         } = self;
         let mut found = trigger_spans(condition, retained)?;
         found.sort_by_key(|span| (span.start.timestamp_ns, span.end.timestamp_ns));
+        *current = CurrentSpans::default();
+        for span in &found {
+            current.record(span, condition.threshold_ns);
+        }
         for span in found {
-            if !seen.insert((span.start.sequence, span.end.sequence)) {
-                continue;
-            }
-            observation.spans += 1;
-            if observation
-                .longest
-                .as_ref()
-                .is_none_or(|longest| span.latency_ns > longest.latency_ns)
+            if span.latency_ns < condition.threshold_ns
+                || !seen.insert((span.start.sequence, span.end.sequence))
             {
-                observation.longest = Some(pair(&span));
-            }
-            if span.latency_ns < condition.threshold_ns {
                 continue;
             }
-            observation.over_threshold += 1;
             // A span that began before ARM has no captured pre-roll.
             let before_arm = span.start.clock_domain != ClockDomain::Cupti
                 && span.start.timestamp_ns < *armed_ns;
@@ -275,6 +381,7 @@ impl TriggerEngine {
                 });
             }
         }
+        self.revoke_stale_windows();
         Ok(())
     }
 
@@ -384,8 +491,18 @@ impl TriggerEngine {
         self.revoked_windows
     }
 
+    /// Spans seen so far, as the latest records describe them.
     pub(crate) fn observation(&self) -> TriggerObservation {
-        self.observation.clone()
+        let longest = [self.settled.longest.as_ref(), self.current.longest.as_ref()]
+            .into_iter()
+            .flatten()
+            .max_by_key(|span| span.latency_ns)
+            .cloned();
+        TriggerObservation {
+            spans: self.settled.spans + self.current.spans,
+            over_threshold: self.settled.over_threshold + self.current.over_threshold,
+            longest,
+        }
     }
 }
 
@@ -1083,6 +1200,50 @@ mod tests {
         late.ingest(kernel(10 * MS, 11 * MS, 4), 0, 1);
         assert_eq!(late.finish(u64::MAX).len(), 0);
         assert_eq!(late.lost_windows(), 1);
+    }
+
+    #[test]
+    fn a_window_revoked_while_watching_frees_its_slot() {
+        let mut engine = TriggerEngine::new(condition(TriggerKind::Gap, 10, 1), 100, 0);
+        engine.ingest(
+            [kernel(0, MS, 0), kernel(20 * MS, 21 * MS, 2)].concat(),
+            0,
+            0,
+        );
+        engine.evaluate(Instant::now()).unwrap();
+        close(&mut engine);
+        assert!(engine.done());
+        assert_eq!(engine.observation().longest.unwrap().latency_ns, 19 * MS);
+        // A late kernel from 9 to 12 ms splits the 19 ms gap.
+        engine.ingest(kernel(9 * MS, 12 * MS, 4), 0, 0);
+        engine.evaluate(Instant::now()).unwrap();
+        assert_eq!(engine.revoked_windows(), 1);
+        assert!(!engine.done(), "the slot is free to wait for a real gap");
+        // The observation describes the records as they now stand.
+        let observation = engine.observation();
+        assert_eq!(observation.over_threshold, 0);
+        assert_eq!(observation.longest.unwrap().latency_ns, 8 * MS);
+        // A later real gap fires the window again.
+        engine.ingest(kernel(40 * MS, 41 * MS, 6), 0, 0);
+        engine.evaluate(Instant::now()).unwrap();
+        close(&mut engine);
+        assert!(engine.done());
+        let windows = engine.finish(u64::MAX);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].fired.start.timestamp_ns, 21 * MS);
+    }
+
+    #[test]
+    fn settled_spans_keep_counting_after_their_records_leave() {
+        // Room for four records; each kernel adds two.
+        let mut engine = TriggerEngine::new(condition(TriggerKind::Gap, 100, 1), 4, 0);
+        for (index, start) in [0, 20, 40, 60].into_iter().enumerate() {
+            engine.ingest(kernel(start * MS, start * MS + MS, index as u64 * 2), 0, 0);
+            engine.evaluate(Instant::now()).unwrap();
+        }
+        let observation = engine.observation();
+        assert_eq!(observation.spans, 3);
+        assert_eq!(observation.longest.unwrap().latency_ns, 19 * MS);
     }
 
     #[test]

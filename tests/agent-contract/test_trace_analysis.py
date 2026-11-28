@@ -220,7 +220,7 @@ def check_rank_comparison(script: pathlib.Path) -> None:
             for item in [
                 *pair(1, "kernel", 0, compute_end, stream_id=7, correlation_id=1, kernel_name="gemm"),
                 *pair(3, "kernel", compute_end, 100, stream_id=8, correlation_id=2,
-                      kernel_name="ncclDevKernel_AllReduce_Sum_f32_RING_LL"),
+                      kernel_name="_Z40ncclDevKernel_AllReduce_Sum_bf16_RING_LLP24ncclDevKernelArgsStorage"),
             ]
         ]
         manifest = {
