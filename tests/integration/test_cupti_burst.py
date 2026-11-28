@@ -40,6 +40,8 @@ def main() -> None:
         report = {
             "expected": expected,
             "matched": matched,
+            "status": result["status"],
+            "samples": result["measurement"]["samples"],
             "dropped": result["collection"]["dropped_events"],
             "verdict": result["quality"]["verdict"],
         }

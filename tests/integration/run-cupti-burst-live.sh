@@ -42,7 +42,7 @@ set +e
 /workspace/target/debug/xprobe measure --pid "${target}" --cupti-socket "${socket}" \
   --from 'cuda:kernel_start:name~xprobe_burst_kernel' \
   --to 'cuda:kernel_end:name~xprobe_burst_kernel' \
-  --match exact --duration-ms 4000 --timeout-ms 30000 \
+  --match exact --samples "$((per_stream * 4))" --timeout-ms 30000 \
   --max-events $((expected * 2 + 1000)) \
   --events-out "${output}/burst-events.jsonl" >"${output}/burst-measure.json" &
 measurement=$!

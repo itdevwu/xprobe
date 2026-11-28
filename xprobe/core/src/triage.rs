@@ -71,12 +71,14 @@ fn device_activity<'a>(
     let groups = evidence.gpu_activity?;
     if evidence.cuda_devices.is_empty() {
         // Without UUIDs only a single visible GPU is unambiguous.
-        return (evidence.gpu_devices.len() == 1).then(|| groups.iter().collect());
+        return (evidence.gpu_devices.len() == 1 && !groups.is_empty())
+            .then(|| groups.iter().collect());
     }
+    // NVML lists physical GPUs; a MIG instance belongs to its GPU.
     let ordinals = evidence
         .cuda_devices
         .iter()
-        .filter(|cuda| cuda.uuid == device.uuid)
+        .filter(|cuda| cuda.gpu_uuid.as_ref().unwrap_or(&cuda.uuid) == &device.uuid)
         .map(|cuda| cuda.device_id)
         .collect::<Vec<_>>();
     let on_device = groups
@@ -695,6 +697,7 @@ mod tests {
         let mapping = [CudaDevice {
             device_id: 0,
             uuid: "GPU-mine".to_owned(),
+            gpu_uuid: None,
         }];
         let evidence = TriageEvidence {
             target: &target,

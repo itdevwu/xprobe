@@ -84,9 +84,16 @@ ring-records feature flag, which lets the offset plus count exceed capacity.
 
 Capture ABI v4 starts with an 88-byte header and zero or more 200-byte records.
 With the device-table feature flag, the header is followed by a device count,
-an entry size, and one 32-byte entry per CUDA ordinal holding its UUID, read
-from the target's loaded driver; results and manifests report it as
-`cuda_devices`, so a process-local `device_id` maps to a physical GPU.
+an entry size, and one 48-byte entry per CUDA ordinal holding its UUID, and
+for a MIG instance a flag and its physical GPU's UUID, read from the target's
+loaded driver outside CUDA initialization and every Agent lock; results and
+manifests report it as `cuda_devices`, so a process-local `device_id` maps to
+a physical GPU. The Agent's own driver calls are never recorded. A kernel,
+copy, or memset still running at STOP keeps a start record, so its stream and
+device stay busy through the end of the capture instead of looking idle.
+CUPTI usually reports no start time for it; the record is then flagged, and
+the CLI places it at its stream's previous end, the earliest it can have
+started, with the `start_unknown` event attribute.
 The header reports capture state and stop reason, configured capacity, observed
 and retained counts, Agent and CUPTI drops, unknown activity, record sizes, and
 feature flags. It also reports the payload record offset so the caller can

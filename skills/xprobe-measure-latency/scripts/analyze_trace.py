@@ -14,6 +14,7 @@ ranks that overlap in time are compared, not shown to cause each other.
 import argparse
 import collections
 import datetime
+import hashlib
 import json
 import math
 import pathlib
@@ -145,6 +146,9 @@ def pair_activities(events: list[dict]) -> tuple[list[dict], int, int]:
             {
                 "kind": kind,
                 "name": activity_name(kind, cuda),
+                # The paired records themselves, so edge handling never
+                # confuses two activities that share a timestamp.
+                "events": (id(start), id(event)),
                 "pid": start.get("pid"),
                 "clock_domain": start["clock_domain"],
                 "device_id": cuda.get("device_id"),
@@ -162,13 +166,13 @@ def pair_activities(events: list[dict]) -> tuple[list[dict], int, int]:
     return intervals, unmatched_starts, unmatched_ends
 
 
-def boundary_intervals(events: list[dict], intervals: list[dict]) -> list[dict]:
+def boundary_intervals(
+    events: list[dict], intervals: list[dict], window: tuple[int, int] | None = None
+) -> list[dict]:
     """Activity the capture saw only one boundary of, stretched to the edge
-    of the capture: it ran before the first event or past the last one."""
-    paired = collections.Counter()
-    for interval in intervals:
-        paired[(interval["pid"], interval["device_id"], interval["start_ns"], "start")] += 1
-        paired[(interval["pid"], interval["device_id"], interval["end_ns"], "end")] += 1
+    of the capture: the manifest's window on the host clock, else the first or
+    last event of its clock domain."""
+    paired = {identity for interval in intervals for identity in interval["events"]}
     clocks = collections.defaultdict(list)
     for event in events:
         clocks[event.get("clock_domain")].append(event["timestamp_ns"])
@@ -176,15 +180,13 @@ def boundary_intervals(events: list[dict], intervals: list[dict]) -> list[dict]:
     partial = []
     for event in events:
         activity = ACTIVITY_TYPES.get(event.get("event_type"))
-        if activity is None:
+        if activity is None or id(event) in paired:
             continue
         kind, boundary = activity
         cuda = event.get("cuda") or {}
-        key = (event.get("pid"), cuda.get("device_id"), event["timestamp_ns"], boundary)
-        if paired[key]:
-            paired[key] -= 1
-            continue
         first, last = edges[event.get("clock_domain")]
+        if window is not None and event.get("clock_domain") in HOST_CLOCKS:
+            first, last = min(first, window[0]), max(last, window[1])
         start, end = (event["timestamp_ns"], last) if boundary == "start" else (first, event["timestamp_ns"])
         partial.append(
             {
@@ -193,6 +195,8 @@ def boundary_intervals(events: list[dict], intervals: list[dict]) -> list[dict]:
                 "pid": event.get("pid"),
                 "clock_domain": event.get("clock_domain"),
                 "device_id": cuda.get("device_id"),
+                "context_id": cuda.get("context_id"),
+                "stream_id": cuda.get("stream_id"),
                 "start_ns": start,
                 "end_ns": end,
                 "partial": True,
@@ -217,16 +221,23 @@ def covered_ns(intervals: list[tuple[int, int]]) -> int:
 
 
 def subtract(base: list[tuple[int, int]], cut: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Parts of merged `base` intervals not covered by merged `cut`."""
+    """Parts of merged `base` intervals not covered by merged `cut`, in one
+    pass over both sorted lists."""
     remaining = []
+    index = 0
     for start, end in base:
         cursor = start
-        for cut_start, cut_end in cut:
-            if cut_end <= cursor or cut_start >= end:
-                continue
+        while index < len(cut) and cut[index][1] <= cursor:
+            index += 1
+        scan = index
+        while scan < len(cut) and cut[scan][0] < end:
+            cut_start, cut_end = cut[scan]
             if cut_start > cursor:
                 remaining.append((cursor, cut_start))
             cursor = max(cursor, cut_end)
+            if cut_end >= end:
+                break
+            scan += 1
         if cursor < end:
             remaining.append((cursor, end))
     return remaining
@@ -298,7 +309,11 @@ def device_budgets(
                 "communication_ns": covered_ns(communication),
                 "communication_only_ns": covered_ns(subtract(communication, compute)),
                 "summed_activity_ns": sum(
-                    item["end_ns"] - item["start_ns"] for item in group if not item.get("partial")
+                    end - start
+                    for start, end in clip(
+                        [(item["start_ns"], item["end_ns"]) for item in group if not item.get("partial")],
+                        window,
+                    )
                 ),
                 "transfer_ns": covered_ns(transfer),
                 "partial_activities": sum(1 for item in group if item.get("partial")),
@@ -477,19 +492,26 @@ def stream_report(intervals: list[dict], top_gaps: int) -> list[dict]:
     reports = []
     for (pid, device, context, stream, clock), group in grouped.items():
         kernels = sorted(
-            (item for item in group if item["kind"] == "kernel"),
+            (item for item in group if item["kind"] == "kernel" and not item.get("partial")),
             key=lambda item: (item["start_ns"], item["end_ns"]),
         )
+        overlaps = [
+            previous["end_ns"] - current["start_ns"]
+            for previous, current in zip(kernels, kernels[1:])
+            if current["start_ns"] < previous["end_ns"]
+        ]
+        # A stream gap is time no kernel, copy, or memset ran on the stream,
+        # including one still running from earlier or across a capture edge.
         gaps = []
         gap_entries = []
-        overlaps = []
-        for previous, current in zip(kernels, kernels[1:]):
-            delta = current["start_ns"] - previous["end_ns"]
-            if delta >= 0:
-                gaps.append(delta)
-                gap_entries.append(gap_entry(previous, current))
-            else:
-                overlaps.append(-delta)
+        ordered = sorted(group, key=lambda item: (item["start_ns"], item["end_ns"]))
+        busy_until = ordered[0]
+        for current in ordered[1:]:
+            if current["start_ns"] > busy_until["end_ns"]:
+                gaps.append(current["start_ns"] - busy_until["end_ns"])
+                gap_entries.append(gap_entry(busy_until, current))
+            if current["end_ns"] > busy_until["end_ns"]:
+                busy_until = current
         reports.append(
             {
                 "pid": pid,
@@ -500,11 +522,11 @@ def stream_report(intervals: list[dict], top_gaps: int) -> list[dict]:
                 "event_counts": dict(
                     sorted(collections.Counter(item["kind"] for item in group).items())
                 ),
-                "summed_activity_ns": sum(item["duration_ns"] for item in group),
+                "summed_activity_ns": sum(item.get("duration_ns", 0) for item in group),
                 "busy_union_ns": interval_union_ns(
                     [(item["start_ns"], item["end_ns"]) for item in group]
                 ),
-                "adjacent_kernel_gaps": duration_summary(gaps),
+                "gaps": duration_summary(gaps),
                 "adjacent_kernel_overlaps": duration_summary(overlaps),
                 "top_gaps": top(gap_entries, "gap_ns", top_gaps),
             }
@@ -709,11 +731,55 @@ def measurement_outliers(path: pathlib.Path, limit: int) -> dict:
 
 
 def load_manifest(path: pathlib.Path) -> dict | None:
-    """The capture manifest written beside an artifact, if any."""
-    manifest = path.with_name(path.name + ".manifest.json")
-    if not manifest.exists():
+    """The capture manifest written beside an artifact, if any. A manifest
+    whose size or SHA-256 no longer matches the artifact describes other
+    events and is an error, as it is for `measure --input`."""
+    manifest_path = path.with_name(path.name + ".manifest.json")
+    if not manifest_path.exists():
         return None
-    return json.loads(manifest.read_text())
+    manifest = json.loads(manifest_path.read_text())
+    artifact = manifest.get("artifact") or {}
+    data = path.read_bytes()
+    if artifact.get("bytes") != len(data) or artifact.get("sha256") != hashlib.sha256(data).hexdigest():
+        raise ValueError(
+            f"{manifest_path} describes a different artifact than {path}; "
+            "delete the stale manifest to analyze the events without it"
+        )
+    return manifest
+
+
+def manifest_window(manifest: dict | None) -> tuple[int, int] | None:
+    if manifest is None:
+        return None
+    return manifest["window"]["start_ns"], manifest["window"]["end_ns"]
+
+
+def capture_warnings(path: pathlib.Path, manifest: dict | None) -> list[dict]:
+    """What the manifest says the capture missed."""
+    if manifest is None or not manifest.get("all_gpu_activity"):
+        warnings = [
+            {
+                "code": "GPU_ACTIVITY_COVERAGE_UNKNOWN",
+                "message": f"no manifest records that {path} captured every kernel, copy, and memset; device idle time may include activity the capture filtered out",
+            }
+        ]
+    else:
+        warnings = []
+    if manifest is None:
+        return warnings
+    losses = {
+        "dropped_records": manifest.get("dropped_records", 0),
+        "unknown_records": manifest.get("unknown_records", 0),
+    }
+    lost = {name: count for name, count in losses.items() if count}
+    if lost or manifest.get("record_limit_reached") is not None or manifest.get("capture_failed"):
+        warnings.append(
+            {
+                "code": "CAPTURE_INCOMPLETE",
+                "message": f"{path} lost records ({lost or 'none counted'}), hit its record limit, or failed; budgets and gaps miss that activity",
+            }
+        )
+    return warnings
 
 
 # Wall-clock offsets of a capture's start and end anchors that differ by more
@@ -784,20 +850,13 @@ def analyze(
     python_samples: pathlib.Path | None = None,
 ) -> dict:
     events = load_events(path)
+    manifest = load_manifest(path)
     intervals, unmatched_starts, unmatched_ends = pair_activities(events)
     # Activity seen at one boundary only ran to the edge of the capture; it
     # keeps the device busy rather than leaving a false idle gap.
-    partial = boundary_intervals(events, intervals)
+    partial = boundary_intervals(events, intervals, manifest_window(manifest))
     summed = sum(item["duration_ns"] for item in intervals)
-    manifest = load_manifest(path)
-    warnings = []
-    if manifest is None or not manifest.get("all_gpu_activity"):
-        warnings.append(
-            {
-                "code": "GPU_ACTIVITY_COVERAGE_UNKNOWN",
-                "message": "no manifest records that every kernel, copy, and memset was captured; device idle time may include activity the capture filtered out",
-            }
-        )
+    warnings = capture_warnings(path, manifest)
     if unmatched_starts or unmatched_ends:
         warnings.append(
             {
@@ -923,7 +982,7 @@ def analyze(
                 ]
             )
         },
-        "streams": stream_report(intervals, top_gaps),
+        "streams": stream_report(intervals + partial, top_gaps),
         "outliers": outlier_report,
         "slice": window_report,
         "warnings": warnings,
@@ -943,9 +1002,9 @@ def compare(paths: list[pathlib.Path], *, top_gaps: int, comm_kernel: re.Pattern
     warnings = []
     for path in paths:
         events = load_events(path)
-        intervals, _, _ = pair_activities(events)
-        intervals += boundary_intervals(events, intervals)
         manifest = load_manifest(path)
+        intervals, _, _ = pair_activities(events)
+        intervals += boundary_intervals(events, intervals, manifest_window(manifest))
         clocks = {item["clock_domain"] for item in intervals}
         if manifest is None:
             warnings.append(
@@ -954,11 +1013,13 @@ def compare(paths: list[pathlib.Path], *, top_gaps: int, comm_kernel: re.Pattern
                     "message": f"{path} has no manifest: its window is its activity span and its GPUs have no UUIDs",
                 }
             )
-        if manifest is not None and not manifest.get("all_gpu_activity"):
+        warnings.extend(capture_warnings(path, manifest))
+        _, drift = wall_clock(manifest)
+        if drift is not None and abs(drift) > WALL_CLOCK_DRIFT_NS:
             warnings.append(
                 {
-                    "code": "GPU_ACTIVITY_COVERAGE_UNKNOWN",
-                    "message": f"{path} did not record every GPU activity; its idle time may hide filtered work",
+                    "code": "WALL_CLOCK_DRIFT",
+                    "message": f"{path}: the wall clock moved {drift} ns against CLOCK_MONOTONIC during the capture; its wall times carry that error",
                 }
             )
         if manifest is not None:

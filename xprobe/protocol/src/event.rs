@@ -238,3 +238,18 @@ pub const fn activity_boundary(event_type: &EventType) -> Option<ActivityBoundar
 /// Longest CUDA kernel name a CUPTI Agent record holds, in bytes. A name of
 /// this length may have been truncated.
 pub const CUDA_RECORD_NAME_MAX_BYTES: usize = 127;
+
+/// Event attribute of a GPU activity start that was still running when the
+/// capture stopped and whose start CUPTI did not report. Its timestamp is a
+/// lower bound: the end of the previous activity on its stream.
+pub const START_UNKNOWN_ATTRIBUTE: &str = "start_unknown";
+
+/// Whether an activity start's time is only a lower bound; see
+/// [`START_UNKNOWN_ATTRIBUTE`].
+#[must_use]
+pub fn start_unknown(event: &Event) -> bool {
+    event
+        .attributes
+        .get(START_UNKNOWN_ATTRIBUTE)
+        .is_some_and(|value| value == &serde_json::Value::Bool(true))
+}

@@ -1592,7 +1592,8 @@ fn stream_successor<'a>(timeline: &[&'a Event], index: usize, alone: bool) -> Su
     };
     let is_start =
         |event: &Event| activity_boundary(&event.event_type) == Some(ActivityBoundary::Start);
-    if !is_start(next) {
+    // A start known only as a lower bound gives no measurable gap.
+    if !is_start(next) || xprobe_protocol::start_unknown(next) {
         return Successor::Ambiguous;
     }
     // A zero-duration activity's start is followed by its own end at the

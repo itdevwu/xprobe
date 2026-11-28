@@ -42,7 +42,9 @@ end with the same `correlation_id`.
   another stream may run meanwhile. Device idle is the gap in the union of
   every stream's activity on one device of one process.
 - Records at the capture edges may lack their other boundary; such activity
-  ran before or after the capture, not zero time.
+  ran before or after the capture, not zero time. A start with the
+  `start_unknown` attribute was still running at STOP and its time is only a
+  lower bound, so it gives no gap or duration.
 - `device_id` is the process's CUDA ordinal (renumbered by
   `CUDA_VISIBLE_DEVICES`); name GPUs across processes by UUID.
 
@@ -73,8 +75,8 @@ the artifact; `measure --input` restores losses and coverage from it.
   `dst_memory` (`pageable` means staged copies). Summed durations double-count
   overlap; there is no ordering.
 - **Python sample** (`--python-sample`): `inventory.gil_hotspots` and
-  `gil_stacks` as shares of GIL ticks, `gil_released_proportion`, all-thread
-  stacks, and `native_waits`; `collection` holds achieved rates,
+  `inventory.gil_stack_groups` as shares of GIL ticks,
+  `gil_released_proportion`, `thread_stack_groups`, and `native_waits`; `collection` holds achieved rates,
   `inconsistent_reads`, `tid_source`, and read latency. Its JSONL artifact has
   one record per sample: `timestamp_ns` (`CLOCK_MONOTONIC`), `pid`, `tid`,
   `gil`, `frames` (innermost first, `first_line` is where a function starts),
@@ -86,8 +88,8 @@ the artifact; `measure --input` restores losses and coverage from it.
 the longest), and `windows`: each with its firing span, `start_ns`, `end_ns`,
 `truncated`, longest spans, and its own Event JSONL plus manifest.
 `collection` counts ring overwrites, drops, `lost_windows`, and
-`revoked_windows`. `TRIGGER_NOT_OBSERVED` is a result: `longest_ns` bounds every
-span seen. Kinds: `idle` is device idle, `gap` a stream gap, `duration` one
+`revoked_windows`. When nothing fires, the command fails with
+`TRIGGER_NOT_OBSERVED`, and its `longest_ns` detail bounds every span seen. Kinds: `idle` is device idle, `gap` a stream gap, `duration` one
 activity, `latency` one edge.
 
 ## Triage result

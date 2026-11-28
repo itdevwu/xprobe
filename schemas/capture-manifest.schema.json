@@ -146,7 +146,15 @@
           "format": "uint32",
           "minimum": 0
         },
+        "gpu_uuid": {
+          "description": "The physical GPU's `GPU-…` UUID when `uuid` names a MIG instance.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "uuid": {
+          "description": "`GPU-…`, or `MIG-…` for a MIG instance, as `nvidia-smi -L` prints.",
           "type": "string"
         }
       },

@@ -486,6 +486,9 @@ pub(crate) fn start_live_collection(
         stream_order,
     } = plan;
 
+    // Read before anything touches the target, so a failure leaves nothing
+    // to clean up; the anchor maps clocks, not a moment of the capture.
+    let wall_clock_start = clock_anchor()?;
     let activation = prepare_cupti_activation(&report, &requirements, request)?;
     let arm_config = cupti_arm_config(
         &endpoints,
@@ -509,7 +512,6 @@ pub(crate) fn start_live_collection(
     )?;
     // Host-clock activity before the ARM reply may predate the capture.
     let capture_start_ns = monotonic_now()?;
-    let wall_clock_start = clock_anchor()?;
     let socket = activation.socket;
     let baseline_timestamp = baseline
         .as_ref()
@@ -1320,6 +1322,17 @@ pub(crate) fn append_cuda_capture(
                 false,
             ));
         }
+        // The Agent reads device UUIDs once the driver can report them, so
+        // a later snapshot may bring the table an earlier one lacked.
+        if accumulated.devices.is_empty() {
+            accumulated.devices = std::mem::take(&mut capture.devices);
+        } else if !capture.devices.is_empty() && capture.devices != accumulated.devices {
+            return Err(CommandFailure::new(
+                ErrorCode::TraceExportFailed,
+                "the CUPTI device table changed during capture",
+                false,
+            ));
+        }
         accumulated.state = capture.state;
         accumulated.stop_reason = capture.stop_reason;
         accumulated.observed_records = capture.observed_records;
@@ -1672,16 +1685,17 @@ pub(crate) fn completed_live_capture(
                 dropped_records,
             }),
             cuda_devices: cuda.devices.clone(),
-            events: cuda
-                .events
-                .iter()
-                .filter(|event| {
+            events: {
+                // Place activity running at STOP before filtering by time.
+                let mut events = cuda.events.clone();
+                cupti::place_unknown_starts(&mut events, &[]);
+                events.retain(|event| {
                     collection
                         .baseline_timestamp
                         .is_none_or(|start| event.timestamp_ns > start)
-                })
-                .cloned()
-                .collect(),
+                });
+                events
+            },
         });
     }
     completed::merge(captures, session_id).map_err(|error| {

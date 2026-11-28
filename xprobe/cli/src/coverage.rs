@@ -56,10 +56,14 @@ impl CaptureRecord {
             record_limit_reached: capture.record_limit_reached,
             capture_failed: capture.capture_failed,
             cuda_devices: capture.cuda_devices.clone(),
-            wall_clock: Some(xprobe_protocol::WallClock {
-                start: collection.wall_clock_start,
-                end: crate::live::clock_anchor()?,
-            }),
+            // Without an end anchor the capture keeps its evidence and only
+            // loses the wall-clock mapping, which then reads as absent.
+            wall_clock: crate::live::clock_anchor()
+                .ok()
+                .map(|end| xprobe_protocol::WallClock {
+                    start: collection.wall_clock_start,
+                    end,
+                }),
         })
     }
 
@@ -284,6 +288,9 @@ pub(crate) fn apply_manifest(capture: &mut CompletedCapture, manifest: &CaptureM
         .record_limit_reached
         .max(manifest.record_limit_reached);
     capture.capture_failed |= manifest.capture_failed;
+    if capture.cuda_devices.is_empty() {
+        capture.cuda_devices.clone_from(&manifest.cuda_devices);
+    }
 }
 
 #[cfg(test)]

@@ -134,6 +134,11 @@ struct xprobe_cupti_output_header {
 
 enum { XPROBE_CUPTI_MAX_DEVICES = 64 };
 
+/* callback_domain of a GPU activity start record whose activity was still
+ * running at STOP and for which CUPTI reported no start time: timestamp_ns is
+ * 0, and the reader places it no earlier than its stream's previous end. */
+enum { XPROBE_CUPTI_RECORD_START_UNKNOWN = 1 };
+
 /* With XPROBE_CUPTI_FEATURE_DEVICE_TABLE, the header is followed by this
  * table and `device_count` entries, then the records. */
 struct xprobe_cupti_device_table {
@@ -141,13 +146,19 @@ struct xprobe_cupti_device_table {
     uint32_t entry_size;
 };
 
+enum { XPROBE_CUPTI_DEVICE_MIG = 1 };
+
 struct xprobe_cupti_device_entry {
     /* The CUDA device ordinal, as in each record's device_id. */
     uint32_t ordinal;
-    uint32_t reserved;
-    /* CUuuid bytes, as nvidia-smi prints after "GPU-". */
+    /* XPROBE_CUPTI_DEVICE_MIG when the ordinal is a MIG instance. */
+    uint32_t flags;
+    /* The device's UUID (cuDeviceGetUuid_v2): a MIG instance's own UUID
+     * under MIG, as nvidia-smi prints after "MIG-", else after "GPU-". */
     uint8_t uuid[16];
-    uint64_t reserved_tail;
+    /* The physical GPU's UUID (cuDeviceGetUuid), valid with the MIG flag. */
+    uint8_t gpu_uuid[16];
+    uint64_t reserved;
 };
 
 struct xprobe_cupti_record {

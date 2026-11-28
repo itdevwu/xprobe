@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 import pathlib
 import subprocess
@@ -137,8 +138,8 @@ def main() -> None:
     assert report["memcpy"]["total_bytes"] == 4096
     assert report["memset"]["duration"]["count"] == 0
     stream = next(item for item in report["streams"] if item["stream_id"] == 7)
-    assert stream["adjacent_kernel_gaps"]["count"] == 1
-    assert stream["adjacent_kernel_gaps"]["p50_ns"] == 20
+    assert stream["gaps"]["count"] == 1
+    assert stream["gaps"]["p50_ns"] == 20
     # Without a manifest nothing says every activity was captured.
     assert [item["code"] for item in report["warnings"]] == ["GPU_ACTIVITY_COVERAGE_UNKNOWN"]
     assert unpaired["events"]["unmatched_activity_starts"] == 1
@@ -147,9 +148,67 @@ def main() -> None:
     assert "expected schema_version 2.0" in rejected.stderr
     check_gaps_outliers_and_slices(script)
     check_rank_comparison(script)
+    check_capture_edges(script)
 
 
 EPOCH_2023 = 1_700_000_000_000_000_000
+
+
+def write_with_manifest(path: pathlib.Path, events: list[dict], manifest: dict) -> None:
+    data = "".join(json.dumps(item) + "\n" for item in events).encode()
+    path.write_bytes(data)
+    manifest = {
+        **manifest,
+        "artifact": {
+            "format": "jsonl",
+            "events": len(events),
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        },
+    }
+    path.with_name(path.name + ".manifest.json").write_text(json.dumps(manifest))
+
+
+def check_capture_edges(script: pathlib.Path) -> None:
+    """Activity cut by the capture edges is busy up to the manifest window,
+    pairs keep their identity, and recorded losses are reported."""
+    host = {"clock_domain": "cupti_normalized_to_host_monotonic"}
+    events = [
+        {**item, **host}
+        for item in [
+            # gemm 20-50 and an NCCL kernel from 20 that runs past the end.
+            *pair(1, "kernel", 20, 50, stream_id=7, correlation_id=1, kernel_name="gemm"),
+            event(3, "gpu_kernel_start", 20, stream_id=8, correlation_id=2,
+                  kernel_name="ncclDevKernel_AllReduce"),
+            # A kernel that started before the capture ends at 10.
+            event(4, "gpu_kernel_end", 10, stream_id=9, correlation_id=3, kernel_name="early"),
+        ]
+    ]
+    manifest = {
+        "target": {"pid": 1234, "process_start_time": 1},
+        "window": {"start_ns": 0, "end_ns": 100},
+        "all_gpu_activity": True,
+        "dropped_records": 2,
+        "unknown_records": 0,
+        "record_limit_reached": None,
+        "capture_failed": False,
+    }
+    reports = []
+    with tempfile.TemporaryDirectory(prefix="xprobe-trace-edges-") as directory:
+        for order in (events, list(reversed(events))):
+            path = pathlib.Path(directory) / "edges.jsonl"
+            write_with_manifest(path, order, manifest)
+            reports.append(json.loads(
+                subprocess.run([script, path], check=True, capture_output=True, text=True).stdout
+            ))
+    for report in reports:
+        device = report["devices"][0]
+        # Busy 0-10 (early) and 20-100 (NCCL to the window's end); idle 10-20.
+        assert (device["busy_ns"], device["idle_ns"]) == (90, 10), device
+        # Compute: early 0-10 and gemm 20-50.
+        assert (device["compute_ns"], device["communication_ns"]) == (40, 80), device
+        assert device["span"] == {**device["span"], "start_ns": 0, "end_ns": 100}, device
+        assert "CAPTURE_INCOMPLETE" in {item["code"] for item in report["warnings"]}
 
 
 def check_rank_comparison(script: pathlib.Path) -> None:
@@ -182,8 +241,7 @@ def check_rank_comparison(script: pathlib.Path) -> None:
         for pid, compute_end, uuid, drift in [(11, 80, "GPU-a", 0), (12, 40, "GPU-b", 2_000_000)]:
             events, manifest = rank(pid, compute_end, uuid, drift)
             path = pathlib.Path(directory) / f"rank-{pid}.jsonl"
-            path.write_text("".join(json.dumps(item) + "\n" for item in events))
-            path.with_name(path.name + ".manifest.json").write_text(json.dumps(manifest))
+            write_with_manifest(path, events, manifest)
             paths.append(path)
         single = json.loads(
             subprocess.run([script, paths[1]], check=True, capture_output=True, text=True).stdout
@@ -194,6 +252,10 @@ def check_rank_comparison(script: pathlib.Path) -> None:
         sliced = subprocess.run(
             [script, *paths, "--slice-gap", "1"], check=False, capture_output=True, text=True
         )
+        # An edited artifact no longer matches its manifest.
+        with paths[0].open("a") as artifact:
+            artifact.write("\n")
+        stale = subprocess.run([script, paths[0]], check=False, capture_output=True, text=True)
 
     device = single["devices"][0]
     assert device["uuid"] == "GPU-b"
@@ -201,11 +263,12 @@ def check_rank_comparison(script: pathlib.Path) -> None:
     # Host-clock spans carry UTC wall times; rank B's wall clock moved 2 ms.
     assert device["span"]["start_wall"] == "2023-11-14T22:13:20.000000000Z", device["span"]
     assert [item["code"] for item in single["warnings"]] == ["WALL_CLOCK_DRIFT"], single["warnings"]
+    assert stale.returncode != 0 and "different artifact" in stale.stderr
     assert single["capture"]["wall_clock_drift_ns"] == 2_000_000
 
     assert compared["window"] == {"start_ns": 0, "end_ns": 100}
+    assert [item["code"] for item in compared["warnings"]] == ["WALL_CLOCK_DRIFT"], compared["warnings"]
     assert all(row["span"]["start_wall"].startswith("2023-11-14T22:13:20") for row in compared["devices"])
-    assert compared["warnings"] == [], compared["warnings"]
     shares = {row["uuid"]: row["shares"] for row in compared["devices"]}
     assert shares["GPU-a"]["compute"] == 0.8 and shares["GPU-b"]["compute"] == 0.4
     spread = compared["spread"]

@@ -169,6 +169,9 @@ static _Atomic int clock_alignment_warning_emitted;
 /* CUDA device ordinal to UUID, read once at ARM from the loaded driver. */
 static struct xprobe_cupti_device_entry device_entries[XPROBE_CUPTI_MAX_DEVICES];
 static uint32_t device_count;
+/* Set while the Agent itself calls the driver, so its calls are never
+ * recorded as the target's. */
+static _Thread_local int agent_driver_call;
 /* Whether this capture's activity timestamps were seen on CLOCK_MONOTONIC:
  * unknown until an activity is checked, and unaligned once one fails. */
 enum {
@@ -214,7 +217,7 @@ _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, start) == 16U, "PtoP4 start")
 _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, end) == 24U, "PtoP4 end");
 _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, deviceId) == 32U, "PtoP4 deviceId");
 _Static_assert(sizeof(struct xprobe_cupti_device_table) == 8U, "device table header");
-_Static_assert(sizeof(struct xprobe_cupti_device_entry) == 32U, "device table entry");
+_Static_assert(sizeof(struct xprobe_cupti_device_entry) == 48U, "device table entry");
 _Static_assert(sizeof(((CUuuid *)0)->bytes) == 16U, "CUuuid size");
 _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, contextId) == 36U, "PtoP4 contextId");
 _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, streamId) == 40U, "PtoP4 streamId");
@@ -1253,6 +1256,9 @@ static void CUPTIAPI api_callback(void *userdata, CUpti_CallbackDomain domain,
     uint64_t timestamp_ns;
 
     (void)userdata;
+    if (agent_driver_call != 0) {
+        return;
+    }
     if (domain == CUPTI_CB_DOMAIN_NVTX) {
         nvtx_callback(callback_id, callback_data);
         return;
@@ -1293,6 +1299,17 @@ static void CUPTIAPI activity_buffer_requested(uint8_t **buffer, size_t *size,
     atomic_fetch_add_explicit(&requested_buffers, 1U, memory_order_relaxed);
 }
 
+/* A raw activity timestamp of zero is an unknown start; see
+ * XPROBE_CUPTI_RECORD_START_UNKNOWN. */
+static void mark_unknown_start(struct xprobe_cupti_record *record,
+                               uint64_t raw_timestamp)
+{
+    if (raw_timestamp == 0U) {
+        record->timestamp_ns = 0U;
+        record->callback_domain = XPROBE_CUPTI_RECORD_START_UNKNOWN;
+    }
+}
+
 static void enqueue_kernel_record(uint32_t device_id, uint32_t context_id,
                                   uint32_t stream_id, uint32_t correlation_id,
                                   int32_t grid_x, int32_t grid_y, int32_t grid_z,
@@ -1303,6 +1320,7 @@ static void enqueue_kernel_record(uint32_t device_id, uint32_t context_id,
     struct xprobe_cupti_record record;
 
     initialize_record(&record, kind, normalize_activity_timestamp(timestamp_ns));
+    mark_unknown_start(&record, timestamp_ns);
     record.device_id = device_id;
     record.context_id = context_id;
     record.stream_id = stream_id;
@@ -1347,8 +1365,22 @@ static void check_activity_clock(uint64_t end_ns)
  * overflow; such a record cannot be placed in time, so it is counted as a
  * dropped record instead of being skipped as pre-capture activity.
  */
+/* Whether an activity record belongs to the capture: 0 if not, 1 for both
+ * boundaries, or XPROBE_ACTIVITY_RUNNING when a forced flush delivered an
+ * activity still running at STOP. Only its start, if anything, is known; it
+ * is kept as a start record (flagged when the start is unknown) because
+ * dropping it would leave its stream and device looking idle. */
+enum { XPROBE_ACTIVITY_RUNNING = 2 };
+
 static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
 {
+    /* CUPTI hands over an activity still running at a forced flush with no
+     * end, and on current drivers no start either. */
+    if (end_ns == 0U &&
+        capture_mode != XPROBE_CUPTI_CAPTURE_AGGREGATE &&
+        atomic_load_explicit(&forced_flush_active, memory_order_acquire) != 0) {
+        return XPROBE_ACTIVITY_RUNNING;
+    }
     if (start_ns == 0U || end_ns == 0U || end_ns < start_ns) {
         if (atomic_load_explicit(&forced_flush_active, memory_order_acquire) ==
                 0 &&
@@ -1379,7 +1411,9 @@ static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
                                  (kernel)->name) == 0) {                             \
             return;                                                                \
         }                                                                          \
-        if (activity_in_capture((kernel)->start, (kernel)->end) == 0) {            \
+        int xprobe_in_capture =                                                    \
+            activity_in_capture((kernel)->start, (kernel)->end);                   \
+        if (xprobe_in_capture == 0) {                                              \
             return;                                                                \
         }                                                                          \
         if (capture_mode == XPROBE_CUPTI_CAPTURE_AGGREGATE) {                       \
@@ -1395,6 +1429,9 @@ static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
             (kernel)->gridZ, (kernel)->blockX, (kernel)->blockY,                   \
             (kernel)->blockZ, (kernel)->name, XPROBE_CUPTI_GPU_KERNEL_START,       \
             (kernel)->start);                                                       \
+        if (xprobe_in_capture == XPROBE_ACTIVITY_RUNNING) {                         \
+            return;                                                                \
+        }                                                                          \
         enqueue_kernel_record(                                                     \
             (kernel)->deviceId, (kernel)->contextId, (kernel)->streamId,           \
             (kernel)->correlationId, (kernel)->gridX, (kernel)->gridY,             \
@@ -1456,6 +1493,7 @@ static void enqueue_memcpy_record(const struct xprobe_memcpy_activity *memcpy_re
     struct xprobe_cupti_record record;
 
     initialize_record(&record, kind, normalize_activity_timestamp(timestamp_ns));
+    mark_unknown_start(&record, timestamp_ns);
     record.device_id = memcpy_record->device_id;
     record.context_id = memcpy_record->context_id;
     record.stream_id = memcpy_record->stream_id;
@@ -1475,7 +1513,9 @@ static void handle_memcpy_activity(const struct xprobe_memcpy_activity *memcpy_r
                              NULL) == 0) {
         return;
     }
-    if (activity_in_capture(memcpy_record->start, memcpy_record->end) == 0) {
+    int in_capture = activity_in_capture(memcpy_record->start, memcpy_record->end);
+
+    if (in_capture == 0) {
         return;
     }
     if (capture_mode == XPROBE_CUPTI_CAPTURE_AGGREGATE) {
@@ -1489,8 +1529,10 @@ static void handle_memcpy_activity(const struct xprobe_memcpy_activity *memcpy_r
     }
     enqueue_memcpy_record(memcpy_record, XPROBE_CUPTI_GPU_MEMCPY_START,
                           memcpy_record->start);
-    enqueue_memcpy_record(memcpy_record, XPROBE_CUPTI_GPU_MEMCPY_END,
-                          memcpy_record->end);
+    if (in_capture != XPROBE_ACTIVITY_RUNNING) {
+        enqueue_memcpy_record(memcpy_record, XPROBE_CUPTI_GPU_MEMCPY_END,
+                              memcpy_record->end);
+    }
 }
 
 static void enqueue_memset_record(const CUpti_ActivityMemset4 *memset_record,
@@ -1499,6 +1541,7 @@ static void enqueue_memset_record(const CUpti_ActivityMemset4 *memset_record,
     struct xprobe_cupti_record record;
 
     initialize_record(&record, kind, normalize_activity_timestamp(timestamp_ns));
+    mark_unknown_start(&record, timestamp_ns);
     record.device_id = memset_record->deviceId;
     record.context_id = memset_record->contextId;
     record.stream_id = memset_record->streamId;
@@ -1575,8 +1618,10 @@ static void CUPTIAPI activity_buffer_completed(CUcontext context, uint32_t strea
                                      NULL) == 0) {
                 continue;
             }
-            if (activity_in_capture(memset_record->start, memset_record->end) ==
-                0) {
+            int in_capture =
+                activity_in_capture(memset_record->start, memset_record->end);
+
+            if (in_capture == 0) {
                 continue;
             }
             if (capture_mode == XPROBE_CUPTI_CAPTURE_AGGREGATE) {
@@ -1589,8 +1634,10 @@ static void CUPTIAPI activity_buffer_completed(CUcontext context, uint32_t strea
             }
             enqueue_memset_record(memset_record, XPROBE_CUPTI_GPU_MEMSET_START,
                                   memset_record->start);
-            enqueue_memset_record(memset_record, XPROBE_CUPTI_GPU_MEMSET_END,
-                                  memset_record->end);
+            if (in_capture != XPROBE_ACTIVITY_RUNNING) {
+                enqueue_memset_record(memset_record, XPROBE_CUPTI_GPU_MEMSET_END,
+                                      memset_record->end);
+            }
         } else {
             atomic_fetch_add_explicit(&unknown_records, 1U, memory_order_relaxed);
         }
@@ -2025,7 +2072,6 @@ static int write_capture(int descriptor, int is_socket, uint64_t record_offset)
     uint64_t available;
     int result;
 
-    read_device_table();
     if (capture_mode == XPROBE_CUPTI_CAPTURE_EXACT) {
         /* Callbacks advance the commit count a bounded step at a time; the
          * reader finishes the job before taking its snapshot. */
@@ -2087,6 +2133,8 @@ static int write_output(void)
         remember_output_error();
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
     }
+    /* Outside CUDA initialization and every lock: the driver is ready. */
+    read_device_table();
     result = write_capture(descriptor, 0, 0U);
     if (close(descriptor) != 0 && result == 0) {
         result = -1;
@@ -2338,7 +2386,9 @@ static void *serve_snapshots(void *unused)
             (request.command != XPROBE_CUPTI_CONTROL_ARM &&
              request.filter_count != 0U)) {
             fprintf(stderr, "xprobe CUPTI: invalid snapshot control request\n");
-        } else if (pthread_mutex_lock(&flush_mutex) != 0) {
+        } else if ((read_device_table(), pthread_mutex_lock(&flush_mutex)) != 0) {
+            /* The device table is read before the lock, so a driver call
+             * never holds up a flush or a callback waiting on it. */
             fprintf(stderr, "xprobe CUPTI: failed to lock snapshot flush mutex\n");
         } else {
             int command_status = XPROBE_CUPTI_AGENT_READY;
@@ -2736,6 +2786,7 @@ static void read_device_table(void)
     count_function get_count;
     get_function get_device;
     uuid_function get_uuid;
+    uuid_function get_gpu_uuid;
     int count = 0;
 
     if (driver == NULL) {
@@ -2752,12 +2803,15 @@ static void read_device_table(void)
     XPROBE_DRIVER_SYMBOL(get_count, "cuDeviceGetCount");
     XPROBE_DRIVER_SYMBOL(get_device, "cuDeviceGet");
     XPROBE_DRIVER_SYMBOL(get_uuid, "cuDeviceGetUuid_v2");
+    XPROBE_DRIVER_SYMBOL(get_gpu_uuid, "cuDeviceGetUuid");
     if (get_uuid == NULL) {
-        XPROBE_DRIVER_SYMBOL(get_uuid, "cuDeviceGetUuid");
+        get_uuid = get_gpu_uuid;
     }
 #undef XPROBE_DRIVER_SYMBOL
+    agent_driver_call = 1;
     if (get_count == NULL || get_device == NULL || get_uuid == NULL ||
         get_count(&count) != CUDA_SUCCESS || count < 0) {
+        agent_driver_call = 0;
         device_warning("the CUDA driver did not report its devices");
         (void)dlclose(driver);
         return;
@@ -2766,6 +2820,7 @@ static void read_device_table(void)
          ordinal < count && ordinal < (int)XPROBE_CUPTI_MAX_DEVICES; ++ordinal) {
         CUdevice device;
         CUuuid uuid;
+        CUuuid gpu_uuid;
         struct xprobe_cupti_device_entry *entry = &device_entries[device_count];
 
         if (get_device(&device, ordinal) != CUDA_SUCCESS ||
@@ -2777,8 +2832,16 @@ static void read_device_table(void)
         memset(entry, 0, sizeof(*entry));
         entry->ordinal = (uint32_t)ordinal;
         memcpy(entry->uuid, uuid.bytes, sizeof(entry->uuid));
+        /* Under MIG the two UUIDs differ: the instance's and its GPU's. */
+        if (get_gpu_uuid != NULL && get_gpu_uuid != get_uuid &&
+            get_gpu_uuid(&gpu_uuid, device) == CUDA_SUCCESS &&
+            memcmp(gpu_uuid.bytes, uuid.bytes, sizeof(uuid.bytes)) != 0) {
+            entry->flags = XPROBE_CUPTI_DEVICE_MIG;
+            memcpy(entry->gpu_uuid, gpu_uuid.bytes, sizeof(entry->gpu_uuid));
+        }
         ++device_count;
     }
+    agent_driver_call = 0;
     /* The driver stays loaded by the target; this only drops our reference. */
     (void)dlclose(driver);
 }
@@ -2823,7 +2886,6 @@ static int activate_capture(void)
         report_cupti_error("cuptiGetVersion", result);
         return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
     }
-    read_device_table();
     if (monotonic_timestamp_ns(&capture_start_timestamp_ns) !=
         XPROBE_CUPTI_AGENT_READY) {
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;

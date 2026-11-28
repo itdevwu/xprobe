@@ -273,6 +273,26 @@ mod tests {
     }
 
     #[test]
+    fn a_kernel_running_at_stop_keeps_its_device_busy() {
+        // Stream 1: 0-10 and 30-40. Stream 2 ran a kernel through STOP whose
+        // start CUPTI did not report; it was placed at its stream's last end.
+        let mut running = kernel((Some(5), None), 2, 3);
+        running[0].attributes.insert(
+            xprobe_protocol::START_UNKNOWN_ATTRIBUTE.to_owned(),
+            true.into(),
+        );
+        let events = [
+            kernel((Some(0), Some(10)), 1, 1),
+            kernel((Some(30), Some(40)), 1, 2),
+            running,
+        ]
+        .concat();
+        assert_eq!(latencies(&device_idle(&events)), Vec::<u64>::new());
+        // Its stream has no measurable gap before it.
+        assert_eq!(latencies(&stream_gaps(&events)), [20]);
+    }
+
+    #[test]
     fn activity_across_the_capture_bounds_hides_idle_time() {
         // A kernel that started before the capture ends at 30, so the 10-20
         // gap before it cannot be shown idle; 30-40 can.

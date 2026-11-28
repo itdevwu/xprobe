@@ -46,7 +46,77 @@ const FEATURE_RING_RECORDS: u32 = 1 << 6;
 const FEATURE_DEVICE_TABLE: u32 = 1 << 7;
 /// Device table: count and entry size, then 32-byte entries.
 const DEVICE_TABLE_HEADER: usize = 8;
-const DEVICE_ENTRY_SIZE: usize = 32;
+const DEVICE_ENTRY_SIZE: usize = 48;
+const DEVICE_MIG: u32 = 1;
+/// `callback_domain` of an activity start whose time CUPTI did not report.
+const START_UNKNOWN: u32 = 1;
+use xprobe_protocol::{START_UNKNOWN_ATTRIBUTE, start_unknown};
+
+/// Give each activity that was running at STOP with an unknown start the
+/// latest end on its stream in `events` or `earlier`, the earliest it can
+/// have started; without one, the earliest activity time of its clock. One
+/// with no activity to place it by is dropped.
+pub fn place_unknown_starts(events: &mut Vec<Event>, earlier: &[Event]) {
+    let stream = |event: &Event| {
+        event.cuda.as_ref().map(|cuda| {
+            (
+                event.pid,
+                cuda.device_id,
+                cuda.context_id,
+                cuda.stream_id,
+                event.clock_domain.clone(),
+            )
+        })
+    };
+    let known = |event: &&Event| {
+        xprobe_protocol::activity_boundary(&event.event_type).is_some() && !start_unknown(event)
+    };
+    let mut placed = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        if !start_unknown(event) {
+            continue;
+        }
+        let key = stream(event);
+        let previous_end = earlier
+            .iter()
+            .chain(events.iter())
+            .filter(known)
+            .filter(|other| {
+                xprobe_protocol::activity_boundary(&other.event_type)
+                    == Some(xprobe_protocol::ActivityBoundary::End)
+                    && stream(other) == key
+            })
+            .map(|other| other.timestamp_ns)
+            .max();
+        let earliest = || {
+            earlier
+                .iter()
+                .chain(events.iter())
+                .filter(known)
+                .filter(|other| other.clock_domain == event.clock_domain)
+                .map(|other| other.timestamp_ns)
+                .min()
+        };
+        placed.push((index, previous_end.or_else(earliest)));
+    }
+    let mut dropped = Vec::new();
+    for (index, time) in placed {
+        match time {
+            Some(time) => {
+                events[index].timestamp_ns = time;
+                events[index].timestamp_raw = time;
+                if let Some(cuda) = events[index].cuda.as_mut() {
+                    cuda.start_ns = Some(time);
+                }
+            }
+            None => dropped.push(index),
+        }
+    }
+    for index in dropped.into_iter().rev() {
+        events.remove(index);
+    }
+    events.sort_by_key(|event| event.timestamp_ns);
+}
 const MAX_DEVICES: usize = 64;
 const SUPPORTED_FEATURES: u32 = FEATURE_DEVICE_TABLE
     | FEATURE_HOST_MONOTONIC_TIMESTAMPS
@@ -643,6 +713,25 @@ pub fn decode_capture(bytes: &[u8], session_id: &str) -> Result<CuptiCapture, Cu
     })
 }
 
+/// A CUDA UUID as `nvidia-smi` prints it, after `prefix-`.
+fn format_uuid(prefix: &str, bytes: &[u8]) -> String {
+    let hex = |range: std::ops::Range<usize>| {
+        use std::fmt::Write;
+        bytes[range].iter().fold(String::new(), |mut text, byte| {
+            write!(text, "{byte:02x}").expect("writing to a String cannot fail");
+            text
+        })
+    };
+    format!(
+        "{prefix}-{}-{}-{}-{}-{}",
+        hex(0..4),
+        hex(4..6),
+        hex(6..8),
+        hex(8..10),
+        hex(10..16)
+    )
+}
+
 /// The device table after the header, and where the records begin.
 fn decode_device_table(
     bytes: &[u8],
@@ -671,24 +760,11 @@ fn decode_device_table(
         .ok_or(CuptiDecodeError::InvalidDeviceTable("truncated entries"))?;
     let mut devices = Vec::with_capacity(count);
     for entry in entries.chunks_exact(DEVICE_ENTRY_SIZE) {
-        let uuid = &entry[8..24];
-        let hex = |range: std::ops::Range<usize>| {
-            use std::fmt::Write;
-            uuid[range].iter().fold(String::new(), |mut text, byte| {
-                write!(text, "{byte:02x}").expect("writing to a String cannot fail");
-                text
-            })
-        };
+        let mig = read_u32(entry, 4) & DEVICE_MIG != 0;
         devices.push(xprobe_protocol::CudaDevice {
             device_id: read_u32(entry, 0),
-            uuid: format!(
-                "GPU-{}-{}-{}-{}-{}",
-                hex(0..4),
-                hex(4..6),
-                hex(6..8),
-                hex(8..10),
-                hex(10..16)
-            ),
+            uuid: format_uuid(if mig { "MIG" } else { "GPU" }, &entry[8..24]),
+            gpu_uuid: mig.then(|| format_uuid("GPU", &entry[24..40])),
         });
     }
     if devices
@@ -921,7 +997,9 @@ fn decode_record(
     let kind = read_u32(record, 8);
     let (source, event_type) = decode_record_kind(kind, index, feature_flags)?;
     let timestamp_raw = read_u64(record, 0);
-    if timestamp_raw == 0 {
+    // Only a start flagged as running at STOP may lack its time.
+    let unknown_start = matches!(kind, 3 | 5 | 7) && read_u32(record, 36) == START_UNKNOWN;
+    if timestamp_raw == 0 && !unknown_start {
         return Err(CuptiDecodeError::InvalidTimestamp { index, kind });
     }
     let name_bytes = &record[72..200];
@@ -965,6 +1043,12 @@ fn decode_record(
     if matches!(kind, 7 | 8) {
         attributes.insert("memset_value".to_owned(), Value::from(read_u32(record, 56)));
     }
+    // An activity still running at STOP whose start CUPTI did not report;
+    // `place_unknown_starts` gives it a conservative time.
+    let start_unknown = unknown_start;
+    if start_unknown {
+        attributes.insert(START_UNKNOWN_ATTRIBUTE.to_owned(), Value::Bool(true));
+    }
     let nvtx = decode_nvtx_event(record, index, is_nvtx, name)?;
 
     Ok(Event {
@@ -989,7 +1073,7 @@ fn decode_record(
             stream_id: optional_unknown(read_u32(record, 28)).map(u64::from),
             correlation_id: optional_nonzero(read_u32(record, 32)),
             runtime_correlation_id: optional_nonzero(read_u32(record, 68)),
-            callback_domain: optional_nonzero(read_u32(record, 36)),
+            callback_domain: optional_nonzero(read_u32(record, 36)).filter(|_| !start_unknown),
             callback_id: optional_nonzero(read_u32(record, 40)),
             kernel_name: is_kernel.then(|| name.to_owned()),
             kernel_name_mangled: None,
@@ -1469,6 +1553,54 @@ mod tests {
     }
 
     #[test]
+    fn places_activity_running_at_stop_after_its_streams_last_end() {
+        let event = |stream: u64, kind: EventType, timestamp: u64, unknown: bool| {
+            let mut event = decode_capture(&capture(&[record(3, 1, 1, "k")]), "xp_test")
+                .unwrap()
+                .events
+                .remove(0);
+            event.event_type = kind;
+            event.timestamp_ns = timestamp;
+            event.cuda.as_mut().unwrap().stream_id = Some(stream);
+            if unknown {
+                event.attributes.insert(
+                    xprobe_protocol::START_UNKNOWN_ATTRIBUTE.to_owned(),
+                    true.into(),
+                );
+            }
+            event
+        };
+        let earlier = [
+            event(7, EventType::GpuKernelStart, 100, false),
+            event(7, EventType::GpuKernelEnd, 200, false),
+        ];
+        let mut events = vec![
+            event(7, EventType::GpuKernelStart, 0, true),
+            // A stream with no earlier activity starts at the capture's first.
+            event(9, EventType::GpuKernelStart, 0, true),
+        ];
+        super::place_unknown_starts(&mut events, &earlier);
+        let placed = events
+            .iter()
+            .map(|event| (event.cuda.as_ref().unwrap().stream_id, event.timestamp_ns))
+            .collect::<Vec<_>>();
+        assert_eq!(placed, [(Some(9), 100), (Some(7), 200)]);
+        // A flagged start record with no time decodes; an unflagged one does not.
+        let mut flagged = record(3, 0, 1, "k");
+        flagged[36..40].copy_from_slice(&1_u32.to_le_bytes());
+        let decoded = decode_capture(&capture(&[flagged]), "xp_test").unwrap();
+        assert!(xprobe_protocol::start_unknown(&decoded.events[0]));
+        assert_eq!(
+            decoded.events[0].cuda.as_ref().unwrap().callback_domain,
+            None
+        );
+        // Nothing to place it by: the event is dropped.
+        let mut lonely = vec![event(7, EventType::GpuKernelStart, 0, true)];
+        super::place_unknown_starts(&mut lonely, &[]);
+        assert_eq!(lonely.len(), 0);
+    }
+
+    #[test]
     fn rejects_unknown_feature_flags() {
         let mut bytes = capture(&[]);
         bytes[20..24].copy_from_slice(&256_u32.to_le_bytes());
@@ -1486,26 +1618,34 @@ mod tests {
             u32::from_le_bytes(bytes[20..24].try_into().unwrap()) | super::FEATURE_DEVICE_TABLE;
         bytes[20..24].copy_from_slice(&flags.to_le_bytes());
         bytes.extend_from_slice(&2_u32.to_le_bytes());
-        bytes.extend_from_slice(&32_u32.to_le_bytes());
+        bytes.extend_from_slice(&48_u32.to_le_bytes());
         for ordinal in 0_u32..2 {
+            // Device 1 is a MIG instance of the GPU whose UUID bytes are 0xff.
             bytes.extend_from_slice(&ordinal.to_le_bytes());
-            bytes.extend_from_slice(&[0; 4]);
+            bytes.extend_from_slice(&ordinal.to_le_bytes());
             bytes.extend((0..16).map(|byte| byte + u8::try_from(ordinal).unwrap() * 16));
+            bytes.extend_from_slice(&[if ordinal == 1 { 0xff } else { 0 }; 16]);
             bytes.extend_from_slice(&[0; 8]);
         }
         bytes.extend_from_slice(&plain[HEADER_SIZE..]);
         let decoded = decode_capture(&bytes, "xp_test").unwrap();
         assert_eq!(decoded.events.len(), 1);
         assert_eq!(
+            decoded.devices[0].uuid,
+            "GPU-00010203-0405-0607-0809-0a0b0c0d0e0f"
+        );
+        assert_eq!(decoded.devices[0].gpu_uuid, None);
+        assert_eq!(
             decoded.devices[1],
             xprobe_protocol::CudaDevice {
                 device_id: 1,
-                uuid: "GPU-10111213-1415-1617-1819-1a1b1c1d1e1f".to_owned()
+                uuid: "MIG-10111213-1415-1617-1819-1a1b1c1d1e1f".to_owned(),
+                gpu_uuid: Some("GPU-ffffffff-ffff-ffff-ffff-ffffffffffff".to_owned()),
             }
         );
         // A table whose ordinals skip one is malformed.
         let mut skipped = bytes.clone();
-        skipped[HEADER_SIZE + 8 + 32..HEADER_SIZE + 8 + 36].copy_from_slice(&5_u32.to_le_bytes());
+        skipped[HEADER_SIZE + 8 + 48..HEADER_SIZE + 8 + 52].copy_from_slice(&5_u32.to_le_bytes());
         assert!(matches!(
             decode_capture(&skipped, "xp_test"),
             Err(CuptiDecodeError::InvalidDeviceTable(_))

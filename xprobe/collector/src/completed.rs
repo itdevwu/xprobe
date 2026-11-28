@@ -125,7 +125,8 @@ pub fn decode(bytes: &[u8], session_id: &str) -> Result<CompletedCapture, Comple
     if first == b'{' {
         decode_json(bytes)
     } else {
-        let capture = cupti::decode_capture(bytes, session_id)?;
+        let mut capture = cupti::decode_capture(bytes, session_id)?;
+        cupti::place_unknown_starts(&mut capture.events, &[]);
         // A snapshot that starts past record 0, or a ring dump that holds
         // fewer records than were taken, lacks the records in between.
         let held = capture

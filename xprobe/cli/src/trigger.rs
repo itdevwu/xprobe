@@ -121,7 +121,9 @@ impl TriggerEngine {
     /// Add newly read records. `overwritten` records were lost before this
     /// read and `dropped_total` is the capture's cumulative drop count; either
     /// marks the time this read covers as lost.
-    pub(crate) fn ingest(&mut self, events: Vec<Event>, overwritten: u64, dropped_total: u64) {
+    pub(crate) fn ingest(&mut self, mut events: Vec<Event>, overwritten: u64, dropped_total: u64) {
+        // Activity running at STOP is placed by its stream's earlier ends.
+        xprobe_collector::cupti::place_unknown_starts(&mut events, &self.retained);
         let batch_min = events.iter().map(|event| event.timestamp_ns).min();
         let batch_max = events.iter().map(|event| event.timestamp_ns).max();
         if overwritten != 0 || dropped_total > self.last_dropped {

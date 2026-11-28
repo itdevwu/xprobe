@@ -96,32 +96,105 @@ ARTIFACT_VALUES = {
     "duration", "latency", "caution", "longest_ns",
 }
 
+# Keys of an event's free-form `attributes` map, defined by the protocol
+# crate rather than the schema.
+EVENT_ATTRIBUTES = {"start_unknown"}
 
-def check_artifact_fields(workspace: pathlib.Path, reference: pathlib.Path, analyzer: pathlib.Path) -> None:
-    """Every field the artifact reference names exists in a schema or in the
-    analyzer's output, so the Skill never teaches a field that is gone."""
-    fields = set()
+# The schemas each section of the artifact reference describes; the
+# analyzer section is checked against the analyzer's output keys.
+ARTIFACT_SECTIONS = {
+    "Measurement result and graph result": [
+        "measurement-result", "measurement-graph-result",
+    ],
+    "Event JSONL and its manifest": ["event", "capture-manifest"],
+    "Inventories": [
+        "cpu-sample-inventory-result", "syscall-aggregate-result",
+        "aggregate-inventory-result", "python-sample-result", "python-sample-record",
+    ],
+    "Triggered capture result": ["trigger-result"],
+    "Triage result": ["triage-result"],
+    "Analyzer output": [],
+    "Perturbation": [],
+}
+
+
+def schema_fields(schema: dict) -> tuple[set, dict]:
+    """Every property name in a schema, and its root object."""
+    names = set()
 
     def walk(node: object) -> None:
         if isinstance(node, dict):
             properties = node.get("properties")
             if isinstance(properties, dict):
-                fields.update(properties)
+                names.update(properties)
             for value in node.values():
                 walk(value)
         elif isinstance(node, list):
             for value in node:
                 walk(value)
 
-    for schema in (workspace / "schemas").glob("*.schema.json"):
-        walk(json.loads(schema.read_text()))
+    walk(schema)
+    return names, schema
+
+
+def resolve_path(schema: dict, root: dict, parts: list[str]) -> bool:
+    """Whether `parts` is a property path from the schema's root object."""
+    definitions = root.get("$defs", {})
+
+    def objects(node: dict) -> list[dict]:
+        if "$ref" in node:
+            return objects(definitions[node["$ref"].rsplit("/", 1)[1]])
+        found = [node] if "properties" in node else []
+        for key in ("anyOf", "oneOf", "allOf"):
+            for option in node.get(key, []):
+                found += objects(option)
+        if "items" in node:
+            found += objects(node["items"])
+        return found
+
+    nodes = [schema]
+    for part in parts:
+        nodes = [
+            child
+            for node in nodes
+            for candidate in objects(node)
+            for name, child in candidate["properties"].items()
+            if name == part
+        ]
+        if not nodes:
+            return False
+    return True
+
+
+def check_artifact_fields(workspace: pathlib.Path, reference: pathlib.Path, analyzer: pathlib.Path) -> None:
+    """Every field the artifact reference names exists in the artifact its
+    section describes; a dotted path resolves from that artifact's root."""
     analyzer_text = analyzer.read_text()
-    text = reference.read_text()
-    for name in re.findall(r"`([a-z_][a-z0-9_.\[\]]*)`", text):
-        for part in filter(None, re.split(r"[.\[\]]", name)):
-            assert (
-                part in fields or f'"{part}"' in analyzer_text or part in ARTIFACT_VALUES
-            ), (reference.name, name)
+    event_source = (workspace / "xprobe/protocol/src/event.rs").read_text()
+    for attribute in EVENT_ATTRIBUTES:
+        assert f'"{attribute}"' in event_source, attribute
+    # The path check tells a field's own artifact level from a near miss.
+    python = json.loads((workspace / "schemas/python-sample-result.schema.json").read_text())
+    assert resolve_path(python, python, ["inventory", "gil_stack_groups"])
+    assert not resolve_path(python, python, ["collection", "gil_stack_groups"])
+    sections = re.split(r"^## (.+)$", reference.read_text(), flags=re.MULTILINE)
+    assert set(sections[1::2]) == set(ARTIFACT_SECTIONS), sections[1::2]
+    for title, body in zip(sections[1::2], sections[2::2]):
+        schemas = [
+            json.loads((workspace / f"schemas/{name}.schema.json").read_text())
+            for name in ARTIFACT_SECTIONS[title]
+        ]
+        names = set().union(*(schema_fields(schema)[0] for schema in schemas)) if schemas else set()
+        for cited in re.findall(r"`([a-z_][a-z0-9_.\[\]]*)`", body):
+            parts = [part for part in re.split(r"[.\[\]]", cited) if part]
+            if all(part in ARTIFACT_VALUES or part in EVENT_ATTRIBUTES for part in parts):
+                continue
+            if not schemas:
+                assert all(f'"{part}"' in analyzer_text for part in parts), (title, cited)
+            elif len(parts) > 1 and "." in cited:
+                assert any(resolve_path(schema, schema, parts) for schema in schemas), (title, cited)
+            else:
+                assert all(part in names for part in parts), (title, cited)
 
 
 def check_skill(workspace: pathlib.Path, binary: pathlib.Path) -> None:

@@ -11,9 +11,9 @@ the workload tell you, pick the evidence that tests it, read the artifact, and
 iterate. [Artifacts](references/artifacts.md) lists what every result and
 artifact contains and how to read it correctly; read it before analyzing one.
 
-Commands print JSON whenever stdout is not a terminal. Measurement, graph,
-trigger, and triage results use schema version `3.0`; other records and Event
-JSONL use `2.0`. Treat malformed output or an unknown version as an error.
+Commands print JSON whenever stdout is not a terminal. Each record states its
+`schema_version` (`3.0` or `2.0`), defined under `schemas/`. Treat malformed
+output or an unknown version as an error.
 
 ## Evidence to choose from
 

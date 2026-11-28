@@ -274,7 +274,11 @@ pub struct WallClock {
 #[serde(deny_unknown_fields)]
 pub struct CudaDevice {
     pub device_id: u32,
+    /// `GPU-…`, or `MIG-…` for a MIG instance, as `nvidia-smi -L` prints.
     pub uuid: String,
+    /// The physical GPU's `GPU-…` UUID when `uuid` names a MIG instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_uuid: Option<String>,
 }
 
 /// What is known about which events the capture could have recorded.

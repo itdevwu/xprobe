@@ -310,7 +310,8 @@ fn triage(request: &TriageRequest) -> Result<TriageResult, CommandFailure> {
             cuda_devices = collection.cuda_devices;
             let mut groups = inventory.groups;
             groups.sort_by_key(|group| std::cmp::Reverse(group.duration_ns.total));
-            groups.truncate(TOP);
+            // Rules attribute every group to its GPU; only the inline list
+            // is cut to the top groups.
             activity_groups = Some(groups);
             warnings.extend(activity_warnings);
             sources.push(source(
@@ -387,7 +388,12 @@ fn triage(request: &TriageRequest) -> Result<TriageResult, CommandFailure> {
         gil_released_proportion,
         syscalls: syscall_groups,
         gpu_devices,
-        gpu_activity: activity_groups.unwrap_or_default(),
+        gpu_activity: activity_groups
+            .map(|mut groups| {
+                groups.truncate(TOP);
+                groups
+            })
+            .unwrap_or_default(),
         cuda_devices,
         sources,
         not_covered: NOT_COVERED.iter().map(|item| (*item).to_owned()).collect(),

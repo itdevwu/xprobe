@@ -74,12 +74,12 @@ def read_capture(path: pathlib.Path) -> tuple[dict[str, int], list[dict[str, int
     # host-monotonic time (1) and peer copies (32) depend on the capture.
     assert header["feature_flags"] & ~(1 | 32) == 2 | 128, header
     count, entry_size = struct.unpack_from("<2I", data, HEADER.size)
-    assert entry_size == 32 and 0 < count <= 64, (count, entry_size)
+    assert entry_size == 48 and 0 < count <= 64, (count, entry_size)
     header["device_uuids"] = [
-        data[HEADER.size + 8 + index * 32 + 8 : HEADER.size + 8 + index * 32 + 24].hex()
+        data[HEADER.size + 8 + index * 48 + 8 : HEADER.size + 8 + index * 48 + 24].hex()
         for index in range(count)
     ]
-    start = HEADER.size + 8 + count * 32
+    start = HEADER.size + 8 + count * 48
     assert len(data) == start + header["record_count"] * RECORD.size
     records = [
         decode_record(data[offset : offset + RECORD.size])
