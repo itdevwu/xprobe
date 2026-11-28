@@ -3,8 +3,12 @@
 ## Sources of truth
 
 - Code, tests, and `schemas/` define implemented behavior.
-- `README.md` and `docs/` describe released behavior. Rewrite stale sections in
-  place when behavior changes instead of appending historical notes.
+- `README.md` and `docs/` describe current behavior. Rewrite stale sections in
+  place instead of appending historical version notes, and keep version strings
+  matched across manifests and docs.
+- Write docs, Skills, and comments in plain, direct engineering prose — skip
+  defensive disclaimers, walls of text, and jargon filler (e.g. "contracts",
+  "gates", repeating "bounded").
 - Verify bug reports and review claims against code and tests before changing
   or documenting anything.
 
