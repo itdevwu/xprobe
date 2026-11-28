@@ -912,9 +912,11 @@ fn select_endpoints<'a>(
     duration: Option<Duration>,
 ) -> Result<(Vec<&'a Event>, Vec<&'a Event>, ClockDomain), MeasureError> {
     let select = |selector: &Selector| {
+        // A start known only as running at STOP marks its stream busy; it
+        // is never a measured endpoint.
         let mut selected = events
             .iter()
-            .filter(|event| selector.matches(event))
+            .filter(|event| selector.matches(event) && !xprobe_protocol::start_unknown(event))
             .collect::<Vec<_>>();
         if matches!(selector, Selector::LaunchApi { .. }) {
             drop_nested_driver_launches(&mut selected);
