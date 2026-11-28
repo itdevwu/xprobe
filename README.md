@@ -13,11 +13,11 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/xprobe-flow-dark.svg">
-    <img alt="One xprobe measurement graph reports request to launch 1.14 ms, launch to kernel 99 µs, and kernel 1.2 µs on CPU and GPU timelines, keeping every raw event for offline analysis" src="docs/assets/xprobe-flow-light.svg" width="860">
+    <img alt="Live xprobe captures align a GPU idle bubble with Python GIL stacks on CLOCK_MONOTONIC, feed JSONL into an agent script, and verify an RSI optimization loop" src="docs/assets/xprobe-flow-light.svg" width="880">
   </picture>
 </p>
 
-<p align="center"><sub>Real numbers from the v0.6.0 release gate on an RTX 3060: a request → launch → kernel path.</sub></p>
+<p align="center"><sub>Illustrative RSI loop: live GPU bubble + Python GIL capture aligned on <code>CLOCK_MONOTONIC</code>, sliced in JSONL, patched, and re-verified.</sub></p>
 
 ## ⚡ Why xprobe?
 
@@ -131,4 +131,4 @@ Because concurrent captures on one host share `CLOCK_MONOTONIC`, you can also jo
 - [Releasing](docs/releasing.md)
 - [JSON Schemas](schemas/)
 
-Implemented behavior is defined by code, tests, and schemas. Licensed under Apache-2.0.
+Implemented behavior is defined by code, tests, and schemas. Licensed under Apache-2.0. README visuals embed subsets of [Maple Mono](https://github.com/subframe7536/maple-font) and [Geist](https://vercel.com/font) (SIL OFL-1.1).
