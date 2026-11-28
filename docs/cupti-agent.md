@@ -37,7 +37,7 @@ An aggregate `ARM` allocates a fixed `--max-groups` hash table instead of per-ev
 ### Capture window edges
 
 - Activity that ended before `ARM` is excluded; activity still running at `ARM` keeps its earlier start so overlapping work isn't hidden.
-- Activity still running at `STOP` keeps a start record so the stream and GPU stay busy through the capture end rather than looking idle. CUPTI's start for an in-flight record can be missing or unconverted, so the record is flagged (`XPROBE_CUPTI_RECORD_START_UNKNOWN`) without a time, skipped by the clock check, and placed by the CLI at its stream's previous end, or at the capture start when nothing else ran, with the `start_unknown` attribute. It never becomes a measured endpoint.
+- Activity still running at `STOP` keeps a start record so the stream and GPU stay busy through the capture end rather than looking idle. CUPTI may report no start for it, or one not yet converted to host time, so the Agent writes the record without a time and flags it (`XPROBE_CUPTI_RECORD_START_UNKNOWN`); the clock check skips it. The CLI sets its time to the stream's last activity end, or to the capture start if nothing else ran, and adds the `start_unknown` attribute. It is never used as a duration, gap, or latency endpoint.
 - Records with unavailable timestamps after the first timed activity count as dropped.
 
 ## Control and capture ABI

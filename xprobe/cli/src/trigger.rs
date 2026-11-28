@@ -133,7 +133,8 @@ fn stream_key(event: &Event) -> Option<StreamKey> {
     ))
 }
 
-/// Settled spans kept whole to replace a revoked longest span.
+/// How many of the longest settled spans to keep, so `longest` can fall back
+/// to the next one when a window is revoked.
 const SETTLED_TOP: usize = 16;
 
 /// Trigger state over the records read so far. It performs no I/O.
@@ -596,7 +597,7 @@ impl TriggerEngine {
 
     /// Cut every window once the capture stopped at `stopped_ns`
     /// (`CLOCK_MONOTONIC`). Windows are clipped to what the capture covered.
-    /// One that lost records is lost.
+    /// A window that lost records is not written.
     pub(crate) fn finish(&mut self, stopped_ns: u64) -> Vec<CutWindow> {
         let windows = std::mem::take(&mut self.closed)
             .into_iter()

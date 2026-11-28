@@ -197,7 +197,7 @@ Waits for rare slow spans using an in-Agent ring of `--max-events` records and w
 - `--trigger-duration-ms`: single kernel, copy, or memset duration.
 - `--trigger-latency-ms`: `--from`/`--to` CUDA edge latency under `--match`.
 
-Idle, gap, duration, and `stream-order` latency triggers record all GPU activity. Overwritten or dropped records invalidate overlapping windows (`lost_windows`, never written); an idle or gap window that a later record shows was busy is revoked (`revoked_windows`) and its slot reopens, so capture keeps waiting until the timeout. Latency and duration windows are written as fired. `observed` counts spans over the retained records plus those settled as records leave retention. With zero written windows, timeout returns `TRIGGER_NOT_OBSERVED` (with `longest_ns` in `details`), and all-lost windows return `EVENTS_DROPPED`. Emits `schemas/trigger-result.schema.json` (schema `3.0`).
+Idle, gap, duration, and `stream-order` latency triggers record all GPU activity. A window that overlaps overwritten or dropped records is not written and counts in `lost_windows`. If a record read later shows activity inside an idle or gap window, the window is dropped and counts in `revoked_windows`, and capture keeps waiting for another span until the timeout. Latency and duration windows are written as they fired. `observed` counts every span seen, including those whose records the CLI no longer holds. If no window is written, timeout returns `TRIGGER_NOT_OBSERVED` with `longest_ns` in `details`; if every window lost records, it returns `EVENTS_DROPPED`. Emits `schemas/trigger-result.schema.json` (schema `3.0`).
 
 ## Measurement graphs
 
