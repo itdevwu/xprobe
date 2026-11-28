@@ -6,8 +6,8 @@ Every `xprobe` command prints one JSON document to stdout when stdout is not a t
 
 | Mode | Artifact file path in stdout JSON | Main inline data in stdout JSON |
 | --- | --- | --- |
-| Single-edge `measure` | `evidence.artifact.path` (Event JSONL) | `measurement.latency_ns`, `samples`, `quality`, `evidence.exemplars`, `evidence.pairs` (with `--evidence full`) |
-| Graph `measure --spec` | `artifact.path` (also on each `edges[].evidence.artifact.path`) | `edges[].{name, measurement, samples, quality, evidence}` |
+| Single-edge `measure` | `evidence.artifact.path` (Event JSONL) | `measurement.{latency_ns, samples}`, `quality`, `evidence.exemplars`, `evidence.pairs` (with `--evidence full`) |
+| Graph `measure --spec` | `artifact.path` (also on each `edges[].evidence.artifact.path`) | `edges[].{name, measurement, quality, evidence}` |
 | `--python-sample` | `artifact.path` (Python sample JSONL) | `inventory.{gil_hotspots, gil_released_proportion, gil_stack_groups, thread_stack_groups, native_waits}`, `collection` |
 | `--trigger-*` | `windows[].artifact.path` (one Event JSONL per window) | `trigger`, `observed`, `windows[].{fired, start_ns, end_ns, truncated, longest}`, `collection` |
 | `--aggregate` | none (inline only) | `inventory.groups[]`, `collection.{cuda_devices, dropped_activities, table_utilization}` |
@@ -23,7 +23,7 @@ One JSON object per line (`schema_version: "2.0"`). Concrete shapes for the main
 
 ```json
 {"schema_version":"2.0","session_id":"s1","event_id":"e1","sequence":1,"source":"cupti_activity","event_type":"gpu_kernel_start","pid":4242,"tid":0,"timestamp_raw":1000,"timestamp_ns":1000,"clock_domain":"cupti_normalized_to_host_monotonic","cuda":{"device_id":0,"context_id":1,"stream_id":7,"correlation_id":99,"kernel_name":"flash_fwd","grid":{"x":64,"y":1,"z":1},"block":{"x":128,"y":1,"z":1}},"host":null,"nvtx":null,"attributes":{}}
-{"schema_version":"2.0","session_id":"s1","event_id":"e2","sequence":2,"source":"cupti_callback","event_type":"cuda_api_exit","pid":4242,"tid":4242,"timestamp_raw":950,"timestamp_ns":950,"clock_domain":"host_monotonic","cuda":{"correlation_id":99,"callback_domain":1,"callback_id":211},"host":null,"nvtx":null,"attributes":{"cuda_api_name":"cudaLaunchKernel"}}
+{"schema_version":"2.0","session_id":"s1","event_id":"e2","sequence":2,"source":"cupti_callback","event_type":"cuda_api_exit","pid":4242,"tid":4242,"timestamp_raw":950,"timestamp_ns":950,"clock_domain":"host_monotonic","cuda":{"correlation_id":99,"callback_domain":2,"callback_id":211},"host":null,"nvtx":null,"attributes":{"cuda_api_name":"cudaLaunchKernel","cuda_api_domain":"runtime_api"}}
 {"schema_version":"2.0","session_id":"s1","event_id":"e3","sequence":3,"source":"ebpf","event_type":"syscall_exit","pid":4242,"tid":4242,"timestamp_raw":900,"timestamp_ns":900,"clock_domain":"host_monotonic","cuda":null,"host":{"probe_kind":"syscall","symbol":"futex","return_value":0,"arguments":[]},"nvtx":null,"attributes":{}}
 ```
 
@@ -78,7 +78,7 @@ One line per sample at `result["artifact"]["path"]`:
 
 ## Inventory, measurement, and trigger stdout fields
 
-- **Exact / Graph**: `measurement.latency_ns.{min, mean, p50, p90, p95, p99, max}`, `samples.{matched, unmatched_start, unmatched_end, ambiguous, dropped}`, `quality.{verdict, issues}` (`good` or `caution`), `correlation.{method, confidence}`, `clock.{alignment, estimated_error_ns}`, `collection.{coverage, cupti, cuda_devices, wall_clock}`. `timed_out` stats are partial.
+- **Exact / Graph**: `measurement.latency_ns.{min, mean, p50, p90, p95, p99, max}`, `measurement.samples.{matched, unmatched_start, unmatched_end, ambiguous, dropped}`, `quality.{verdict, issues}` (`good` or `caution`), `correlation.{method, confidence}`, `clock.{alignment, estimated_error_ns}`, `collection.{coverage, cupti, cuda_devices, wall_clock}`. `timed_out` stats are partial.
 - **GPU `--aggregate`**: `inventory.groups[]` entries have `activity` (`kernel|memcpy|memset`), `name`, `name_complete`, `memcpy_kind`, `src_memory`, `dst_memory` (`pageable` = staged sync copy), `device_id`, `count`, `total_bytes`, `duration_ns.{min, mean, max, total}`, `start_selector_hint`, `end_selector_hint`.
 - **CPU `--cpu-sample`**: `inventory.hotspots[]` (`frame.{symbol, module_path, language}`, `exclusive_proportion`, `inclusive_proportion`, `entry_selector_hint`, `return_selector_hint`), `inventory.stack_groups[]`, `symbolization.python_status` (`inactive`/`unsupported` means native frames only), `collection.{lost_samples, truncated_stacks, threads_attached, threads_observed}`.
 - **Syscall `--syscall-aggregate`**: `inventory.groups[]` (`syscall_name`, `syscall_number`, `count`, `errors`, `duration_ns.{min, mean, max, total}`, `entry_selector_hint`, `exit_selector_hint`). Blocked time includes idle waiting.
