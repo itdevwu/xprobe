@@ -489,7 +489,19 @@ impl TriggerEngine {
             });
         }
         // Keep `capacity` records; the open window, including one just armed,
-        // holds its records until it closes, up to twice the bound.
+        // holds its records until it closes, up to twice the bound. Past the
+        // bound, a window whose post-roll records already arrived closes and
+        // keeps its own records.
+        if retained.len() > capacity.saturating_mul(2)
+            && let Some(last) = retained.last()
+            && pending
+                .as_ref()
+                .is_some_and(|open| !open.lost && last.timestamp_ns > open.end_ns)
+        {
+            let open = pending.take().expect("pending window was checked");
+            *cooldown_until_ns = open.end_ns;
+            closed.push(open);
+        }
         let excess = retained.len().saturating_sub(*capacity);
         let removable_before = |from: u64| {
             retained
@@ -1694,13 +1706,15 @@ mod tests {
     #[test]
     fn an_open_window_beyond_twice_retention_is_lost() {
         let mut engine = TriggerEngine::new(condition(TriggerKind::Gap, 10, 1), 4, 0);
+        // A 10 ms post-roll: the window runs to 30 ms.
+        engine.condition.post_ns = 10 * MS;
         engine.ingest(
             [kernel(0, MS, 0), kernel(20 * MS, 21 * MS, 2)].concat(),
             0,
             0,
         );
         engine.evaluate(Instant::now()).unwrap();
-        // Five more kernels arrive before the window closes.
+        // Five more kernels arrive inside the window before it closes.
         for index in 0..5 {
             engine.ingest(
                 kernel(
@@ -1864,6 +1878,35 @@ mod tests {
         let mut latency = TriggerEngine::new(condition(TriggerKind::Duration, 10, 1), 4, 0);
         latency.ingest(kernel(0, MS, 0), 0, 0);
         assert!(latency.open_starts.is_empty());
+    }
+
+    #[test]
+    fn records_after_an_open_window_close_it_instead_of_losing_it() {
+        let mut engine = TriggerEngine::new(condition(TriggerKind::Gap, 10, 1), 4, 0);
+        engine.ingest(
+            [kernel(0, MS, 0), kernel(20 * MS, 21 * MS, 2)].concat(),
+            0,
+            0,
+        );
+        engine.evaluate(Instant::now()).unwrap();
+        // The window runs to 22 ms; five kernels after it arrive before the
+        // settle time has passed.
+        for index in 0..5 {
+            engine.ingest(
+                kernel(
+                    23 * MS + index * MS,
+                    23 * MS + index * MS + 1,
+                    4 + index * 2,
+                ),
+                0,
+                0,
+            );
+            engine.evaluate(Instant::now()).unwrap();
+        }
+        assert!(engine.retained.len() <= 2 * 4 + 2);
+        assert!(engine.done());
+        assert_eq!(engine.finish(u64::MAX).len(), 1);
+        assert_eq!(engine.lost_windows(), 0);
     }
 
     #[test]
