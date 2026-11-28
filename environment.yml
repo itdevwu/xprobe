@@ -13,6 +13,7 @@ dependencies:
   - flex>=2.6
   - gawk>=5.3
   - gettext>=0.25
+  - gitlint-core>=0.19
   - just>=1.40
   - linux-perf>=7.1
   - make>=4.4

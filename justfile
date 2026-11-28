@@ -160,6 +160,10 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
+# Commit messages on this branch that are not on master yet.
+lint-commits range="origin/master..HEAD":
+    gitlint --commits {{range}}
+
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
 

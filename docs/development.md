@@ -22,6 +22,7 @@ Run `just --list` for the complete list. Key suites:
 | Recipe | What it tests | Notes |
 | --- | --- | --- |
 | `just test` | Rust unit/integration tests, CTest, CLI/Skill checks, `analyze_trace.py` fixtures | Offline, no GPU |
+| `just lint-commits` | Commit titles fit in 72 characters and follow emoji conventional commits; bodies wrap at 80 | Checks `origin/master..HEAD`; `gitlint install-hook` runs it on each commit |
 | `just test-agent-contract` | Public CLI shape, schemas, Skill links/flags/fields, analyzer fixtures | Run after CLI/schema/docs/Skill edits |
 | `just test-skill-install` | Real `npx skills` copy into isolated Codex, Claude Code, and Cursor homes | Needs Node.js |
 | `just test-install` | Archive install/uninstall, glibc 2.34 check, wheel/SBOM checks | Offline |
