@@ -55,7 +55,12 @@ if(XPROBE_CUPTI_INCLUDE_DIR AND XPROBE_CUPTI_LIBRARY)
   find_package(Threads REQUIRED)
   target_compile_definitions(xprobe-cupti PRIVATE XPROBE_HAS_CUPTI=1 _GNU_SOURCE)
   target_include_directories(xprobe-cupti SYSTEM PRIVATE "${XPROBE_CUPTI_INCLUDE_DIR}")
-  target_link_libraries(xprobe-cupti PRIVATE "${XPROBE_CUPTI_LIBRARY}" Threads::Threads)
+  target_link_libraries(
+    xprobe-cupti
+    PRIVATE "${XPROBE_CUPTI_LIBRARY}" Threads::Threads ${CMAKE_DL_LIBS}
+  )
+  # Fail at link time, not in the target process, on a missing symbol.
+  target_link_options(xprobe-cupti PRIVATE -Wl,--no-undefined)
   set_target_properties(
     xprobe-cupti
     PROPERTIES SKIP_BUILD_RPATH TRUE
