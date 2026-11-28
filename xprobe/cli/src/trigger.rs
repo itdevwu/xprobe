@@ -256,7 +256,8 @@ impl TriggerEngine {
 
     /// Place each start known only as running at STOP at its stream's latest
     /// end, the earliest it can have started, remembered across trimming;
-    /// with none, at the earliest record read. One with neither is dropped.
+    /// with none, at the earliest record read, or for host-clock records at
+    /// ARM. A raw-clock one with neither is dropped.
     fn place_unknown_starts(&mut self, events: &mut Vec<Event>) {
         for event in events.iter() {
             if activity_boundary(&event.event_type) == Some(ActivityBoundary::End)
@@ -283,7 +284,8 @@ impl TriggerEngine {
             }
             let placed = stream_key(event)
                 .and_then(|key| self.last_end.get(&key).copied())
-                .or(earliest);
+                .or(earliest)
+                .or((event.clock_domain != ClockDomain::Cupti).then_some(self.armed_ns));
             let Some(time) = placed else {
                 return false;
             };
@@ -458,6 +460,7 @@ impl TriggerEngine {
             ..
         } = self;
         let threshold = condition.threshold_ns;
+        let mut reopened = false;
         let mut found = trigger_spans(condition, retained)?;
         found.sort_by_key(|span| (span.start.timestamp_ns, span.end.timestamp_ns));
         *current = CurrentSpans::default();
@@ -501,6 +504,8 @@ impl TriggerEngine {
             let open = pending.take().expect("pending window was checked");
             *cooldown_until_ns = open.end_ns;
             closed.push(open);
+            // A span read earlier may take the next slot without new records.
+            reopened = true;
         }
         let excess = retained.len().saturating_sub(*capacity);
         let removable_before = |from: u64| {
@@ -538,6 +543,7 @@ impl TriggerEngine {
             );
         }
         drop(found);
+        self.dirty |= reopened;
         self.trim(removable);
         Ok(())
     }
@@ -1878,6 +1884,34 @@ mod tests {
         let mut latency = TriggerEngine::new(condition(TriggerKind::Duration, 10, 1), 4, 0);
         latency.ingest(kernel(0, MS, 0), 0, 0);
         assert!(latency.open_starts.is_empty());
+    }
+
+    #[test]
+    fn a_window_closed_by_later_traffic_lets_the_next_span_fire() {
+        let mut engine = TriggerEngine::new(condition(TriggerKind::Gap, 10, 2), 4, 0);
+        engine.ingest(
+            [kernel(0, MS, 0), kernel(20 * MS, 21 * MS, 2)].concat(),
+            0,
+            0,
+        );
+        engine.evaluate(Instant::now()).unwrap();
+        // One read past the first window holds a 28-40 ms gap.
+        engine.ingest(
+            [
+                kernel(23 * MS, 24 * MS, 4),
+                kernel(25 * MS, 26 * MS, 6),
+                kernel(27 * MS, 28 * MS, 8),
+                kernel(40 * MS, 41 * MS, 10),
+            ]
+            .concat(),
+            0,
+            0,
+        );
+        engine.evaluate(Instant::now()).unwrap();
+        engine.evaluate(Instant::now()).unwrap();
+        close(&mut engine);
+        assert!(engine.done());
+        assert_eq!(engine.finish(u64::MAX).len(), 2);
     }
 
     #[test]

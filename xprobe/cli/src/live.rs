@@ -1688,7 +1688,12 @@ pub(crate) fn completed_live_capture(
             events: {
                 // Place activity running at STOP before filtering by time.
                 let mut events = cuda.events.clone();
-                cupti::place_unknown_starts(&mut events, &[]);
+                let began = collection
+                    .baseline_timestamp
+                    .map_or(collection.capture_plan.start_ns, |baseline| {
+                        collection.capture_plan.start_ns.max(baseline + 1)
+                    });
+                cupti::place_unknown_starts(&mut events, &[], Some(began));
                 events.retain(|event| {
                     collection
                         .baseline_timestamp

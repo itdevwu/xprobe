@@ -54,9 +54,10 @@ use xprobe_protocol::{START_UNKNOWN_ATTRIBUTE, start_unknown};
 
 /// Give each activity that was running at STOP with an unknown start the
 /// latest end on its stream in `events` or `earlier`, the earliest it can
-/// have started; without one, the earliest activity time of its clock. One
-/// with no activity to place it by is dropped.
-pub fn place_unknown_starts(events: &mut Vec<Event>, earlier: &[Event]) {
+/// have started; without one, the earliest activity time of its clock, or
+/// for host-clock records `floor`, where the capture began. One with nothing
+/// to place it by is dropped.
+pub fn place_unknown_starts(events: &mut Vec<Event>, earlier: &[Event], floor: Option<u64>) {
     let stream = |event: &Event| {
         event.cuda.as_ref().map(|cuda| {
             (
@@ -97,7 +98,8 @@ pub fn place_unknown_starts(events: &mut Vec<Event>, earlier: &[Event]) {
                 .map(|other| other.timestamp_ns)
                 .min()
         };
-        placed.push((index, previous_end.or_else(earliest)));
+        let floor = floor.filter(|_| event.clock_domain != ClockDomain::Cupti);
+        placed.push((index, previous_end.or_else(earliest).or(floor)));
     }
     let mut dropped = Vec::new();
     for (index, time) in placed {
@@ -1581,7 +1583,7 @@ mod tests {
             // A stream with no earlier activity starts at the capture's first.
             event(9, EventType::GpuKernelStart, 0, true),
         ];
-        super::place_unknown_starts(&mut events, &earlier);
+        super::place_unknown_starts(&mut events, &earlier, None);
         let placed = events
             .iter()
             .map(|event| (event.cuda.as_ref().unwrap().stream_id, event.timestamp_ns))
@@ -1596,9 +1598,14 @@ mod tests {
             decoded.events[0].cuda.as_ref().unwrap().callback_domain,
             None
         );
-        // Nothing to place it by: the event is dropped.
+        // Alone, it starts where the capture began.
         let mut lonely = vec![event(7, EventType::GpuKernelStart, 0, true)];
-        super::place_unknown_starts(&mut lonely, &[]);
+        lonely[0].clock_domain = ClockDomain::CuptiNormalizedToHostMonotonic;
+        super::place_unknown_starts(&mut lonely, &[], Some(50));
+        assert_eq!(lonely[0].timestamp_ns, 50);
+        // Raw CUPTI time has no capture start to place it by.
+        let mut lonely = vec![event(7, EventType::GpuKernelStart, 0, true)];
+        super::place_unknown_starts(&mut lonely, &[], Some(50));
         assert_eq!(lonely.len(), 0);
     }
 
