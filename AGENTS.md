@@ -63,6 +63,9 @@
   orchestration to the caller rather than adding CLI commands or a service.
 - Skill tests check links, CLI flags, and cited schema fields instead of
   pinning prose.
+- User docs point to skills.sh (`npx skills add itdevwu/xprobe`), which
+  installs from `master`. To develop or test the Skill, install from the local
+  checkout or a GitHub tag URL.
 
 ## Releases & git
 

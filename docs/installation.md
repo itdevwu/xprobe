@@ -80,7 +80,13 @@ Uninstall removes only xprobe-owned files under `bin/xprobe`, `lib/xprobe`, `inc
 
 ## AI Agent Skill
 
-Install the `xprobe-perf-profiling` Skill for Claude Code, Codex, Cursor, and compatible agents (Node.js is needed only for the `skills` CLI):
+Install the `xprobe-perf-profiling` Skill for Claude Code, Codex, Cursor, and compatible agents from [skills.sh](https://skills.sh) (Node.js is needed only for the `skills` CLI):
+
+```bash
+npx skills add itdevwu/xprobe
+```
+
+This installs the Skill from the default branch. To pin it to this release:
 
 ```bash
 npx skills@1 add \

@@ -416,9 +416,11 @@ def check_installation_docs(workspace: pathlib.Path) -> None:
         "docs/agent-integration.md",
     ):
         document = (workspace / relative_path).read_text()
-        assert "npx skills@1 add" in document, relative_path
-        assert f"/v{release}/" in document, relative_path
-        assert f"/skills/{SKILL_NAME}" in document, relative_path
+        assert "npx skills add itdevwu/xprobe" in document, relative_path
+    installation = (workspace / "docs/installation.md").read_text()
+    assert "npx skills@1 add" in installation
+    assert f"/v{release}/" in installation
+    assert f"/skills/{SKILL_NAME}" in installation
 
 
 def main() -> None:

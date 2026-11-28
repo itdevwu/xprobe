@@ -9,12 +9,10 @@ The canonical Skill lives at `skills/xprobe-perf-profiling/SKILL.md`. `AGENTS.md
 The Skill follows the open Agent Skills format and works with Codex, Claude Code, Cursor, and compatible clients:
 
 ```bash
-npx skills@1 add \
-  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.3/skills/xprobe-perf-profiling \
-  --global
+npx skills add itdevwu/xprobe
 ```
 
-For non-interactive installs, add `--agent codex|claude-code|cursor --copy --yes`. Omit `--global` for repository-scoped installation. Keep the full directory intact so `references/`, `examples/`, and `scripts/analyze_trace.py` remain available.
+To pin a release or install non-interactively, see [Installation](installation.md#ai-agent-skill). Keep the full directory intact so `references/`, `examples/`, and `scripts/analyze_trace.py` remain available.
 
 The Skill focuses on what agents need to get right on the first try: exact stdout and JSONL artifact shapes (`references/data-format.md`), selector/graph syntax (`references/selectors.md`), composable one-off Python scripting recipes (cross-source, cross-process `CLOCK_MONOTONIC` alignment, `wall_clock` log joining, and RSI before/after diffs), and hard runtime limits.
 

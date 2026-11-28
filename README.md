@@ -54,12 +54,10 @@ Both ship the CLI plus CUDA 12 and CUDA 13 CUPTI Agents. See [Installation](docs
 ### AI Agent Skill (Claude Code, Codex, Cursor)
 
 ```bash
-npx skills@1 add \
-  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.3/skills/xprobe-perf-profiling \
-  --global
+npx skills add itdevwu/xprobe
 ```
 
-Installs the [`xprobe-perf-profiling`](skills/xprobe-perf-profiling/SKILL.md) skill with exact JSON/JSONL artifact layouts, one-off scripting recipes, RSI comparison patterns, and the bundled `analyze_trace.py` analyzer.
+Installs the [`xprobe-perf-profiling`](skills/xprobe-perf-profiling/SKILL.md) skill from [skills.sh](https://skills.sh) with exact JSON/JSONL artifact layouts, one-off scripting recipes, RSI comparison patterns, and the bundled `analyze_trace.py` analyzer. To pin the Skill to a release, see [Installation](docs/installation.md#ai-agent-skill).
 
 ## 🚀 Quick examples
 
