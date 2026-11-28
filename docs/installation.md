@@ -1,55 +1,30 @@
 # Installation
 
-The released xprobe package supports Linux x86_64 with glibc 2.34 or newer. It
-contains the CLI and separate CUDA 12 and CUDA 13 CUPTI Agents. A CUDA toolkit
-is not required to install xprobe; NVIDIA driver and CUPTI availability matter
-only when measuring GPU events.
+xprobe release packages target Linux x86_64 with glibc 2.34 or newer and include both the CLI and separate CUDA 12 / CUDA 13 CUPTI Agents. No CUDA toolkit is needed to install xprobe; the NVIDIA driver and CUPTI only matter when profiling GPU events.
 
-## Agent-managed installation
+## Python package (recommended)
 
-For agent use, install the version-matched Skill and let the agent bootstrap or
-repair the CLI under a writable prefix. This is the only installation command a
-user needs to run:
-
-```bash
-npx skills@1 add \
-  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.2/skills/xprobe-perf-profiling \
-  --global
-```
-
-The Skill verifies `xprobe --version`, installs the matching release when
-needed, and runs `doctor` when capabilities are unknown or an environment check
-fails. It has the live context needed to adjust PATH, prefix, namespace,
-permission, NVIDIA, CUDA, and CUPTI issues. Node.js is required only for Skill
-installation.
-
-## Python package
-
-The same CLI and both CUPTI Agents are published on PyPI as a
-`manylinux_2_34_x86_64` wheel with no Python dependencies:
+Published on PyPI as a `manylinux_2_34_x86_64` wheel with zero Python dependencies:
 
 ```bash
 pip install xprobe
 xprobe --version
 ```
 
-pip installs `xprobe` into the environment's `bin/` and the Agents into its
-`lib/xprobe/cuda12` and `lib/xprobe/cuda13`, the layout the CLI searches; this
-holds for virtual environments, conda, and `pip install --user`. The Skill and
-schemas are installed under `share/xprobe`. The wheel is built from the same
-verified files as the release archive.
+For pre-releases (`X.Y.Z.devN`), pass `--pre` (`pip install --pre xprobe`).
 
-## Direct CLI installation
+`pip` installs `xprobe` into `<env>/bin/` and the CUPTI Agents into `<env>/lib/xprobe/cuda12` and `cuda13` (the layout the CLI searches automatically), plus `schemas/` and `skills/` under `<env>/share/xprobe`. This works in virtualenvs, conda/mamba, and `pip install --user`.
 
-The versioned bootstrap installs to `~/.local` without root access:
+## Standalone release archive
+
+Install to `~/.local` without Python or root:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL \
   https://raw.githubusercontent.com/itdevwu/xprobe/v0.7.0-dev.2/install.sh | sh
 ```
 
-The bootstrap downloads the release archive and its SHA256 file, verifies the
-archive, and then installs this layout:
+The script downloads the release tarball and `.sha256`, verifies the digest, and installs:
 
 ```text
 ~/.local/bin/xprobe
@@ -59,8 +34,7 @@ archive, and then installs this layout:
 ~/.local/share/xprobe/
 ```
 
-Add `~/.local/bin` to `PATH` when it is not already present. To use another
-prefix, download the script and pass `--prefix`:
+Add `~/.local/bin` to `PATH` if needed. To install elsewhere, download and pass `--prefix` (use `sudo` for system directories like `/opt/xprobe` or `/usr/local`; the script never elevates privileges itself):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSLO \
@@ -68,12 +42,7 @@ curl --proto '=https' --tlsv1.2 -fsSLO \
 sh install.sh --prefix /opt/xprobe
 ```
 
-Writing a system prefix such as `/usr/local` may require running the downloaded
-script with `sudo`. The installer never elevates privileges itself.
-
-## Verify before installation
-
-For a fully explicit archive workflow:
+### Verify checksum, SBOM, and attestation
 
 ```bash
 version=0.7.0-dev.2
@@ -97,28 +66,21 @@ tar -xzf "$archive"
 "./xprobe-$version-linux-x86_64/install.sh"
 ```
 
-The checksum detects archive corruption. The two `gh` commands additionally
-require signed provenance and SPDX claims from this repository's release
-workflow on a GitHub-hosted runner. The downloaded SPDX JSON is the inspectable
-release SBOM. The unpacked package can also be run in place as long as its
-`bin` and `lib` layout remains together.
+The unpacked tarball can also be run in place as long as `bin/` and `lib/` stay together.
 
-## Upgrade and removal
+### Upgrade and uninstall
 
-Run the newer version's installer with the same prefix to replace the installed
-files. Remove an installation with the matching script:
+Re-run the new release's installer with the same `--prefix` to upgrade, or uninstall cleanly:
 
 ```bash
 sh install.sh --prefix "$HOME/.local" --uninstall
 ```
 
-The uninstall operation removes only xprobe-owned files below `bin/xprobe`,
-`lib/xprobe`, `include/xprobe`, and `share/xprobe`.
+Uninstall removes only xprobe-owned files under `bin/xprobe`, `lib/xprobe`, `include/xprobe`, and `share/xprobe`.
 
-## Manual Skill repair
+## AI Agent Skill
 
-The xprobe CLI works independently of an AI agent. When a Skill installation is
-missing or damaged, manually install the complete version-matched directory:
+Install the `xprobe-perf-profiling` Skill for Claude Code, Codex, Cursor, and compatible agents (Node.js is needed only for the `skills` CLI):
 
 ```bash
 npx skills@1 add \
@@ -126,8 +88,7 @@ npx skills@1 add \
   --global
 ```
 
-The command interactively selects among detected agents. A non-interactive
-installation names the target explicitly:
+For non-interactive installs:
 
 ```bash
 npx --yes skills@1 add \
@@ -135,25 +96,13 @@ npx --yes skills@1 add \
   --agent codex --global --copy --yes
 ```
 
-Use `claude-code` or `cursor` for those clients. Omit `--global` to install into
-the current project. Review the Skill before use because Agent Skills can direct
-an agent to execute commands with its granted permissions.
-
-Without Node.js, copy the complete `skills/xprobe-perf-profiling` directory
-from the release archive into the Skill directory documented by the target
-agent. Do not copy only `SKILL.md`; its references, examples, and trace-analysis
-script are part of the package.
+Use `claude-code` or `cursor` for those clients, or omit `--global` for project-scoped installation. Without Node.js, copy the entire `skills/xprobe-perf-profiling` directory from the release archive (`share/xprobe/skills/xprobe-perf-profiling`) into your agent's skills directory so `references/`, `examples/`, and `scripts/analyze_trace.py` stay intact.
 
 ## Runtime check
-
-After installing the CLI, run:
 
 ```bash
 xprobe --version
 xprobe doctor
 ```
 
-Host selectors require eBPF/perf permissions. Online CUDA Agent injection
-requires ptrace permission and a shared mount namespace with the target. Read
-the individual `doctor` checks rather than treating diagnostic completion as a
-claim that every collector is available.
+Host eBPF/perf collectors need BPF/perf permissions. Live CUDA Agent injection needs ptrace permission and a shared mount namespace with the target. Check the individual fields in `doctor` output (`ok: true` means diagnostics completed, not that every collector is enabled).
