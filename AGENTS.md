@@ -2,110 +2,90 @@
 
 ## Sources of truth
 
-- Code, tests, and checked-in JSON schemas define implemented behavior.
+- Code, tests, and `schemas/` define implemented behavior.
 - `README.md` and `docs/` describe released behavior. Rewrite stale sections in
-  place when behavior changes; do not append historical caveats or parallel
-  inventories.
-- Treat user reports and external reviews as evidence to investigate, not as
-  implemented fact. Verify claims about bounds, clocks, filtering, lifecycle,
-  and errors against code and tests before documenting or changing them.
+  place when behavior changes instead of appending historical notes.
+- Verify bug reports and review claims against code and tests before changing
+  or documenting anything.
 
-## Boundaries
+## Architecture & boundaries
 
-- The public CLI is exactly `doctor`, `discover`, `validate`, and `measure`.
-- Keep public contracts in `xprobe/protocol`, deterministic Linux logic in
-  `xprobe/core`, collection in `xprobe/collector`, matching in
-  `xprobe/correlator`, export in `xprobe/exporter`, and orchestration in the CLI.
-- Do not add a daemon or persistent session service without a concrete workflow
-  that cannot be expressed by the four bounded commands.
+- The public CLI is strictly `doctor`, `discover`, `validate`, and `measure`.
+  Do not add a daemon or persistent service unless a concrete workflow cannot
+  be expressed with these four commands.
+- Crate layout: public types and JSON schemas in `xprobe/protocol`,
+  deterministic Linux logic in `xprobe/core`, collection in `xprobe/collector`,
+  matching in `xprobe/correlator`, export in `xprobe/exporter`, and CLI
+  orchestration in `xprobe/cli`.
 - Keep eBPF and CUPTI callback hot paths bounded and free of blocking I/O.
-- Resolve architecture-specific syscall names in core. In BPF, filter process
-  identity and syscall number before reading scalar registers or reserving a
-  record. Arm multi-link collectors only after every link is attached.
+- Resolve arch-specific syscall names in `core`. In BPF, filter PID and syscall
+  number before reading scalar registers or reserving a record. Arm multi-link
+  collectors only after every link attaches.
 - Resolve runtime probes from mapped binary capabilities, not process names.
-  libbpf USDT attachment requires its support maps even when xprobe does not
-  read marker arguments.
+  libbpf USDT attachment needs its support maps even when marker arguments are
+  not read.
 
-## Failures and safety
+## Safety & error handling
 
 - Return malformed data, unexpected I/O, command failures, and cleanup failures
-  as explicit errors. Do not replace them with defaults or partial success.
-- Identify a process by PID plus procfs start time and verify it around attach.
+  explicitly; never substitute defaults or partial success.
+- Identify processes by PID plus procfs start time and re-verify around attach.
 - Every attach and injection path must restore target state on failure and have
   deterministic cleanup tests.
-- `validate` is read-only. `measure` may inject CUPTI only after validation
-  reports `injection_required`; log the mutation and include a JSON warning.
-- Stop CUPTI logically after collection. Do not `dlclose` the injected agent.
-- NVTX callback routing must be initialized before the target's first NVTX API
-  call. Once initialized, keep the CUPTI subscriber mapped and registered;
-  logical stop disables callback domains instead of unsubscribing it.
-- Correlate NVTX IDs as ordered lifecycles. Thread range keys reuse push levels,
-  and a bounded capture may end with one range open; retain earlier closed
-  pairs and report only the trailing start as unmatched.
-- Never collect pointer-referenced payloads, environments, or GPU buffer data by
-  default. Named tracepoints retain identity and timestamps unless a versioned
-  scalar payload is explicitly designed. Never describe temporal correlation
-  as exact causality.
-- Treat sampled hotspot proportions as estimates. Preserve sample loss, stack
-  truncation, thread coverage, symbol coverage, and native fallback when Python
-  semantic symbols are unavailable.
+- `validate` is read-only. `measure` injects CUPTI only after validation
+  reports `injection_required`, logs the mutation, and emits a JSON warning.
+- Stop CUPTI logically after collection; never `dlclose` the injected agent.
+- Initialize NVTX dispatch before the target's first NVTX call. Once
+  initialized, keep the CUPTI subscriber mapped and registered; logical stop
+  disables callback domains instead of unsubscribing.
+- Correlate NVTX IDs in order: thread range keys reuse push levels, and a
+  capture may end with one range open — keep earlier closed pairs and report
+  only the trailing start as unmatched.
+- Never read pointer-referenced payloads, environment variables, or GPU buffer
+  data by default. Named tracepoints record identity and timestamps only unless
+  a versioned scalar payload is explicitly added. Never label temporal
+  correlation as exact causality.
+- Treat sampled hotspot shares as estimates, and preserve sample loss, stack
+  truncation, thread/symbol coverage, and native fallback when Python symbols
+  are unavailable.
 
-## Agent workflow
+## Agent Skill
 
-- Follow `skills/xprobe-perf-profiling/SKILL.md` for profiling tasks.
-- The Skill documents xprobe commands, exact JSON/JSONL artifact shapes,
-  scripting recipes, and hard boundaries without prescribing a fixed procedure.
-  The caller's agent chooses sources and writes custom analysis or RSI scripts
-  for its workload. Triage is an optional same-window snapshot; prefer raw
-  inventory fields over its static `findings` ranking. `discover` is only for
-  CUDA context holders.
-- A stream gap is not device idle time, summed concurrent GPU duration is not
-  wall time, and raw `cupti` timestamps cannot be subtracted from host
-  monotonic timestamps.
-- Keep the Skill entry point short and each fact in one place. Keep reusable
-  analysis deterministic and bundled with the Skill (`analyze_trace.py`); keep
-  model orchestration in the caller rather than adding CLI commands or a
-  service. Skill tests check links, documented CLI flags, and schema field
-  names rather than pinning prose.
+- Use `skills/xprobe-perf-profiling/SKILL.md` for profiling tasks.
+- Keep the Skill short and focused on commands, exact JSON/JSONL artifact
+  shapes, scripting/RSI recipes, and hard runtime limits — not a fixed
+  investigation procedure.
+- Keep reusable analysis deterministic in `analyze_trace.py`; leave
+  orchestration to the caller rather than adding CLI commands or a service.
+- Skill tests check links, CLI flags, and cited schema fields instead of
+  pinning prose.
 
-## Release discipline
+## Releases & git
 
-- Start post-release work on a dedicated feature or fix branch. Rebase pull
-  requests into `master`; do not create merge commits.
-- Build Linux release artifacts on Ubuntu 22.04 and enforce a GLIBC_2.34 ceiling
-  for the CLI and every shipped Agent ELF.
-- A release is complete only after downloading the public archive, checking its
-  digest, testing installation, and inspecting all shipped ELF compatibility.
-- Retry CI only when logs identify a transient infrastructure failure. Preserve
-  real compiler, test, packaging, and compatibility failures for diagnosis.
-- Pin Rust in `rust-toolchain.toml`. Change the pin only in a dedicated change
-  and rerun lint and tests under the new compiler.
+- Start post-release work on a dedicated branch and rebase PRs onto `master`
+  (no merge commits).
+- Use emoji conventional commits, e.g. `🐛 fix: restore target registers`.
+- Build Linux release artifacts on Ubuntu 22.04 with a `GLIBC_2.34` ceiling for
+  the CLI and every shipped Agent `.so`. Follow `docs/releasing.md` to verify
+  the public archive, digest, installation, and ELF compatibility before
+  marking a release complete.
+- Change the Rust version in `rust-toolchain.toml` only in a dedicated commit,
+  then rerun lint and tests.
 
 ## Verification
 
-- Run `just` recipes inside the `xprobe-dev` Mamba environment from
-  `environment.yml`, for example `mamba run -n xprobe-dev just test`. A bare
-  host shell may lack Clang, Ninja, and autotools.
-- Set `PYTORCH_ENV` to an environment created from `environment-pytorch.yml`
-  for PyTorch live gates and `just test-release-live`.
-- Run `just fmt-check`, `just lint`, and `just test` for Rust changes.
-- Run `just test-bpf-live` for BPF attachment changes.
-- Run `just test-cupti-live` for CUPTI ABI or callback changes.
-- Run `just test-nvtx-live` for NVTX callback, filtering, or lifecycle changes.
-- Run `just test-injection-live` for injection or agent lifecycle changes.
-- Run `just test-multisource-live` for host/GPU orchestration changes.
-- Run `just test-trigger-live` for triggered capture or CUPTI ring changes.
-- Run `just test-python-sample-live` for CPython layout or sampler changes; add
-  a minor version by regenerating `tests/integration/python-layout/expected.json`
-  from its headers.
-- Run `just test-agent-contract` for CLI, schema, docs, or Skill changes.
-- Test bundled Skill scripts with deterministic fixtures and include them in
-  `just test-agent-contract`.
-- Run `just benchmark-gpu` for callback hot-path changes.
-- Run `just benchmark-aggregate` for aggregate inventory hot-path or capacity
-  changes.
-- Run `just benchmark-multiprocess` for concurrent worker orchestration changes.
-- Run `just benchmark-python-sampling` for Python sampler read-path changes.
-- Run `just benchmark-pytorch` for PyTorch workflow or framework-overhead
-  changes.
-- Use emoji conventional commits, for example `🐛 fix: restore target registers`.
+- Run `just` inside the `xprobe-dev` Mamba environment from `environment.yml`
+  (e.g. `mamba run -n xprobe-dev just test`); a bare shell may lack Clang,
+  Ninja, or autotools. Set `PYTORCH_ENV` (from `environment-pytorch.yml`) for
+  PyTorch live tests and `just test-release-live`.
+- Rust changes: `just fmt-check`, `just lint`, `just test`.
+- CLI, schema, docs, or Skill changes: `just test-agent-contract` (includes
+  deterministic fixture tests for bundled Skill scripts).
+- Subsystem live tests (run matching recipe for touched code): `test-bpf-live`,
+  `test-cupti-live`, `test-nvtx-live`, `test-injection-live`,
+  `test-multisource-live`, `test-trigger-live`, `test-python-sample-live` (when
+  adding a CPython minor version, regenerate
+  `tests/integration/python-layout/expected.json` from its headers).
+- Benchmarks (run matching recipe when touching hot paths or orchestration):
+  `benchmark-gpu`, `benchmark-aggregate`, `benchmark-multiprocess`,
+  `benchmark-python-sampling`, `benchmark-pytorch`.
