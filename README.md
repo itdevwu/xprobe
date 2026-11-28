@@ -42,7 +42,7 @@ analyze them however the problem demands:
 - **A quick broad look**: `--triage` runs several of these at once with
   rule-based hints, useful as a reference before choosing what to measure.
 
-It is built for agents: an [Agent Skill](skills/xprobe-measure-latency/SKILL.md)
+It is built for agents: an [Agent Skill](skills/xprobe-perf-profiling/SKILL.md)
 for Claude Code, Codex, and Cursor describes every artifact's fields instead of
 prescribing a procedure. Every capture is bounded by samples or duration,
 timeout, and capacity; there is no daemon; CUDA injection is disclosed before
@@ -55,7 +55,7 @@ only installation action required from the user:
 
 ```bash
 npx skills@1 add \
-  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.1/skills/xprobe-measure-latency \
+  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.1/skills/xprobe-perf-profiling \
   --global
 ```
 

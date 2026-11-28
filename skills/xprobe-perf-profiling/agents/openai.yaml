@@ -1,0 +1,4 @@
+interface:
+  display_name: "Xprobe Performance Profiling"
+  short_description: "Profile Linux CPU, Python GIL, syscalls, and CUDA/GPU workloads"
+  default_prompt: "Use $xprobe-perf-profiling to profile this workload, analyze the JSON/JSONL output, and pinpoint where time is spent."

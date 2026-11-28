@@ -12,19 +12,19 @@ install_for() {
   agent=$1
   home=$temporary_dir/$agent
   HOME=$home npx --yes skills@1.5.20 add "$root" \
-    --skill xprobe-measure-latency \
+    --skill xprobe-perf-profiling \
     --agent "$agent" \
     --global \
     --copy \
     --yes >/dev/null
 
   case $agent in
-    claude-code) installed=$home/.claude/skills/xprobe-measure-latency ;;
-    codex|cursor) installed=$home/.agents/skills/xprobe-measure-latency ;;
+    claude-code) installed=$home/.claude/skills/xprobe-perf-profiling ;;
+    codex|cursor) installed=$home/.agents/skills/xprobe-perf-profiling ;;
     *) printf 'unsupported test agent: %s\n' "$agent" >&2; exit 2 ;;
   esac
 
-  diff -r "$root/skills/xprobe-measure-latency" "$installed"
+  diff -r "$root/skills/xprobe-perf-profiling" "$installed"
 }
 
 install_for codex

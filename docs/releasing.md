@@ -6,9 +6,8 @@ then tag the merged commit. The steps below gate every release.
 ## 1. Prepare the version
 
 Bump the workspace version in `Cargo.toml` and `CMakeLists.txt`, the installer
-default in `install.sh`, the Skill's supported `major.minor.x` and install
-links in `skills/xprobe-measure-latency/references/setup.md`, and the versioned
-links in `README.md`, `docs/installation.md`, and `docs/agent-integration.md`.
+default in `install.sh`, and the versioned links in `README.md`,
+`docs/installation.md`, and `docs/agent-integration.md`.
 `just test-agent-contract` checks that these agree.
 
 A development release uses `X.Y.Z-dev.N` (CMake takes `X.Y.Z`). Its wheel is

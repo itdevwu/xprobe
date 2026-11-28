@@ -1,85 +1,70 @@
 {
   "scenarios": [
     {
-      "name": "existing_artifact",
-      "sources": ["skill"],
+      "name": "offline_recorrelate",
+      "sources": ["skill", "data_format"],
       "required": [
         "measure --input",
-        "skip installation",
-        "unless a new capture is required"
+        "scripts/analyze_trace.py",
+        ".manifest.json"
       ]
     },
     {
-      "name": "live_target",
-      "sources": ["skill"],
+      "name": "scripting_and_rsi",
+      "sources": ["skill", "data_format"],
       "required": [
-        "live target",
-        "representative cycle",
-        "validate",
-        "no fixed procedure"
+        "evidence.artifact.path",
+        "attributes.cuda_api_name",
+        "rsi",
+        "wall_clock"
       ]
     },
     {
-      "name": "triage_reference",
-      "sources": ["skill", "artifacts"],
-      "required": [
-        "--triage",
-        "a reference, not a verdict",
-        "not_covered",
-        "confirm a finding with a direct measurement"
-      ]
-    },
-    {
-      "name": "several_boundaries",
+      "name": "measurement_graph",
       "sources": ["skill", "selectors"],
       "required": [
-        "measurement graph",
-        "up to eight edges",
-        "at most two syscall, tracepoint, or usdt endpoints"
+        "measure --spec",
+        "1–8 endpoints",
+        "8 cupti agent filters"
       ]
     },
     {
-      "name": "gpu_idle",
-      "sources": ["skill", "artifacts"],
+      "name": "gpu_idle_and_trigger",
+      "sources": ["skill", "data_format"],
       "required": [
         "--trigger-idle-ms",
-        "a stream gap is not device idle time",
         "all_gpu_activity",
         "--slice-gap",
         "cuda_devices"
       ]
     },
     {
-      "name": "python_semantics",
-      "sources": ["skill", "artifacts", "selectors"],
+      "name": "python_sampling",
+      "sources": ["skill", "data_format", "selectors"],
       "required": [
-        "python_status",
-        "native frames only",
         "--python-sample",
-        "python:gc_start",
-        "check capability, not the process name"
+        "gil_hotspots",
+        "python_status",
+        "python:gc_start"
       ]
     },
     {
-      "name": "multi_process",
-      "sources": ["skill", "multi_process"],
+      "name": "cross_process_and_clocks",
+      "sources": ["skill", "data_format"],
       "required": [
-        "discover --pid root",
-        "pid plus process start time",
-        "do not cancel sibling commands",
-        "do not concatenate artifacts",
-        "compare their shares, never their timestamps"
+        "clock_monotonic",
+        "cupti_normalized_to_host_monotonic",
+        "discover",
+        "measure --input"
       ]
     },
     {
-      "name": "container_namespace",
-      "sources": ["skill", "setup"],
+      "name": "container_and_nvtx",
+      "sources": ["skill"],
       "required": [
-        "container target",
         "pid and mount namespaces",
-        "namespace-local pid",
-        "do not guess a pod, container, or pid",
-        "does not add capabilities"
+        "nvtx_injection64_path",
+        "ptrace"
       ]
     }
   ]

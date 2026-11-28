@@ -71,7 +71,7 @@ test -d "$prefix/share/xprobe/docs"
 test -d "$prefix/share/xprobe/schemas"
 test -d "$prefix/share/xprobe/skills"
 test -x \
-  "$prefix/share/xprobe/skills/xprobe-measure-latency/scripts/analyze_trace.py"
+  "$prefix/share/xprobe/skills/xprobe-perf-profiling/scripts/analyze_trace.py"
 "$prefix/bin/xprobe" --version
 
 HOME=$temporary_dir/home FAKE_GLIBC_VERSION=2.34 \

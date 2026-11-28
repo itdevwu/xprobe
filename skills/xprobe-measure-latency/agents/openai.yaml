@@ -1,4 +1,0 @@
-interface:
-  display_name: "Xprobe Workload Profiling"
-  short_description: "Measure and analyze CPU, Python, and GPU latency"
-  default_prompt: "Use $xprobe-measure-latency to measure and analyze where this workload's time goes."

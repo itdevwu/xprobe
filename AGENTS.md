@@ -52,22 +52,21 @@
 
 ## Agent workflow
 
-- Follow `skills/xprobe-measure-latency/SKILL.md` for measurement tasks.
-- The Skill describes the evidence each command produces and how to read it;
-  it does not prescribe an investigation order. The caller's agent chooses
-  sources from its own hypotheses. Triage is one optional broad look whose
-  rule-based findings are hints, not the entry point or a verdict. Existing
-  artifacts are analyzed offline, and selectors are never guessed. `discover`
-  is only for CUDA context holders.
-- Read the quality verdict, source coverage, process, device, and stream
-  identity, and profiler overhead before interpreting latency. A stream gap is
-  not device idle time, and summed concurrent GPU duration is not wall time.
-- Keep the Skill entry point short and each fact in one place. The Skill maps
-  each artifact's fields to what they answer and how they mislead; complete
-  definitions belong to schemas and flags to `--help`. Skill tests check
-  behavior, links, field names, and documented flags rather than pinning prose.
-- Keep reusable analysis deterministic and bundled with the Skill. Keep model
-  orchestration in the caller rather than adding CLI commands or a service.
+- Follow `skills/xprobe-perf-profiling/SKILL.md` for profiling tasks.
+- The Skill documents xprobe commands, exact JSON/JSONL artifact shapes,
+  scripting recipes, and hard boundaries without prescribing a fixed procedure.
+  The caller's agent chooses sources and writes custom analysis or RSI scripts
+  for its workload. Triage is an optional same-window snapshot; prefer raw
+  inventory fields over its static `findings` ranking. `discover` is only for
+  CUDA context holders.
+- A stream gap is not device idle time, summed concurrent GPU duration is not
+  wall time, and raw `cupti` timestamps cannot be subtracted from host
+  monotonic timestamps.
+- Keep the Skill entry point short and each fact in one place. Keep reusable
+  analysis deterministic and bundled with the Skill (`analyze_trace.py`); keep
+  model orchestration in the caller rather than adding CLI commands or a
+  service. Skill tests check links, documented CLI flags, and schema field
+  names rather than pinning prose.
 
 ## Release discipline
 

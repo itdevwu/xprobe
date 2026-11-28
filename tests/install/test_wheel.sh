@@ -32,7 +32,7 @@ for major in 12 13; do
     exit 1
   }
 done
-[[ -f "${work}/venv/share/xprobe/skills/xprobe-measure-latency/SKILL.md" ]] || {
+[[ -f "${work}/venv/share/xprobe/skills/xprobe-perf-profiling/SKILL.md" ]] || {
   echo "Skill was not installed under share/xprobe" >&2
   exit 1
 }

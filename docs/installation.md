@@ -13,7 +13,7 @@ user needs to run:
 
 ```bash
 npx skills@1 add \
-  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.1/skills/xprobe-measure-latency \
+  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.1/skills/xprobe-perf-profiling \
   --global
 ```
 
@@ -122,7 +122,7 @@ missing or damaged, manually install the complete version-matched directory:
 
 ```bash
 npx skills@1 add \
-  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.1/skills/xprobe-measure-latency \
+  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.1/skills/xprobe-perf-profiling \
   --global
 ```
 
@@ -131,7 +131,7 @@ installation names the target explicitly:
 
 ```bash
 npx --yes skills@1 add \
-  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.1/skills/xprobe-measure-latency \
+  https://github.com/itdevwu/xprobe/tree/v0.7.0-dev.1/skills/xprobe-perf-profiling \
   --agent codex --global --copy --yes
 ```
 
@@ -139,10 +139,10 @@ Use `claude-code` or `cursor` for those clients. Omit `--global` to install into
 the current project. Review the Skill before use because Agent Skills can direct
 an agent to execute commands with its granted permissions.
 
-Without Node.js, copy the complete `skills/xprobe-measure-latency` directory
+Without Node.js, copy the complete `skills/xprobe-perf-profiling` directory
 from the release archive into the Skill directory documented by the target
 agent. Do not copy only `SKILL.md`; its references, examples, and trace-analysis
-script are part of the contract.
+script are part of the package.
 
 ## Runtime check
 

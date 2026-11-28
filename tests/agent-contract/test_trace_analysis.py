@@ -55,7 +55,7 @@ def pair(sequence: int, kind: str, start: int, end: int, **kwargs: object) -> li
 
 def main() -> None:
     workspace = pathlib.Path(__file__).resolve().parents[2]
-    script = workspace / "skills/xprobe-measure-latency/scripts/analyze_trace.py"
+    script = workspace / "skills/xprobe-perf-profiling/scripts/analyze_trace.py"
     events = [
         *pair(
             1,

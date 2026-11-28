@@ -1,8 +1,8 @@
 ---
-description: Shared xprobe engineering and measurement workflow
+description: Shared xprobe engineering and profiling skill
 alwaysApply: true
 ---
 
-Follow `AGENTS.md` for repository engineering rules. For latency measurement
-tasks, follow `skills/xprobe-measure-latency/SKILL.md`. Do not create a
-Cursor-specific measurement workflow or reinterpret the checked-in JSON schemas.
+Follow `AGENTS.md` for repository engineering rules. For profiling tasks,
+follow `skills/xprobe-perf-profiling/SKILL.md`. Do not create a
+Cursor-specific profiling workflow or reinterpret the checked-in JSON schemas.
