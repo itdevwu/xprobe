@@ -147,10 +147,11 @@ pub fn activity_durations(events: &[Event]) -> Vec<Span<'_>> {
     ]
     .iter()
     .flat_map(|(start, end)| {
+        // A start known only as running at STOP has no duration.
         let pick = |kind: &EventType| {
             let mut picked = events
                 .iter()
-                .filter(|event| event.event_type == *kind)
+                .filter(|event| event.event_type == *kind && !xprobe_protocol::start_unknown(event))
                 .collect::<Vec<_>>();
             picked.sort_by_key(|event| event.timestamp_ns);
             picked
@@ -290,6 +291,17 @@ mod tests {
         assert_eq!(latencies(&device_idle(&events)), Vec::<u64>::new());
         // Its stream has no measurable gap before it.
         assert_eq!(latencies(&stream_gaps(&events)), [20]);
+    }
+
+    #[test]
+    fn a_marker_sharing_a_kernels_key_does_not_break_its_duration() {
+        let mut running = kernel((Some(5), None), 1, 1);
+        running[0].attributes.insert(
+            xprobe_protocol::START_UNKNOWN_ATTRIBUTE.to_owned(),
+            true.into(),
+        );
+        let events = [kernel((Some(0), Some(10)), 1, 1), running].concat();
+        assert_eq!(latencies(&super::activity_durations(&events)), [10]);
     }
 
     #[test]

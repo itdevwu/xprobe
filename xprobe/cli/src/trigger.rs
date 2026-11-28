@@ -39,6 +39,8 @@ struct Pending {
     start_ns: u64,
     end_ns: u64,
     fired_at: Instant,
+    /// The read the window fired after; records from later reads are late.
+    fired_read: u64,
     /// Records the window may hold were lost: trimmed before it fired,
     /// reported lost after it fired, or beyond the retention bound.
     lost: bool,
@@ -87,12 +89,43 @@ pub(crate) struct CutWindow {
     pub(crate) longest: Vec<MatchedEventPair>,
 }
 
+/// One GPU activity: process, device, context, stream, kind, correlation
+/// ID, and kernel name.
+type ActivityKey = (
+    u32,
+    Option<u32>,
+    Option<u32>,
+    Option<u64>,
+    u8,
+    Option<u32>,
+    Option<String>,
+);
+
+fn activity_key(event: &Event) -> Option<ActivityKey> {
+    let cuda = event.cuda.as_ref()?;
+    let family = match event.event_type {
+        EventType::GpuKernelStart | EventType::GpuKernelEnd => 0,
+        EventType::GpuMemcpyStart | EventType::GpuMemcpyEnd => 1,
+        EventType::GpuMemsetStart | EventType::GpuMemsetEnd => 2,
+        _ => return None,
+    };
+    Some((
+        event.pid,
+        cuda.device_id,
+        cuda.context_id,
+        cuda.stream_id,
+        family,
+        cuda.correlation_id,
+        cuda.kernel_name.clone(),
+    ))
+}
+
 /// Trigger state over the records read so far. It performs no I/O.
 pub(crate) struct TriggerEngine {
     condition: TriggerCondition,
     capacity: usize,
     retained: Vec<Event>,
-    /// Spans already evaluated, by the sequence numbers of their events.
+    /// Spans that fired a window, by the sequence numbers of their events.
     seen: BTreeSet<(u64, u64)>,
     /// Timestamp intervals in which records were overwritten or dropped.
     losses: Vec<(u64, u64)>,
@@ -100,10 +133,13 @@ pub(crate) struct TriggerEngine {
     trimmed_through_ns: Option<u64>,
     last_batch_min_ns: Option<u64>,
     last_dropped: u64,
+    /// Reads ingested so far.
+    reads: u64,
+    /// Activity starts whose end has not arrived, with the read each came in.
+    open_starts: BTreeMap<ActivityKey, Vec<(u64, u64)>>,
     /// Spans whose records left retention; their counts are final.
     settled: TriggerObservation,
-    /// Spans over the retained records as of the last evaluation, recomputed
-    /// each time so late records revise them.
+    /// Spans over the retained records as of the last evaluation.
     current: CurrentSpans,
     pending: Option<Pending>,
     /// Windows whose post-roll has arrived. They are cut only after the
@@ -116,7 +152,7 @@ pub(crate) struct TriggerEngine {
     armed_ns: u64,
     /// Earliest and latest timestamps ever read.
     observed: Option<(u64, u64)>,
-    /// New records arrived since the last evaluation.
+    /// Records or window slots changed since the last evaluation.
     dirty: bool,
 }
 
@@ -134,6 +170,8 @@ impl TriggerEngine {
             trimmed_through_ns: None,
             last_batch_min_ns: None,
             last_dropped: 0,
+            reads: 0,
+            open_starts: BTreeMap::new(),
             settled: TriggerObservation {
                 spans: 0,
                 over_threshold: 0,
@@ -154,7 +192,9 @@ impl TriggerEngine {
     pub(crate) fn ingest(&mut self, mut events: Vec<Event>, overwritten: u64, dropped_total: u64) {
         // Activity running at STOP is placed by its stream's earlier ends.
         xprobe_collector::cupti::place_unknown_starts(&mut events, &self.retained);
-        let batch_min = events.iter().map(|event| event.timestamp_ns).min();
+        events.sort_by_key(|event| (event.timestamp_ns, event.sequence));
+        self.reads += 1;
+        let batch_min = events.first().map(|event| event.timestamp_ns);
         let batch_max = events.iter().map(|event| event.timestamp_ns).max();
         if overwritten != 0 || dropped_total > self.last_dropped {
             // Lost records were delivered between the previous read and this
@@ -179,6 +219,7 @@ impl TriggerEngine {
             }
         }
         self.last_dropped = self.last_dropped.max(dropped_total);
+        self.revoke_by_late_records(&events);
         if let (Some(low), Some(high)) = (batch_min, batch_max) {
             self.last_batch_min_ns = Some(low);
             self.observed = Some(
@@ -188,46 +229,209 @@ impl TriggerEngine {
             self.dirty = true;
         }
         self.retained.extend(events);
-        self.trim();
     }
 
-    /// Keep at most `capacity` records. The open window's records stay
-    /// retained until it closes; a closed window keeps its trimmed records,
-    /// including late ones, until it is cut.
-    fn trim(&mut self) {
-        let Some(excess) = self.retained.len().checked_sub(self.capacity) else {
-            return;
-        };
-        if excess == 0 {
+    /// Revoke idle and gap windows that records from this read show were
+    /// busy. Everything read before a window fired was already part of the
+    /// spans that fired it, so only later records can contradict it: a
+    /// boundary inside the span, a later activity that ran across it, or a
+    /// start still running at STOP that began before its end.
+    fn revoke_by_late_records(&mut self, batch: &[Event]) {
+        let read = self.reads;
+        let kind = self.condition.kind;
+        let mut covered = Vec::new();
+        for event in batch {
+            let Some(key) = activity_key(event) else {
+                continue;
+            };
+            let late_interval = match activity_boundary(&event.event_type) {
+                Some(ActivityBoundary::Start) => {
+                    if !xprobe_protocol::start_unknown(event) {
+                        self.open_starts
+                            .entry(key.clone())
+                            .or_default()
+                            .push((event.timestamp_ns, read));
+                    }
+                    None
+                }
+                _ => self.open_starts.get_mut(&key).and_then(|starts| {
+                    let index = starts
+                        .iter()
+                        .position(|(start, _)| *start <= event.timestamp_ns)?;
+                    let (start, from_read) = starts.remove(index);
+                    Some((start, from_read))
+                }),
+            };
+            covered.push((event, key, late_interval));
+        }
+        self.open_starts.retain(|_, starts| !starts.is_empty());
+        if !matches!(kind, TriggerKind::Idle | TriggerKind::Gap) {
             return;
         }
-        // The open window holds retention up to twice the bound; beyond
-        // that it is lost rather than grow without limit.
-        if self.retained.len() > self.capacity.saturating_mul(2)
-            && let Some(open) = self.pending.as_mut()
+        let busy = |window: &Pending| {
+            if window.lost {
+                return false;
+            }
+            let Some(scope) = activity_key(&window.fired.start) else {
+                return false;
+            };
+            let (from, to) = (
+                window.fired.start.timestamp_ns,
+                window.fired.end.timestamp_ns,
+            );
+            covered.iter().any(|(event, key, interval)| {
+                let same_place = (key.0, key.1) == (scope.0, scope.1)
+                    && (kind == TriggerKind::Idle || (key.2, key.3) == (scope.2, scope.3));
+                if !same_place {
+                    return false;
+                }
+                let at = event.timestamp_ns;
+                at < to && (from < at || xprobe_protocol::start_unknown(event))
+                    || interval.is_some_and(|(start, from_read)| {
+                        from_read > window.fired_read && start <= from && at >= to
+                    })
+            })
+        };
+        let before = self.closed.len();
+        self.closed.retain(|window| !busy(window));
+        let mut revoked = before - self.closed.len();
+        if self.pending.as_ref().is_some_and(busy) {
+            self.pending = None;
+            revoked += 1;
+        }
+        self.revoke(revoked);
+    }
+
+    /// Count `revoked` windows and reopen their slots.
+    fn revoke(&mut self, revoked: usize) {
+        if revoked == 0 {
+            return;
+        }
+        self.revoked_windows += u32::try_from(revoked).unwrap_or(u32::MAX);
+        self.cooldown_until_ns = self
+            .closed
+            .iter()
+            .map(|window| window.end_ns)
+            .max()
+            .unwrap_or(0);
+        self.dirty = true;
+    }
+
+    /// Evaluate the spans over the retained records once: count them, revoke
+    /// latency and duration windows whose span re-pairing undid, arm a window
+    /// on the first new span that crosses the threshold while a slot is
+    /// free, and trim retention to `capacity`, settling the spans of the
+    /// records it drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeasureError`] when a latency trigger's selectors or policy
+    /// cannot correlate the records.
+    pub(crate) fn evaluate(&mut self, now: Instant) -> Result<(), MeasureError> {
+        if !std::mem::take(&mut self.dirty) {
+            return Ok(());
+        }
+        self.retained
+            .sort_by_key(|event| (event.timestamp_ns, event.sequence));
+        let Self {
+            condition,
+            capacity,
+            retained,
+            seen,
+            settled,
+            current,
+            pending,
+            closed,
+            cooldown_until_ns,
+            armed_ns,
+            trimmed_through_ns,
+            reads,
+            ..
+        } = self;
+        let threshold = condition.threshold_ns;
+        let mut found = trigger_spans(condition, retained)?;
+        found.sort_by_key(|span| (span.start.timestamp_ns, span.end.timestamp_ns));
+        *current = CurrentSpans::default();
+        for span in &found {
+            current.record(span, threshold);
+        }
+        // A re-paired latency or duration span is checked while its records
+        // are retained; idle and gap windows are checked as records arrive.
+        let revoked = revoke_unpaired(
+            condition.kind,
+            &found,
+            threshold,
+            retained
+                .first()
+                .map_or(u64::MAX, |event| event.timestamp_ns),
+            pending,
+            closed,
+        );
+        if revoked != 0 {
+            *cooldown_until_ns = closed.iter().map(|window| window.end_ns).max().unwrap_or(0);
+        }
+        for span in found.iter().filter(|span| span.latency_ns >= threshold) {
+            if pending.is_some() || (closed.len() as u64) >= u64::from(condition.windows) {
+                break;
+            }
+            let key = (span.start.sequence, span.end.sequence);
+            // A span that began before ARM has no captured pre-roll; one that
+            // already fired, even if later revoked, never fires again.
+            let before_arm = span.start.clock_domain != ClockDomain::Cupti
+                && span.start.timestamp_ns < *armed_ns;
+            if before_arm || seen.contains(&key) || span.start.timestamp_ns < *cooldown_until_ns {
+                continue;
+            }
+            seen.insert(key);
+            let start_ns = span.start.timestamp_ns.saturating_sub(condition.pre_ns);
+            *pending = Some(Pending {
+                start_ns,
+                end_ns: span.end.timestamp_ns.saturating_add(condition.post_ns),
+                fired: pair(span),
+                fired_at: now,
+                fired_read: *reads,
+                lost: trimmed_through_ns.is_some_and(|through| through >= start_ns),
+                kept: Vec::new(),
+            });
+        }
+        // Keep `capacity` records; the open window, including one just armed,
+        // holds its records until it closes, up to twice the bound.
+        let excess = retained.len().saturating_sub(*capacity);
+        if retained.len() > capacity.saturating_mul(2)
+            && let Some(open) = pending.as_mut()
         {
             open.lost = true;
         }
-        let protected_from = self
-            .pending
+        let protected_from = pending
             .as_ref()
             .filter(|open| !open.lost)
             .map_or(u64::MAX, |open| open.start_ns);
-        self.retained.sort_by_key(|event| event.timestamp_ns);
-        let removable = self
-            .retained
+        let removable = retained
             .iter()
             .take(excess)
             .take_while(|event| event.timestamp_ns < protected_from)
             .count();
+        // Spans that touch records about to leave retention are settled.
+        if removable != 0 {
+            let leaving = retained[..removable]
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<BTreeSet<_>>();
+            settle(settled, current, &found, &leaving, threshold);
+        }
+        drop(found);
+        self.revoke(revoked);
+        self.trim(removable);
+        Ok(())
+    }
+
+    /// Drop the oldest `removable` retained records. A closed window keeps
+    /// its own records, including late ones, until it is cut.
+    fn trim(&mut self, removable: usize) {
         if removable == 0 {
             return;
         }
-        self.settle_spans(removable);
         let removed = self.retained.drain(..removable).collect::<Vec<_>>();
-        // The spans over what remains are recounted at the next evaluation.
-        self.current = CurrentSpans::default();
-        self.dirty = true;
         for window in self.closed.iter_mut().filter(|window| !window.lost) {
             window.kept.extend(
                 removed
@@ -252,131 +456,6 @@ impl TriggerEngine {
         self.seen.retain(|(start, _)| *start >= oldest);
     }
 
-    /// Count, as settled, every span that touches the first `removable`
-    /// retained records, from spans over the records as they stand now.
-    fn settle_spans(&mut self, removable: usize) {
-        let gone = self.retained[..removable]
-            .iter()
-            .map(|event| event.sequence)
-            .collect::<BTreeSet<_>>();
-        // These records already passed evaluation, so this cannot fail.
-        let spans = trigger_spans(&self.condition, &self.retained).unwrap_or_default();
-        for span in spans
-            .iter()
-            .filter(|span| gone.contains(&span.start.sequence) || gone.contains(&span.end.sequence))
-        {
-            self.settled.spans += 1;
-            if span.latency_ns >= self.condition.threshold_ns {
-                self.settled.over_threshold += 1;
-            }
-            if self
-                .settled
-                .longest
-                .as_ref()
-                .is_none_or(|longest| span.latency_ns > longest.latency_ns)
-            {
-                self.settled.longest = Some(pair(span));
-            }
-        }
-    }
-
-    /// Recheck open and closed windows: one whose idle time or stream gap
-    /// is now covered by activity is revoked at once and its slot freed, so
-    /// the capture keeps waiting for a real one. Lost windows stay lost.
-    fn revoke_stale_windows(&mut self) {
-        let kind = self.condition.kind;
-        let retained = &self.retained;
-        let stale = |window: &Pending| {
-            !window.lost
-                && span_holds(kind, &window.fired, window.kept.iter().chain(retained))
-                    == Some(false)
-        };
-        let before = self.closed.len();
-        self.closed.retain(|window| !stale(window));
-        let mut revoked = before - self.closed.len();
-        if self.pending.as_ref().is_some_and(stale) {
-            self.pending = None;
-            revoked += 1;
-        }
-        if revoked != 0 {
-            self.revoked_windows += u32::try_from(revoked).unwrap_or(u32::MAX);
-            self.cooldown_until_ns = self
-                .closed
-                .iter()
-                .map(|window| window.end_ns)
-                .max()
-                .unwrap_or(0);
-        }
-    }
-
-    /// Evaluate spans not seen before and arm a window on the first one
-    /// that crosses the threshold.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MeasureError`] when a latency trigger's selectors or policy
-    /// cannot correlate the records.
-    pub(crate) fn evaluate(&mut self, now: Instant) -> Result<(), MeasureError> {
-        if !std::mem::take(&mut self.dirty) {
-            return Ok(());
-        }
-        let Self {
-            condition,
-            retained,
-            current,
-            ..
-        } = self;
-        let mut found = trigger_spans(condition, retained)?;
-        found.sort_by_key(|span| (span.start.timestamp_ns, span.end.timestamp_ns));
-        *current = CurrentSpans::default();
-        for span in &found {
-            current.record(span, condition.threshold_ns);
-        }
-        let candidates = found
-            .into_iter()
-            .filter(|span| span.latency_ns >= condition.threshold_ns)
-            .map(|span| pair(&span))
-            .collect::<Vec<_>>();
-        // Revoke first, so a slot it frees can take a span from this batch.
-        self.revoke_stale_windows();
-        let Self {
-            condition,
-            seen,
-            pending,
-            closed,
-            cooldown_until_ns,
-            armed_ns,
-            trimmed_through_ns,
-            ..
-        } = self;
-        for span in candidates {
-            let key = (span.start.sequence, span.end.sequence);
-            // A span that began before ARM has no captured pre-roll; one that
-            // already fired, even if later revoked, never fires again.
-            let before_arm = span.start.clock_domain != ClockDomain::Cupti
-                && span.start.timestamp_ns < *armed_ns;
-            if before_arm || seen.contains(&key) {
-                continue;
-            }
-            if pending.is_none()
-                && (closed.len() as u64) < u64::from(condition.windows)
-                && span.start.timestamp_ns >= *cooldown_until_ns
-            {
-                seen.insert(key);
-                let start_ns = span.start.timestamp_ns.saturating_sub(condition.pre_ns);
-                *pending = Some(Pending {
-                    start_ns,
-                    end_ns: span.end.timestamp_ns.saturating_add(condition.post_ns),
-                    fired: span,
-                    fired_at: now,
-                    lost: trimmed_through_ns.is_some_and(|through| through >= start_ns),
-                    kept: Vec::new(),
-                });
-            }
-        }
-        Ok(())
-    }
-
     /// Close the pending window once its post-roll has had time to arrive.
     pub(crate) fn close_window(&mut self, now: Instant, settle: Duration) {
         let Some(pending) = self.pending.as_ref() else {
@@ -388,12 +467,14 @@ impl TriggerEngine {
         let pending = self.pending.take().expect("pending window was checked");
         self.cooldown_until_ns = pending.end_ns;
         self.closed.push(pending);
+        // A span read earlier may take the next slot without new records.
+        self.dirty = true;
     }
 
     /// Cut every window once the capture stopped at `stopped_ns`
     /// (`CLOCK_MONOTONIC`). Windows are clipped to what the capture covered.
-    /// One that lost records is lost; one whose firing span no longer
-    /// crosses the threshold with every record in is revoked.
+    /// One that lost records is lost; a latency or duration window whose
+    /// span no longer pairs with every record in is revoked.
     pub(crate) fn finish(&mut self, stopped_ns: u64) -> Vec<CutWindow> {
         let windows = std::mem::take(&mut self.closed)
             .into_iter()
@@ -431,9 +512,6 @@ impl TriggerEngine {
         if lost {
             return Cut::Lost;
         }
-        // Each record is either still retained or kept by the window. Spans
-        // are re-evaluated on all of them, so boundaries outside the window
-        // keep their context; only the export is cut to the window.
         let mut context = window
             .kept
             .into_iter()
@@ -443,17 +521,19 @@ impl TriggerEngine {
         let inside = |event: &Event| (start_ns..=end_ns).contains(&event.timestamp_ns);
         // These records already passed evaluation, so this cannot fail.
         let spans = trigger_spans(&self.condition, &context).unwrap_or_default();
-        let holds =
-            span_holds(self.condition.kind, &window.fired, context.iter()).unwrap_or_else(|| {
-                // A latency edge is re-paired with every record in.
-                let fired = (window.fired.start.sequence, window.fired.end.sequence);
-                spans.iter().any(|span| {
-                    (span.start.sequence, span.end.sequence) == fired
-                        && span.latency_ns >= self.condition.threshold_ns
-                })
-            });
-        if !holds {
-            return Cut::Revoked;
+        // Idle and gap windows were checked against every later record as it
+        // arrived; a latency or duration span is re-paired with all of them.
+        if matches!(
+            self.condition.kind,
+            TriggerKind::Latency | TriggerKind::Duration
+        ) {
+            let fired = (window.fired.start.sequence, window.fired.end.sequence);
+            if !spans.iter().any(|span| {
+                (span.start.sequence, span.end.sequence) == fired
+                    && span.latency_ns >= self.condition.threshold_ns
+            }) {
+                return Cut::Revoked;
+            }
         }
         let mut longest = spans
             .iter()
@@ -464,13 +544,12 @@ impl TriggerEngine {
         longest.truncate(WINDOW_LONGEST);
         drop(spans);
         context.retain(|event| inside(event));
-        let events = context;
         Cut::Written(Box::new(CutWindow {
             fired: window.fired,
             start_ns,
             end_ns,
             truncated,
-            events,
+            events: context,
             longest,
         }))
     }
@@ -502,84 +581,72 @@ impl TriggerEngine {
     }
 }
 
-/// Whether a fired idle span or stream gap still holds over `events`: no
-/// other activity of its device (idle) or stream (gap) began or ended inside
-/// it, and none ran across it. An activity's end with no start in `events`
-/// began before them, and a start with no end was still running, so both run
-/// across any span they bracket. `None` for kinds checked by re-pairing.
-fn span_holds<'a>(
+/// Revoke latency and duration windows whose span no longer pairs while its
+/// records are retained (from `oldest` on). Returns how many were revoked.
+fn revoke_unpaired(
     kind: TriggerKind,
-    fired: &MatchedEventPair,
-    events: impl Iterator<Item = &'a Event>,
-) -> Option<bool> {
-    let device = |event: &Event| {
-        event
-            .cuda
-            .as_ref()
-            .map(|cuda| (event.pid, cuda.device_id, cuda.context_id, cuda.stream_id))
-    };
-    let scope = match kind {
-        TriggerKind::Duration => return Some(true),
-        TriggerKind::Latency => return None,
-        TriggerKind::Gap => device(&fired.start),
-        TriggerKind::Idle => {
-            device(&fired.start).map(|(pid, device, _, _)| (pid, device, None, None))
-        }
-    }?;
-    let in_scope = |event: &&Event| {
-        activity_boundary(&event.event_type).is_some()
-            && device(event).is_some_and(|(pid, device_id, context, stream)| match kind {
-                TriggerKind::Idle => (pid, device_id) == (scope.0, scope.1),
-                _ => (pid, device_id, context, stream) == scope,
-            })
-    };
-    let (from, to) = (fired.start.timestamp_ns, fired.end.timestamp_ns);
-    let activity = |event: &Event| {
-        let cuda = event.cuda.as_ref();
-        (
-            matches!(
-                event.event_type,
-                EventType::GpuKernelStart | EventType::GpuKernelEnd
-            ),
-            matches!(
-                event.event_type,
-                EventType::GpuMemcpyStart | EventType::GpuMemcpyEnd
-            ),
-            device(event),
-            cuda.and_then(|cuda| cuda.correlation_id),
-            cuda.and_then(|cuda| cuda.kernel_name.clone()),
-        )
-    };
-    let mut starts = BTreeMap::<_, Vec<u64>>::new();
-    let mut ends = BTreeMap::<_, Vec<u64>>::new();
-    for event in events.filter(in_scope) {
-        let boundary = activity_boundary(&event.event_type);
-        // The fired boundaries sit at the span's edges, never inside it.
-        if (from + 1..to).contains(&event.timestamp_ns) {
-            return Some(false);
-        }
-        let side = if boundary == Some(ActivityBoundary::Start) {
-            &mut starts
-        } else {
-            &mut ends
-        };
-        side.entry(activity(event))
-            .or_default()
-            .push(event.timestamp_ns);
+    found: &[spans::Span<'_>],
+    threshold: u64,
+    oldest: u64,
+    pending: &mut Option<Pending>,
+    closed: &mut Vec<Pending>,
+) -> usize {
+    if !matches!(kind, TriggerKind::Latency | TriggerKind::Duration) {
+        return 0;
     }
-    // An activity that started at or before the span and ended at or after
-    // it, or whose other boundary is missing on the far side, covers it.
-    let covered = ends.iter().any(|(key, ends)| {
-        let starts = starts.get(key).map_or(&[][..], Vec::as_slice);
-        ends.iter()
-            .any(|end| *end >= to && !starts.iter().any(|start| *start > from && start <= end))
-    }) || starts.iter().any(|(key, starts)| {
-        let ends = ends.get(key).map_or(&[][..], Vec::as_slice);
-        starts
-            .iter()
-            .any(|start| *start <= from && !ends.iter().any(|end| *end >= *start && *end <= from))
-    });
-    Some(!covered)
+    let holding = found
+        .iter()
+        .filter(|span| span.latency_ns >= threshold)
+        .map(|span| (span.start.sequence, span.end.sequence))
+        .collect::<BTreeSet<_>>();
+    let stale = |window: &Pending| {
+        !window.lost
+            && window.fired.start.timestamp_ns >= oldest
+            && window.fired.end.timestamp_ns >= oldest
+            && !holding.contains(&(window.fired.start.sequence, window.fired.end.sequence))
+    };
+    let before = closed.len();
+    closed.retain(|window| !stale(window));
+    let mut revoked = before - closed.len();
+    if pending.as_ref().is_some_and(stale) {
+        *pending = None;
+        revoked += 1;
+    }
+    revoked
+}
+
+/// Move the spans that touch `leaving` records from the current counts to
+/// the settled ones.
+fn settle(
+    settled: &mut TriggerObservation,
+    current: &mut CurrentSpans,
+    found: &[spans::Span<'_>],
+    leaving: &BTreeSet<u64>,
+    threshold: u64,
+) {
+    for span in found.iter().filter(|span| {
+        leaving.contains(&span.start.sequence) || leaving.contains(&span.end.sequence)
+    }) {
+        settled.spans += 1;
+        current.spans -= 1;
+        if span.latency_ns >= threshold {
+            settled.over_threshold += 1;
+            current.over_threshold -= 1;
+        }
+        if settled
+            .longest
+            .as_ref()
+            .is_none_or(|longest| span.latency_ns > longest.latency_ns)
+        {
+            settled.longest = Some(pair(span));
+        }
+        if current.longest.as_ref().is_some_and(|longest| {
+            (longest.start.sequence, longest.end.sequence)
+                == (span.start.sequence, span.end.sequence)
+        }) {
+            current.longest = None;
+        }
+    }
 }
 
 /// The trigger's spans over `events`.
@@ -1403,6 +1470,78 @@ mod tests {
         assert_eq!(observation.spans, 3);
     }
 
+    /// Give a kernel's records one correlation ID, as CUDA Graph nodes do.
+    fn graph_node(mut events: Vec<Event>) -> Vec<Event> {
+        for event in &mut events {
+            event.cuda.as_mut().unwrap().correlation_id = Some(99);
+        }
+        events
+    }
+
+    #[test]
+    fn a_late_graph_node_with_a_shared_key_still_revokes_the_gap() {
+        let mut engine = TriggerEngine::new(condition(TriggerKind::Gap, 5, 1), 100, 0);
+        engine.ingest(
+            graph_node([kernel(MS, 10 * MS, 0), kernel(20 * MS, 30 * MS, 2)].concat()),
+            0,
+            0,
+        );
+        engine.evaluate(Instant::now()).unwrap();
+        close(&mut engine);
+        // Another node of the graph ran from 5 to 25 ms on the stream.
+        engine.ingest(graph_node(kernel(5 * MS, 25 * MS, 4)), 0, 0);
+        engine.evaluate(Instant::now()).unwrap();
+        assert_eq!(engine.revoked_windows(), 1);
+    }
+
+    #[test]
+    fn a_kernel_running_at_stop_from_before_the_span_revokes_idle() {
+        let mut engine = TriggerEngine::new(condition(TriggerKind::Idle, 10, 1), 100, 0);
+        engine.ingest(
+            [kernel(0, MS, 0), kernel(20 * MS, 21 * MS, 2)].concat(),
+            0,
+            0,
+        );
+        engine.evaluate(Instant::now()).unwrap();
+        close(&mut engine);
+        // STOP's flush brings a kernel on stream 8 still running, placed at
+        // its stream's previous end, 2 ms.
+        let mut running = kernel(2 * MS, 3 * MS, 4);
+        running.truncate(1);
+        running[0].cuda.as_mut().unwrap().stream_id = Some(8);
+        running[0].attributes.insert(
+            xprobe_protocol::START_UNKNOWN_ATTRIBUTE.to_owned(),
+            true.into(),
+        );
+        engine.ingest(running, 0, 0);
+        engine.evaluate(Instant::now()).unwrap();
+        assert_eq!(engine.finish(u64::MAX).len(), 0);
+        assert_eq!(engine.revoked_windows(), 1);
+    }
+
+    #[test]
+    fn a_second_window_fires_from_records_already_read() {
+        let mut engine = TriggerEngine::new(condition(TriggerKind::Gap, 10, 2), 100, 0);
+        // Two gaps in one read: 1-20 and 21-40 ms.
+        engine.ingest(
+            [
+                kernel(0, MS, 0),
+                kernel(20 * MS, 21 * MS, 2),
+                kernel(40 * MS, 41 * MS, 4),
+            ]
+            .concat(),
+            0,
+            0,
+        );
+        engine.evaluate(Instant::now()).unwrap();
+        close(&mut engine);
+        // No new records: the second gap fires once the first window closes.
+        engine.evaluate(Instant::now()).unwrap();
+        close(&mut engine);
+        assert!(engine.done());
+        assert_eq!(engine.finish(u64::MAX).len(), 2);
+    }
+
     #[test]
     fn settled_spans_keep_counting_after_their_records_leave() {
         // Room for four records; each kernel adds two.
@@ -1498,6 +1637,7 @@ mod tests {
                 0,
                 0,
             );
+            engine.evaluate(Instant::now()).unwrap();
         }
         assert!(engine.retained.len() <= 2 * 4 + 2);
         assert_eq!(engine.finish(u64::MAX).len(), 0);

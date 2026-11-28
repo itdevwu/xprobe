@@ -112,7 +112,9 @@ def pair_activities(events: list[dict]) -> tuple[list[dict], int, int]:
     boundaries = []
     for event in events:
         activity = ACTIVITY_TYPES.get(event.get("event_type"))
-        if activity is not None:
+        # A start known only as running at STOP never pairs; it stays a
+        # busy marker that runs to the end of the capture.
+        if activity is not None and not (event.get("attributes") or {}).get("start_unknown"):
             kind, boundary = activity
             boundaries.append((event["timestamp_ns"], boundary != "start", kind, boundary, event))
     boundaries.sort(key=lambda item: (item[0], item[1]))

@@ -149,6 +149,7 @@ def main() -> None:
     check_gaps_outliers_and_slices(script)
     check_rank_comparison(script)
     check_capture_edges(script)
+    check_running_marker(script)
 
 
 EPOCH_2023 = 1_700_000_000_000_000_000
@@ -167,6 +168,38 @@ def write_with_manifest(path: pathlib.Path, events: list[dict], manifest: dict) 
         },
     }
     path.with_name(path.name + ".manifest.json").write_text(json.dumps(manifest))
+
+
+def check_running_marker(script: pathlib.Path) -> None:
+    """A start known only as running at STOP never pairs with an earlier end
+    of the same key; it keeps its stream busy to the window's end."""
+    host = {"clock_domain": "cupti_normalized_to_host_monotonic"}
+    events = [
+        {**event(1, "gpu_kernel_end", 10, stream_id=7, correlation_id=5, kernel_name="k"), **host},
+        {
+            **event(2, "gpu_kernel_start", 10, stream_id=7, correlation_id=5, kernel_name="k"),
+            **host,
+            "attributes": {"start_unknown": True},
+        },
+    ]
+    manifest = {
+        "target": {"pid": 1234, "process_start_time": 1},
+        "window": {"start_ns": 0, "end_ns": 100},
+        "all_gpu_activity": True,
+        "dropped_records": 0,
+        "unknown_records": 0,
+        "record_limit_reached": None,
+        "capture_failed": False,
+    }
+    with tempfile.TemporaryDirectory(prefix="xprobe-trace-marker-") as directory:
+        path = pathlib.Path(directory) / "marker.jsonl"
+        write_with_manifest(path, events, manifest)
+        report = json.loads(
+            subprocess.run([script, path], check=True, capture_output=True, text=True).stdout
+        )
+    device = report["devices"][0]
+    assert (device["busy_ns"], device["idle_ns"]) == (100, 0), device
+    assert report["events"]["paired_activities"] == 0, report["events"]
 
 
 def check_capture_edges(script: pathlib.Path) -> None:
