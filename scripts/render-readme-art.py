@@ -179,8 +179,8 @@ def render(theme_name: str, animated: bool = True, embed_fonts: bool = True) -> 
         f'<stop offset="0%" stop-color="{t["blue"]}" stop-opacity="0"/>'
         f'<stop offset="100%" stop-color="{t["blue"]}" stop-opacity="0.28"/>'
         "</linearGradient>"
-        '<clipPath id="clip-idle"><rect x="558" y="380" width="352" height="9" rx="4.5"/></clipPath>'
-        '<clipPath id="clip-p95"><rect x="558" y="436" width="352" height="9" rx="4.5"/></clipPath>'
+        '<clipPath id="clip-idle"><rect x="558" y="387" width="352" height="9" rx="4.5"/></clipPath>'
+        '<clipPath id="clip-p95"><rect x="558" y="445" width="352" height="9" rx="4.5"/></clipPath>'
         "</defs>"
     )
     parts = [
@@ -193,7 +193,7 @@ def render(theme_name: str, animated: bool = True, embed_fonts: bool = True) -> 
         '<circle cx="38" cy="35" r="4.5" fill="#ff5f57"/>',
         '<circle cx="54" cy="35" r="4.5" fill="#febc2e"/>',
         '<circle cx="70" cy="35" r="4.5" fill="#28c840"/>',
-        text(92, 39, "xprobe · live profiling inside an RSI optimization loop", 13, t["muted"], cls="sans", weight="500"),
+        text(92, 39, "xprobe · live CPU + Python + CUDA profiling", 13, t["muted"], cls="sans", weight="500"),
         pill(772, 24, 152, 22, "CLOCK_MONOTONIC", t["blue"], t["blue_soft"], stroke=t["border"], size=10.5),
         f'<line x1="16" y1="54" x2="{WIDTH - 16}" y2="54" stroke="{t["border"]}"/>',
         # Step 1: Live Capture commands
@@ -204,41 +204,38 @@ def render(theme_name: str, animated: bool = True, embed_fonts: bool = True) -> 
         text(50, 110, "$", 13.5, t["blue"], weight="700"),
         text(66, 110, "xprobe measure --pid 4242 --python-sample --duration-ms 2000", 13.5, t["text"]),
         text(910, 110, "Python JSONL", 11.5, t["purple"], weight="600", anchor="end"),
-        # Aligned CPU/Python + GPU timeline card
+        # Aligned Host/Python + GPU timeline card
         f'<rect class="s2-card" x="34" y="132" width="892" height="162" rx="8" fill="{t["card"]}" stroke="{t["border"]}"/>',
-        text(50, 152, "1 · LIVE ALIGNED TIMELINE", 11, t["muted"], cls="sans", weight="700"),
-        text(910, 152, "same host clock · exact launch → kernel · Python GIL", 11, t["muted"], cls="mono", anchor="end"),
+        text(50, 154, "1 · ALIGNED TIMELINE", 11, t["muted"], cls="sans", weight="700"),
     ]
 
     # Subtle vertical grid lines in timeline
     for gx in (140, 265, 390, 515, 640, 765, 890):
-        parts.append(f'<line x1="{gx}" y1="162" x2="{gx}" y2="278" stroke="{t["grid"]}" stroke-width="1"/>')
+        parts.append(f'<line x1="{gx}" y1="166" x2="{gx}" y2="270" stroke="{t["grid"]}" stroke-width="1"/>')
 
     # Vertical bubble-alignment highlight spanning Host/Python + GPU lanes
     parts.extend(
         [
             '<g class="s2-band">',
-            f'<rect x="{bx0}" y="162" width="{bx1 - bx0}" height="116" fill="{t["amber_soft"]}"/>',
-            f'<line x1="{bx0}" y1="162" x2="{bx0}" y2="278" stroke="{t["amber"]}" stroke-width="1.4" stroke-dasharray="4 3"/>',
-            f'<line x1="{bx1}" y1="162" x2="{bx1}" y2="278" stroke="{t["amber"]}" stroke-width="1.4" stroke-dasharray="4 3"/>',
+            f'<rect x="{bx0}" y="166" width="{bx1 - bx0}" height="104" fill="{t["amber_soft"]}"/>',
+            f'<line x1="{bx0}" y1="166" x2="{bx0}" y2="270" stroke="{t["amber"]}" stroke-width="1.4" stroke-dasharray="4 3"/>',
+            f'<line x1="{bx1}" y1="166" x2="{bx1}" y2="270" stroke="{t["amber"]}" stroke-width="1.4" stroke-dasharray="4 3"/>',
             "</g>",
             # Host / Python lane
-            text(48, 200, "HOST/PY", 11, t["purple"], weight="700"),
-            f'<line x1="126" y1="196" x2="906" y2="196" stroke="{t["border"]}" stroke-width="1.5"/>',
-            text(238, 175, "launch → kernel (exact)", 10.5, t["blue"], anchor="middle"),
-            f'<rect x="{bx0 + 4}" y="183" width="{bx1 - bx0 - 8}" height="26" rx="5" fill="{t["purple_soft"]}" stroke="{t["purple"]}" stroke-width="1.6"/>',
-            text(bmid, 200, "GIL: tokenize() + sync HtoD", 11.5, t["purple"], weight="700", anchor="middle"),
-            text(bmid, 175, "68% GIL samples inside gap", 10.5, t["purple"], anchor="middle"),
-            text(764, 175, "resume · exact corr_id", 10.5, t["blue"], anchor="middle"),
+            text(48, 202, "HOST/PY", 11, t["purple"], weight="700"),
+            f'<line x1="126" y1="198" x2="906" y2="198" stroke="{t["border"]}" stroke-width="1.5"/>',
+            text(238, 179, "launch → kernel (exact)", 10.5, t["blue"], anchor="middle"),
+            f'<rect x="{bx0 + 4}" y="185" width="{bx1 - bx0 - 8}" height="26" rx="5" fill="{t["purple_soft"]}" stroke="{t["purple"]}" stroke-width="1.6"/>',
+            text(bmid, 202, "GIL: tokenize() · 68%", 11.5, t["purple"], weight="700", anchor="middle"),
             # Alignment connector between Python GIL stall and GPU idle bubble
             '<g class="s2-link">',
-            f'<line x1="{bmid}" y1="210" x2="{bmid}" y2="236" stroke="{t["amber"]}" stroke-width="1.8" stroke-dasharray="3 2"/>',
-            f'<circle cx="{bmid}" cy="211" r="3" fill="{t["purple"]}"/>',
-            f'<circle cx="{bmid}" cy="236" r="3" fill="{t["amber"]}"/>',
+            f'<line x1="{bmid}" y1="212" x2="{bmid}" y2="234" stroke="{t["amber"]}" stroke-width="1.8" stroke-dasharray="3 2"/>',
+            f'<circle cx="{bmid}" cy="213" r="3" fill="{t["purple"]}"/>',
+            f'<circle cx="{bmid}" cy="234" r="3" fill="{t["amber"]}"/>',
             "</g>",
             # GPU lane
-            text(48, 254, "GPU", 11, t["green"], weight="700"),
-            f'<line x1="126" y1="250" x2="906" y2="250" stroke="{t["border"]}" stroke-width="1.5"/>',
+            text(48, 252, "GPU", 11, t["green"], weight="700"),
+            f'<line x1="126" y1="248" x2="906" y2="248" stroke="{t["border"]}" stroke-width="1.5"/>',
         ]
     )
 
@@ -253,29 +250,29 @@ def render(theme_name: str, animated: bool = True, embed_fonts: bool = True) -> 
     )
     for lx, kx, kw, klabel in kernels:
         parts.append(
-            f'<path d="M{lx} 200 C{lx} 222, {kx} 214, {kx} 237" '
+            f'<path d="M{lx} 202 C{lx} 222, {kx} 214, {kx} 235" '
             f'fill="none" stroke="{t["blue"]}" stroke-width="1.5" stroke-dasharray="3 2.5" opacity="0.85"/>'
-            f'<circle cx="{lx}" cy="196" r="3.8" fill="{t["blue"]}"/>'
-            f'<rect x="{kx}" y="238" width="{kw}" height="24" rx="5" '
+            f'<circle cx="{lx}" cy="198" r="3.8" fill="{t["blue"]}"/>'
+            f'<rect x="{kx}" y="236" width="{kw}" height="24" rx="5" '
             f'fill="{t["green_soft"]}" stroke="{t["green"]}" stroke-width="1.2"/>'
-            + text(kx + kw / 2, 254, klabel, 11, t["green"], weight="600", anchor="middle")
+            + text(kx + kw / 2, 252, klabel, 11, t["green"], weight="600", anchor="middle")
         )
 
     # GPU idle bubble block, animated live playhead, and timeline ticks
     parts.extend(
         [
-            f'<rect x="{bx0 + 4}" y="238" width="{bx1 - bx0 - 8}" height="24" rx="5" '
+            f'<rect x="{bx0 + 4}" y="236" width="{bx1 - bx0 - 8}" height="24" rx="5" '
             f'fill="{t["amber_soft"]}" stroke="{t["amber"]}" stroke-width="1.5" stroke-dasharray="5 3"/>',
-            text(bmid, 254, "14.2 ms GPU idle bubble", 11.5, t["amber"], weight="700", anchor="middle"),
+            text(bmid, 252, "14.2 ms GPU idle bubble", 11.5, t["amber"], weight="700", anchor="middle"),
             '<g class="scan">',
-            '<rect x="116" y="162" width="24" height="116" fill="url(#scan-grad)"/>',
-            f'<line x1="140" y1="162" x2="140" y2="278" stroke="{t["blue"]}" stroke-width="2"/>',
-            f'<circle cx="140" cy="162" r="3" fill="{t["blue"]}"/>',
+            '<rect x="116" y="166" width="24" height="104" fill="url(#scan-grad)"/>',
+            f'<line x1="140" y1="166" x2="140" y2="270" stroke="{t["blue"]}" stroke-width="2"/>',
+            f'<circle cx="140" cy="166" r="3" fill="{t["blue"]}"/>',
             "</g>",
-            text(140, 289, "0 ms", 10, t["muted"]),
-            text(bx0, 289, "gap_start", 10, t["amber"], anchor="middle"),
-            text(bx1, 289, "gap_end", 10, t["amber"], anchor="middle"),
-            text(890, 289, "+50 ms", 10, t["muted"], anchor="end"),
+            text(140, 284, "0 ms", 10, t["muted"]),
+            text(bx0, 284, "gap_start", 10, t["amber"], anchor="middle"),
+            text(bx1, 284, "gap_end", 10, t["amber"], anchor="middle"),
+            text(890, 284, "+50 ms", 10, t["muted"], anchor="end"),
         ]
     )
 
@@ -283,13 +280,11 @@ def render(theme_name: str, animated: bool = True, embed_fonts: bool = True) -> 
     parts.extend(
         [
             f'<rect class="s3" x="34" y="306" width="430" height="160" rx="8" fill="{t["card"]}" stroke="{t["border"]}"/>',
-            text(50, 328, "2 · AGENT SCRIPTS JSONL & PATCHES", 11, t["purple"], cls="sans", weight="700"),
-            f'<rect x="48" y="338" width="402" height="114" rx="6" fill="{t["code_bg"]}"/>',
-            text(60, 358, "# Join GPU bubble + Python stacks on CLOCK_MONOTONIC", 11, t["muted"]),
-            text(60, 378, "gap = analyze_trace.py spikes/window-1.jsonl", 11.5, t["text"]),
-            text(60, 398, "→ top_idle_gaps[0]: 14.2 ms (all_gpu_activity: true)", 11.5, t["amber"]),
-            text(60, 418, "→ py.jsonl slice:   68% GIL in tokenize()", 11.5, t["purple"]),
-            text(60, 438, "→ patch: pinned async HtoD + off-GIL tokenizer", 11.5, t["blue"], weight="600"),
+            text(50, 329, "2 · AGENT SCRIPT & PATCH", 11, t["purple"], cls="sans", weight="700"),
+            f'<rect x="48" y="342" width="402" height="110" rx="6" fill="{t["code_bg"]}"/>',
+            text(62, 372, "$ analyze_trace.py spikes/window-1.jsonl", 12, t["text"]),
+            text(62, 400, "→ 14.2 ms idle · 68% GIL in tokenize()", 12, t["amber"]),
+            text(62, 428, "→ patch: async HtoD + off-GIL tokenizer", 12, t["blue"], weight="600"),
         ]
     )
 
@@ -303,27 +298,26 @@ def render(theme_name: str, animated: bool = True, embed_fonts: bool = True) -> 
     parts.extend(
         [
             f'<rect class="s4" x="496" y="306" width="430" height="160" rx="8" fill="{t["card"]}" stroke="{t["border"]}"/>',
-            text(512, 328, "3 · RE-MEASURE SAME SPEC (RSI DIFF)", 11, t["green"], cls="sans", weight="700"),
-            pill(846, 314, 66, 20, "KEEP ✓", t["green"], t["green_soft"], stroke=t["green"], size=10.5),
+            text(512, 329, "3 · RSI DIFF", 11, t["green"], cls="sans", weight="700"),
+            pill(846, 315, 66, 20, "KEEP ✓", t["green"], t["green_soft"], stroke=t["green"], size=10.5),
             # Metric 1: GPU idle share
-            text(512, 356, "GPU idle share", 12, t["text"], cls="sans", weight="600"),
-            text(910, 356, "34% → 6%", 12, t["green"], weight="700", anchor="end"),
-            text(512, 373, "before", 10, t["muted"]),
-            f'<rect x="558" y="365" width="352" height="9" rx="4.5" fill="{t["bar_bg"]}"/>',
-            f'<rect x="558" y="365" width="210" height="9" rx="4.5" fill="{t["amber"]}" opacity="0.8"/>',
-            text(512, 388, "after", 10, t["muted"]),
-            f'<rect x="558" y="380" width="352" height="9" rx="4.5" fill="{t["bar_bg"]}"/>',
-            f'<g clip-path="url(#clip-idle)"><rect class="bar-idle" x="558" y="380" width="38" height="9" fill="{t["green"]}"/></g>',
+            text(512, 362, "GPU idle share", 12, t["text"], cls="sans", weight="600"),
+            text(910, 362, "34% → 6%", 12, t["green"], weight="700", anchor="end"),
+            text(512, 380, "before", 10, t["muted"]),
+            f'<rect x="558" y="372" width="352" height="9" rx="4.5" fill="{t["bar_bg"]}"/>',
+            f'<rect x="558" y="372" width="210" height="9" rx="4.5" fill="{t["amber"]}" opacity="0.8"/>',
+            text(512, 395, "after", 10, t["muted"]),
+            f'<rect x="558" y="387" width="352" height="9" rx="4.5" fill="{t["bar_bg"]}"/>',
+            f'<g clip-path="url(#clip-idle)"><rect class="bar-idle" x="558" y="387" width="38" height="9" fill="{t["green"]}"/></g>',
             # Metric 2: Step latency p95
-            text(512, 412, "Step latency p95", 12, t["text"], cls="sans", weight="600"),
-            text(910, 412, "42.1 ms → 27.8 ms  (-34%)", 12, t["green"], weight="700", anchor="end"),
-            text(512, 429, "before", 10, t["muted"]),
-            f'<rect x="558" y="421" width="352" height="9" rx="4.5" fill="{t["bar_bg"]}"/>',
-            f'<rect x="558" y="421" width="290" height="9" rx="4.5" fill="{t["purple"]}" opacity="0.75"/>',
-            text(512, 444, "after", 10, t["muted"]),
-            f'<rect x="558" y="436" width="352" height="9" rx="4.5" fill="{t["bar_bg"]}"/>',
-            f'<g clip-path="url(#clip-p95)"><rect class="bar-p95" x="558" y="436" width="191" height="9" fill="{t["green"]}"/></g>',
-            text(512, 460, "ok: true · dropped: 0 · quality: good", 10.5, t["muted"]),
+            text(512, 420, "Step latency p95", 12, t["text"], cls="sans", weight="600"),
+            text(910, 420, "42.1 ms → 27.8 ms  (-34%)", 12, t["green"], weight="700", anchor="end"),
+            text(512, 438, "before", 10, t["muted"]),
+            f'<rect x="558" y="430" width="352" height="9" rx="4.5" fill="{t["bar_bg"]}"/>',
+            f'<rect x="558" y="430" width="290" height="9" rx="4.5" fill="{t["purple"]}" opacity="0.75"/>',
+            text(512, 453, "after", 10, t["muted"]),
+            f'<rect x="558" y="445" width="352" height="9" rx="4.5" fill="{t["bar_bg"]}"/>',
+            f'<g clip-path="url(#clip-p95)"><rect class="bar-p95" x="558" y="445" width="191" height="9" fill="{t["green"]}"/></g>',
         ]
     )
 
@@ -378,7 +372,7 @@ def social_card() -> str:
         f'<rect width="1280" height="640" fill="{t["bg"]}"/>'
         f'<style>{font_face_css()}\n.mono {{ font-family: {FONT}; }} .sans {{ font-family: {SANS}; }} .scan {{ display: none; }}</style>'
         + text(64, 86, "xprobe", 54, t["text"], cls="sans", weight="700")
-        + text(64, 128, "ML infra profiler built for AI agents and RSI loops.", 25, t["muted"], cls="sans")
+        + text(64, 128, "ML infra profiler for AI agents — minimizing friction on the path to RSI.", 25, t["muted"], cls="sans")
         + f'<g transform="translate(226 154) scale(0.86)">{flow}</g>'
         + "</svg>\n"
     )

@@ -1,7 +1,7 @@
 <div align="center">
   <h1>xprobe</h1>
-  <p><strong>ML infra profiler built for AI agents and RSI loops.</strong></p>
-  <p>Live Linux CPU, Python, syscall, and CUDA profiling in one CLI — eBPF, perf, and CUPTI to JSON/JSONL.</p>
+  <p><strong>Minimizing friction on the path to RSI.</strong></p>
+  <p>Live Linux CPU, Python, syscall, and CUDA profiling for AI agents — eBPF, perf, and CUPTI to JSON/JSONL.</p>
   <p>
     <a href="https://github.com/itdevwu/xprobe/actions/workflows/ci.yml"><img alt="CI status" src="https://img.shields.io/github/actions/workflow/status/itdevwu/xprobe/ci.yml?branch=master&amp;style=for-the-badge&amp;label=CI"></a>
     <a href="https://github.com/itdevwu/xprobe/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/itdevwu/xprobe?style=for-the-badge&amp;sort=semver"></a>
