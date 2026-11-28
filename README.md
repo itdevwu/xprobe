@@ -122,7 +122,7 @@ Because concurrent captures on one host share `CLOCK_MONOTONIC`, you can also jo
 ## 📚 Documentation
 
 - [Installation](docs/installation.md)
-- [CLI contract](docs/cli-contract.md)
+- [CLI reference](docs/cli-reference.md)
 - [Agent integration](docs/agent-integration.md)
 - [Architecture](docs/architecture.md)
 - [CUPTI agent and injection](docs/cupti-agent.md)
