@@ -8,6 +8,23 @@ permissions:
   contents: read
 
 jobs:
+  commit-messages:
+    # Commits not on master yet: a pull request's own commits, or a branch's.
+    if: github.event_name == 'pull_request' || (startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/master')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install gitlint-core==0.19.1
+      - name: Lint commit messages
+        env:
+          RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || 'origin/master..HEAD' }}
+        run: gitlint --commits "$RANGE"
+
   build-and-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
