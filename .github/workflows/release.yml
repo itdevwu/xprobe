@@ -157,12 +157,13 @@ jobs:
     permissions:
       id-token: write
     steps:
+      # Check out first: checkout cleans the workspace, including dist/.
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v8
         with:
           name: xprobe-wheel
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
-      - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
