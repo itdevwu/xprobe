@@ -121,6 +121,8 @@ Because concurrent captures on one host share `CLOCK_MONOTONIC`, you can also jo
 
 ## 📚 Documentation
 
+Full documentation: [English](https://docs.itdevwu.com/en/xprobe) · [中文](https://docs.itdevwu.com/xprobe)
+
 - [Installation](docs/installation.md)
 - [CLI reference](docs/cli-reference.md)
 - [Agent integration](docs/agent-integration.md)
