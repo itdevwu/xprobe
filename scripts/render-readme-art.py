@@ -378,6 +378,143 @@ def social_card() -> str:
     )
 
 
+def render_benchmarks(theme_name: str) -> str:
+    """Render measured profiling overhead from docs/benchmarks.md."""
+    t = THEMES[theme_name]
+    w, h = 960, 500
+    x_base = 490.0
+    px_per_unit = 1700.0  # 1% overhead = 17 px
+
+    def x_of(ratio: float) -> float:
+        return x_base + (ratio - 1.0) * px_per_unit
+
+    sections = [
+        (
+            "PYTHON",
+            t["purple"],
+            108,
+            [
+                ("xprobe --python-sample", "3.12 · 2,000 Hz · 39 µs", 0.984, "0.984x", t["purple"], "solid"),
+                ("xprobe --python-sample", "3.10 · 2,000 Hz · 68 µs", 0.991, "0.991x", t["purple"], "solid"),
+                ("xprobe GC USDT", "3.12 · GC lifecycles", 1.020, "1.020x", t["purple"], "solid"),
+                ("xprobe --cpu-sample", "3.12 -X perf · 199 Hz", 1.027, "1.027x", t["purple"], "solid"),
+                ("py-spy record", "3.12 · 199 Hz · pauses", 1.184, "1.184x", t["muted"], "ref"),
+            ],
+        ),
+        (
+            "NATIVE CPU & EBPF",
+            t["blue"],
+            286,
+            [
+                ("perf record", "native · 199 Hz", 1.009, "1.009x", t["muted"], "ref"),
+                ("xprobe --cpu-sample", "native · 199 Hz", 1.011, "1.011x", t["blue"], "solid"),
+                ("xprobe uprobe", "entry+return · 1,300/s", 1.042, "1.042x", t["blue"], "solid"),
+            ],
+        ),
+        (
+            "CUDA / CUPTI",
+            t["green"],
+            404,
+            [
+                ("xprobe CUPTI", "paced · 6,800 ev/s", 1.0005, "1.0005x", t["green"], "solid"),
+            ],
+        ),
+    ]
+
+    parts = [
+        f'<rect width="{w}" height="{h}" rx="14" fill="{t["bg"]}"/>',
+        f'<rect x="16" y="16" width="{w - 32}" height="{h - 32}" rx="12" fill="{t["panel"]}" stroke="{t["border"]}"/>',
+        '<circle cx="38" cy="35" r="4.5" fill="#ff5f57"/>',
+        '<circle cx="54" cy="35" r="4.5" fill="#febc2e"/>',
+        '<circle cx="70" cy="35" r="4.5" fill="#28c840"/>',
+        text(92, 39, "xprobe · measured profiling overhead", 13, t["muted"], cls="sans", weight="500"),
+        pill(816, 24, 108, 22, "xprobe v0.7", t["blue"], t["blue_soft"], stroke=t["border"], size=10.5),
+        f'<line x1="16" y1="54" x2="{w - 16}" y2="54" stroke="{t["border"]}"/>',
+        # Main chart card
+        f'<rect x="34" y="68" width="892" height="382" rx="8" fill="{t["card"]}" stroke="{t["border"]}"/>',
+        text(50, 88, "COLLECTOR & WORKLOAD", 10.5, t["muted"], cls="sans", weight="700"),
+        text(910, 88, "RATIO", 10.5, t["muted"], cls="sans", weight="700", anchor="end"),
+    ]
+
+    # Axis ticks & vertical gridlines
+    for ratio, label in ((1.00, "1.00x"), (1.05, "+5%"), (1.10, "+10%"), (1.15, "+15%"), (1.20, "+20%")):
+        gx = x_of(ratio)
+        is_base = ratio == 1.00
+        stroke = t["muted"] if is_base else t["grid"]
+        dash = ' stroke-dasharray="4 3"' if is_base else ""
+        sw = "1.4" if is_base else "1"
+        parts.append(
+            text(gx, 88, label, 10.5, t["text"] if is_base else t["muted"], weight="700" if is_base else "400", anchor="middle")
+            + f'<line x1="{gx:.1f}" y1="96" x2="{gx:.1f}" y2="438" stroke="{stroke}" stroke-width="{sw}"{dash}/>'
+        )
+
+    # Section dividers
+    for dy in (268, 386):
+        parts.append(f'<line x1="48" y1="{dy}" x2="912" y2="{dy}" stroke="{t["grid"]}" stroke-width="1"/>')
+
+    # Rows
+    for heading, heading_color, hy, rows in sections:
+        parts.append(text(50, hy, heading, 10.5, heading_color, cls="sans", weight="700"))
+        for idx, (name, meta, ratio, value_label, color, kind) in enumerate(rows):
+            ry = hy + 20 + idx * 30
+            bar_y = ry - 9
+            bar_h = 12
+            parts.append(
+                text(50, ry, name, 11.5, t["muted"] if kind == "ref" else t["text"], weight="600" if kind != "ref" else "400")
+                + text(438, ry, meta, 10.5, t["muted"], anchor="end")
+                + f'<rect x="454" y="{bar_y}" width="388" height="{bar_h}" rx="4" fill="{t["bar_bg"]}" opacity="0.55"/>'
+            )
+            if ratio >= 1.0:
+                bx = x_base
+                bw = max(4.0, (ratio - 1.0) * px_per_unit)
+            else:
+                bw = max(4.0, (1.0 - ratio) * px_per_unit)
+                bx = x_base - bw
+            if kind == "ref":
+                parts.append(
+                    f'<rect x="{bx:.1f}" y="{bar_y}" width="{bw:.1f}" height="{bar_h}" rx="4" '
+                    f'fill="{t["muted"]}" opacity="0.55"/>'
+                )
+            else:
+                parts.append(
+                    f'<rect x="{bx:.1f}" y="{bar_y}" width="{bw:.1f}" height="{bar_h}" rx="4" '
+                    f'fill="{color}" opacity="0.9"/>'
+                )
+            val_color = t["muted"] if kind == "ref" else t["text"]
+            parts.append(text(910, ry, value_label, 11.5, val_color, weight="700" if kind != "ref" else "600", anchor="end"))
+
+    # Footer legend + note
+    fy = 469
+    parts.extend(
+        [
+            f'<rect x="36" y="{fy - 8}" width="10" height="10" rx="2.5" fill="{t["green"]}"/>',
+            text(52, fy, "xprobe", 10.5, t["muted"], cls="sans"),
+            f'<rect x="108" y="{fy - 8}" width="10" height="10" rx="2.5" fill="{t["muted"]}" opacity="0.55"/>',
+            text(124, fy, "perf / py-spy", 10.5, t["muted"], cls="sans"),
+            text(
+                924,
+                fy,
+                "Ratio = throughput without / with profiling (2 s runs · lower is better · <1.00x is noise)",
+                10.5,
+                t["muted"],
+                cls="sans",
+                anchor="end",
+            ),
+        ]
+    )
+
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" '
+        f'width="{w}" height="{h}" role="img" aria-labelledby="title desc">'
+        '<title id="title">xprobe: measured profiling overhead benchmarks</title>'
+        '<desc id="desc">Throughput ratio without versus with profiling across Python '
+        'external sampling, CPU sampling, uprobes, CUPTI, perf, and py-spy.</desc>'
+        f'<style>{style(t, animated=False)}</style>'
+        + "".join(parts)
+        + "</svg>\n"
+    )
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit("usage: render-readme-art.py <output-directory>")
@@ -385,6 +522,7 @@ def main() -> None:
     output.mkdir(parents=True, exist_ok=True)
     for theme in THEMES:
         (output / f"xprobe-flow-{theme}.svg").write_text(render(theme))
+        (output / f"xprobe-bench-{theme}.svg").write_text(render_benchmarks(theme))
     (output / "social-preview.svg").write_text(social_card())
 
 
