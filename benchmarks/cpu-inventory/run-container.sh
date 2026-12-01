@@ -2,6 +2,12 @@
 set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
+# Canonical's archive has had outages; install from the Azure mirror.
+for sources in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+  if [[ -f ${sources} ]]; then
+    sed -i -E 's#http://(archive|security)\.ubuntu\.com#http://azure.archive.ubuntu.com#' "${sources}"
+  fi
+done
 apt-get update
 apt-get install -y --no-install-recommends \
   linux-tools-common linux-tools-generic python3 python3-pip
