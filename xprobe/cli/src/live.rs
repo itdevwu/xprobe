@@ -656,12 +656,27 @@ pub(crate) fn arm_cupti_capture(
     };
     let capture = match cupti::arm(path, request.timeout, &request.options.session_id, config) {
         Ok(capture) => capture,
+        Err(cupti::CuptiSnapshotError::SessionBusy) => {
+            // The Agent belongs to the other session; leave it alone.
+            return Err(agent_busy_failure());
+        }
         Err(error) => {
             let failure =
                 CommandFailure::new(ErrorCode::CuptiNotAvailable, error.to_string(), true);
             return cleanup_failed_arm(activation, request, failure);
         }
     };
+    if capture.stop_reason == cupti::CuptiStopReason::SubscriberConflict {
+        let failure = CommandFailure::new(
+            ErrorCode::CuptiNotAvailable,
+            "another CUPTI client holds the target's CUPTI subscriber",
+            true,
+        )
+        .with_hint(
+            "stop torch.profiler, Nsight Systems, Nsight Compute, or cuda-gdb in the target, then retry",
+        );
+        return cleanup_failed_arm(activation, request, failure);
+    }
     if needs_nvtx && !capture.nvtx_callbacks_active {
         let failure = CommandFailure::new(
             ErrorCode::CuptiNotAvailable,
@@ -683,6 +698,17 @@ pub(crate) fn arm_cupti_capture(
         return cleanup_failed_arm(activation, request, failure);
     }
     Ok(Some(capture))
+}
+
+pub(crate) fn agent_busy_failure() -> CommandFailure {
+    CommandFailure::new(
+        ErrorCode::CuptiAgentBusy,
+        "the CUPTI Agent in the target is serving another xprobe session",
+        true,
+    )
+    .with_hint(
+        "wait for the other measure to finish, or combine the edges into one measurement graph",
+    )
 }
 
 pub(crate) fn cleanup_failed_arm(

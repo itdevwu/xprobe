@@ -103,6 +103,15 @@ def main() -> None:
         assert aggregate_limit["error"]["code"] == "EVENT_RATE_TOO_HIGH"
         assert aggregate_limit["error"]["details"]["group_capacity"] == 1
         assert aggregate_limit["error"]["details"]["observed_activities"] >= 2
+        owner = json.loads((output / "owner.json").read_text())
+        assert owner["ok"] is True
+        assert owner["measurement"]["samples"]["matched"] > 0
+        busy = json.loads((output / "busy.json").read_text())
+        assert busy["ok"] is False
+        assert busy["error"]["code"] == "CUPTI_AGENT_BUSY"
+        after_busy = json.loads((output / "after-busy.json").read_text())
+        assert after_busy["ok"] is True
+        assert after_busy["measurement"]["samples"]["matched"] == 3
         assert int((output / "mapped-agents.txt").read_text()) == 1
         if package is not None:
             expected_major = 12 if ":12." in sys.argv[1] else 13

@@ -45,7 +45,9 @@ enum xprobe_cupti_agent_status {
     XPROBE_CUPTI_AGENT_READY = 0,
     XPROBE_CUPTI_AGENT_UNAVAILABLE = 1,
     XPROBE_CUPTI_AGENT_CUPTI_ERROR = 2,
-    XPROBE_CUPTI_AGENT_OUTPUT_ERROR = 3
+    XPROBE_CUPTI_AGENT_OUTPUT_ERROR = 3,
+    /* Another xprobe session owns the capture and is still running. */
+    XPROBE_CUPTI_AGENT_BUSY = 4
 };
 
 enum xprobe_cupti_capture_state {
@@ -64,7 +66,13 @@ enum xprobe_cupti_stop_reason {
     XPROBE_CUPTI_STOP_OUTPUT_ERROR = 4,
     /* STOP could not disable every callback or activity kind; the Agent
      * keeps serving so CLOSE can retry. */
-    XPROBE_CUPTI_STOP_CLEANUP_ERROR = 5
+    XPROBE_CUPTI_STOP_CLEANUP_ERROR = 5,
+    /* Reply to a command from a session that does not own the capture: the
+     * Agent did nothing and sends a header without records. */
+    XPROBE_CUPTI_STOP_SESSION_BUSY = 6,
+    /* Another CUPTI client, such as torch.profiler, Nsight Systems, Nsight
+     * Compute, or cuda-gdb, holds the process's CUPTI subscriber. */
+    XPROBE_CUPTI_STOP_SUBSCRIBER_CONFLICT = 7
 };
 
 enum xprobe_cupti_control_command {

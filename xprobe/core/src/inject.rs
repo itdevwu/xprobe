@@ -27,6 +27,8 @@ use crate::{
 const RTLD_NOW: u64 = 2;
 const RTLD_LOCAL: u64 = 0;
 const AGENT_START_SYMBOL: &str = "xprobe_cupti_agent_start";
+/// `XPROBE_CUPTI_AGENT_BUSY` from `xprobe_cupti_agent_start`.
+const AGENT_BUSY: u64 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InjectionResult {
@@ -59,6 +61,9 @@ pub enum InjectError {
         function: &'static str,
         result: u64,
     },
+    /// The Agent is already loaded and another xprobe session owns its
+    /// capture.
+    AgentBusy,
 }
 
 impl InjectError {
@@ -72,6 +77,7 @@ impl InjectError {
             | Self::UnexpectedStop(_)
             | Self::TimedOut => ErrorCode::PermissionDenied,
             Self::UnsupportedPlatform => ErrorCode::UnsupportedCudaVersion,
+            Self::AgentBusy => ErrorCode::CuptiAgentBusy,
             Self::InvalidAgent(_)
             | Self::MissingRuntimeSymbol(_)
             | Self::ShortMemoryTransfer { .. }
@@ -117,6 +123,8 @@ impl fmt::Display for InjectError {
                 )
             }
             Self::TimedOut => formatter.write_str("remote function call timed out"),
+            Self::AgentBusy => formatter
+                .write_str("the CUPTI Agent in the target is serving another xprobe session"),
             Self::RemoteCallTrap {
                 instruction_pointer,
             } => write!(
@@ -148,7 +156,8 @@ impl Error for InjectError {
             | Self::TimedOut
             | Self::RemoteCallTrap { .. }
             | Self::ShortMemoryTransfer { .. }
-            | Self::RemoteCallFailed { .. } => None,
+            | Self::RemoteCallFailed { .. }
+            | Self::AgentBusy => None,
         }
     }
 }
@@ -225,6 +234,9 @@ pub fn activate(
     }
     remote.detach()?;
     inspect::verify_target(&report.target)?;
+    if status == AGENT_BUSY {
+        return Err(InjectError::AgentBusy);
+    }
     if status != 0 {
         return Err(InjectError::RemoteCallFailed {
             function: AGENT_START_SYMBOL,
