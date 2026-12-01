@@ -186,6 +186,11 @@ static int agent_initialized;
 static uint32_t enabled_activity_mask;
 static char output_path[PATH_MAX];
 static char snapshot_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+/* The xprobe process that armed the current capture, by PID and start time,
+ * as seen through the control socket. 0 when no session owns it, or when the
+ * owner's PID is not visible from the target. Guarded by flush_mutex. */
+static pid_t owner_pid;
+static unsigned long long owner_start_time;
 static pthread_mutex_t flush_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t subscriber_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t snapshot_thread;
@@ -2345,6 +2350,98 @@ static int stop_capture(void)
     return status;
 }
 
+/* Field 22 of /proc/<pid>/stat, after the parenthesized command name. */
+static int process_start_time(pid_t pid, unsigned long long *start_time)
+{
+    char path[64];
+    char buffer[1024];
+    ssize_t length;
+    int descriptor;
+    const char *field;
+
+    (void)snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    descriptor = open(path, O_RDONLY | O_CLOEXEC);
+    if (descriptor < 0) {
+        return -1;
+    }
+    length = read(descriptor, buffer, sizeof(buffer) - 1U);
+    (void)close(descriptor);
+    if (length <= 0) {
+        return -1;
+    }
+    buffer[length] = '\0';
+    field = strrchr(buffer, ')');
+    if (field == NULL) {
+        return -1;
+    }
+    /* Field 3 starts two bytes after ')'; skip to field 22. */
+    field += 2;
+    for (int index = 3; index < 22; ++index) {
+        field = strchr(field, ' ');
+        if (field == NULL) {
+            return -1;
+        }
+        ++field;
+    }
+    *start_time = strtoull(field, NULL, 10);
+    return 0;
+}
+
+/* The process on the other end of a control connection; PID 0 when the
+ * kernel cannot name it in the target's PID namespace. */
+static void peer_identity(int client, pid_t *pid, unsigned long long *start_time)
+{
+    struct ucred credentials;
+    socklen_t length = sizeof(credentials);
+
+    *pid = 0;
+    *start_time = 0U;
+    if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &credentials, &length) == 0 &&
+        credentials.pid > 0 &&
+        process_start_time(credentials.pid, start_time) == 0) {
+        *pid = credentials.pid;
+    }
+}
+
+/* Whether a session other than `pid` owns the capture and is still running.
+ * An owner that exited without STOP gives way. Called with flush_mutex. */
+static int owned_by_another_session(pid_t pid, unsigned long long start_time)
+{
+    unsigned long long current;
+
+    if (owner_pid == 0 || (owner_pid == pid && owner_start_time == start_time)) {
+        return 0;
+    }
+    if (process_start_time(owner_pid, &current) == 0 &&
+        current == owner_start_time) {
+        return 1;
+    }
+    fprintf(stderr,
+            "xprobe CUPTI: session of PID %d exited without STOP; "
+            "another session takes over\n",
+            (int)owner_pid);
+    owner_pid = 0;
+    owner_start_time = 0U;
+    return 0;
+}
+
+/* A header without records telling a session that another one owns the
+ * capture. Nothing in the capture changes. */
+static int write_busy_reply(int descriptor)
+{
+    struct xprobe_cupti_output_header header;
+
+    memset(&header, 0, sizeof(header));
+    memcpy(header.magic, XPROBE_CUPTI_OUTPUT_MAGIC, sizeof(header.magic));
+    header.abi_version = XPROBE_CUPTI_AGENT_ABI_VERSION;
+    header.header_size = sizeof(header);
+    header.record_size = sizeof(records[0]);
+    header.capture_state =
+        (uint32_t)atomic_load_explicit(&capture_state, memory_order_acquire);
+    header.stop_reason = XPROBE_CUPTI_STOP_SESSION_BUSY;
+    return send_all(descriptor, &header, sizeof(header));
+}
+
 static void *serve_snapshots(void *unused)
 {
     (void)unused;
@@ -2383,6 +2480,10 @@ static void *serve_snapshots(void *unused)
             continue;
         }
 
+        pid_t peer_pid;
+        unsigned long long peer_start_time;
+
+        peer_identity(client, &peer_pid, &peer_start_time);
         if (receive_all(client, &request, sizeof(request)) != 0 ||
             memcmp(request.magic, XPROBE_CUPTI_CONTROL_MAGIC,
                    sizeof(request.magic)) != 0 ||
@@ -2397,6 +2498,14 @@ static void *serve_snapshots(void *unused)
             /* The device table is read before the lock, so a driver call
              * never holds up a flush or a callback waiting on it. */
             fprintf(stderr, "xprobe CUPTI: failed to lock snapshot flush mutex\n");
+        } else if (owned_by_another_session(peer_pid, peer_start_time) != 0) {
+            if (write_busy_reply(client) != 0) {
+                fprintf(stderr, "xprobe CUPTI: failed to send busy reply: %s\n",
+                        strerror(errno));
+            }
+            if (pthread_mutex_unlock(&flush_mutex) != 0) {
+                fprintf(stderr, "xprobe CUPTI: failed to unlock snapshot flush mutex\n");
+            }
         } else {
             int command_status = XPROBE_CUPTI_AGENT_READY;
 
@@ -2407,6 +2516,11 @@ static void *serve_snapshots(void *unused)
                 command_status = XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
             } else if (request.command == XPROBE_CUPTI_CONTROL_ARM) {
                 command_status = arm_capture(&request);
+                if (atomic_load_explicit(&capture_state, memory_order_acquire) ==
+                    XPROBE_CUPTI_CAPTURE_ACTIVE) {
+                    owner_pid = peer_pid;
+                    owner_start_time = peer_start_time;
+                }
             } else if (request.command == XPROBE_CUPTI_CONTROL_SNAPSHOT) {
                 if (atomic_load_explicit(&capture_state, memory_order_acquire) ==
                     XPROBE_CUPTI_CAPTURE_ACTIVE) {
@@ -2414,6 +2528,8 @@ static void *serve_snapshots(void *unused)
                 }
             } else {
                 command_status = stop_capture();
+                owner_pid = 0;
+                owner_start_time = 0U;
                 /* Keep serving after a failed cleanup so CLOSE can retry. */
                 close_requested =
                     request.command == XPROBE_CUPTI_CONTROL_CLOSE &&
@@ -2607,6 +2723,11 @@ static int ensure_subscriber(void)
         result = cuptiSubscribe(&subscriber, api_callback, NULL);
         if (result != CUPTI_SUCCESS) {
             report_cupti_error("cuptiSubscribe", result);
+            if (result == CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED) {
+                atomic_store_explicit(&stop_reason,
+                                      XPROBE_CUPTI_STOP_SUBSCRIBER_CONFLICT,
+                                      memory_order_relaxed);
+            }
             status = XPROBE_CUPTI_AGENT_CUPTI_ERROR;
         } else {
             subscriber_active = 1;
@@ -3013,7 +3134,23 @@ static void finalize_agent(void)
 int xprobe_cupti_agent_start(const char *configured_socket, uint64_t capacity)
 {
     size_t length;
+    int busy;
 
+    /* Restarting would close the socket and drop the capture of a session
+     * that is still running. The caller is not a socket peer, so any live
+     * owner makes the Agent busy. */
+    if (pthread_mutex_lock(&flush_mutex) != 0) {
+        remember_output_error();
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
+    busy = owned_by_another_session(0, 0U);
+    if (pthread_mutex_unlock(&flush_mutex) != 0) {
+        remember_output_error();
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
+    if (busy != 0) {
+        return XPROBE_CUPTI_AGENT_BUSY;
+    }
     stop_snapshot_server();
     if (shutdown_agent() != XPROBE_CUPTI_AGENT_READY) {
         return xprobe_cupti_agent_status();

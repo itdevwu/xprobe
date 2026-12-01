@@ -18,6 +18,16 @@ Release packages ship separate builds linked to `libcupti.so.12` and `libcupti.s
 
 **Prerequisites**: target and xprobe must share a mount namespace, and ptrace permissions (Yama, `CAP_SYS_PTRACE`, seccomp, LSM) apply. Every remote ptrace call saves and restores registers and touched stack memory on both success and failure.
 
+### One session at a time
+
+The Agent serves one xprobe session at a time. The session that sends `ARM` owns the capture until it sends `STOP` or `CLOSE`; the Agent identifies it by the PID and start time of the process on the other end of the control socket.
+
+- While the owner is running, `xprobe_cupti_agent_start` returns `XPROBE_CUPTI_AGENT_BUSY` and changes nothing, and `ARM`, `SNAPSHOT`, `STOP`, or `CLOSE` from another process gets a header without records and stop reason `6` (`XPROBE_CUPTI_STOP_SESSION_BUSY`). The CLI reports `CUPTI_AGENT_BUSY`. To measure several edges at once, use one measurement graph.
+- If the owner exited without `STOP`, the next session takes over and the Agent logs it on the target's stderr.
+- If the owner's PID is not visible in the target's PID namespace, the Agent cannot track it and does not refuse other sessions.
+
+CUPTI allows one subscriber per process. If torch.profiler, Nsight Systems, Nsight Compute, or cuda-gdb holds it, `ARM` fails with stop reason `7` (`XPROBE_CUPTI_STOP_SUBSCRIBER_CONFLICT`), and the CLI names those tools in its hint. After a normal `STOP` the Agent unsubscribes, so those tools work again. A target started with `NVTX_INJECTION64_PATH` keeps the Agent's subscriber for its lifetime (see below).
+
 ### NVTX ranges
 
 Online attach cannot retrofit an already initialized NVTX dispatch table. Set `NVTX_INJECTION64_PATH` to the matching Agent `.so` before the target's first NVTX call.
@@ -59,6 +69,7 @@ Defined in `cupti/include/xprobe/cupti_agent.h`:
 - Header tracks capture state, stop reason, capacity, observed/retained counts, Agent and CUPTI drops, unknown records, record sizes, feature flags, and payload offset (so the CLI rejects gaps, replays, or counter rollback).
 - Capacity comes directly from `--max-events` / `--max-groups` (no `2^16` cap). Reaching the limit freezes capture and fails explicitly.
 - If `STOP` fails to disable every callback/activity kind, it reports stop reason `5` (`XPROBE_CUPTI_STOP_CLEANUP_ERROR`) and keeps the socket open so the CLI returns `CLEANUP_FAILED` and retries `CLOSE`.
+- Stop reasons `6` (another session owns the capture) and `7` (another CUPTI client holds the subscriber) are described in [One session at a time](#one-session-at-a-time).
 
 ### Record semantics & clock normalization
 - **Peer-to-peer copies**: collected via CUPTI `MEMCPY2` records (`XPROBE_CUPTI_FEATURE_PEER_MEMCPY`); they carry `stream_id` and no runtime correlation ID.
@@ -75,6 +86,6 @@ Defined in `cupti/include/xprobe/cupti_agent.h`:
 ## Verification
 
 - `just test-cupti-live` / `just test-cupti-live-cuda12`: ABI and activity collection on CUDA 13 and 12.
-- `just test-injection-live` / `just test-injection-live-cuda12`: first-load injection and reactivation.
+- `just test-injection-live` / `just test-injection-live-cuda12`: first-load injection, reactivation, and a second session refused while the first captures.
 - `just test-multisource-live` / `just test-multisource-live-cuda12`: host + GPU orchestration and repeated `ARM`/`STOP`.
 - `just benchmark-gpu` & `just benchmark-aggregate`: callback overhead, timestamp precision, and aggregate vs raw resource use.

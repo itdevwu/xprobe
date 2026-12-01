@@ -278,6 +278,10 @@ pub enum CuptiStopReason {
     OutputError,
     /// STOP could not disable every callback or activity kind.
     CleanupError,
+    /// Another xprobe session owns the capture; the Agent did nothing.
+    SessionBusy,
+    /// Another CUPTI client holds the process's CUPTI subscriber.
+    SubscriberConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,11 +429,16 @@ impl Error for CuptiDecodeError {}
 #[derive(Debug)]
 pub enum CuptiSnapshotError {
     InvalidControl(String),
-    Connect { path: PathBuf, source: io::Error },
+    Connect {
+        path: PathBuf,
+        source: io::Error,
+    },
     Configure(io::Error),
     Write(io::Error),
     Read(io::Error),
     Decode(CuptiDecodeError),
+    /// Another xprobe session owns the Agent's capture.
+    SessionBusy,
 }
 
 impl fmt::Display for CuptiSnapshotError {
@@ -452,6 +461,8 @@ impl fmt::Display for CuptiSnapshotError {
             Self::Write(source) => write!(formatter, "failed to request CUPTI snapshot: {source}"),
             Self::Read(source) => write!(formatter, "failed to read CUPTI snapshot: {source}"),
             Self::Decode(source) => write!(formatter, "failed to decode CUPTI snapshot: {source}"),
+            Self::SessionBusy => formatter
+                .write_str("the CUPTI Agent in the target is serving another xprobe session"),
         }
     }
 }
@@ -459,7 +470,7 @@ impl fmt::Display for CuptiSnapshotError {
 impl Error for CuptiSnapshotError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::InvalidControl(_) => None,
+            Self::InvalidControl(_) | Self::SessionBusy => None,
             Self::Connect { source, .. }
             | Self::Configure(source)
             | Self::Write(source)
@@ -560,7 +571,11 @@ fn request(
         .map_err(CuptiSnapshotError::Write)?;
     let mut bytes = Vec::new();
     read_snapshot(&mut stream, &mut bytes)?;
-    decode_capture(&bytes, session_id).map_err(CuptiSnapshotError::Decode)
+    let capture = decode_capture(&bytes, session_id).map_err(CuptiSnapshotError::Decode)?;
+    if capture.stop_reason == CuptiStopReason::SessionBusy {
+        return Err(CuptiSnapshotError::SessionBusy);
+    }
+    Ok(capture)
 }
 
 fn encode_control(
@@ -986,6 +1001,8 @@ fn decode_stop_reason(value: u32) -> Result<CuptiStopReason, CuptiDecodeError> {
         3 => Ok(CuptiStopReason::CuptiError),
         4 => Ok(CuptiStopReason::OutputError),
         5 => Ok(CuptiStopReason::CleanupError),
+        6 => Ok(CuptiStopReason::SessionBusy),
+        7 => Ok(CuptiStopReason::SubscriberConflict),
         _ => Err(CuptiDecodeError::InvalidStopReason(value)),
     }
 }
@@ -1814,6 +1831,54 @@ mod tests {
             Some(name.as_str())
         );
         assert_eq!(decoded.aggregate_groups[0].name_complete, Some(false));
+    }
+
+    #[test]
+    fn a_busy_reply_fails_the_request_and_a_conflict_decodes() {
+        use std::{
+            io::{Read as _, Write as _},
+            os::unix::net::UnixListener,
+            time::Duration,
+        };
+
+        use super::{CuptiSnapshotError, CuptiStopReason};
+
+        let directory = std::env::temp_dir().join(format!("xprobe-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let socket = directory.join("agent.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        // The Agent's reply to a session that does not own the capture.
+        let mut busy = capture(&[]);
+        busy[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        busy[28..32].copy_from_slice(&6_u32.to_le_bytes());
+        busy[40..48].copy_from_slice(&0_u64.to_le_bytes());
+        let agent = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            client.read_to_end(&mut request).unwrap();
+            client.write_all(&busy).unwrap();
+        });
+        let config = CuptiArmConfig {
+            record_capacity: 16,
+            capture_mode: CuptiCaptureMode::Exact,
+            filters: vec![CuptiEventFilter {
+                record_kind: CuptiRecordKind::GpuKernelStart,
+                api_domain: CuptiApiDomain::Any,
+                memcpy_kind: CuptiMemcpyKind::Any,
+                name: CuptiNameFilter::Any,
+            }],
+        };
+        let result = super::arm(&socket, Duration::from_secs(5), "xp_test", &config);
+        agent.join().unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(matches!(result, Err(CuptiSnapshotError::SessionBusy)));
+
+        let mut conflict = capture(&[]);
+        conflict[24..28].copy_from_slice(&4_u32.to_le_bytes());
+        conflict[28..32].copy_from_slice(&7_u32.to_le_bytes());
+        let decoded = decode_capture(&conflict, "xp_test").unwrap();
+        assert_eq!(decoded.stop_reason, CuptiStopReason::SubscriberConflict);
     }
 
     #[test]

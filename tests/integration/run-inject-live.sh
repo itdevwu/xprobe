@@ -129,11 +129,39 @@ run_aggregate_limit() {
   fi
 }
 
+# While one session captures, a second one cannot take over the Agent.
+run_busy_pair() {
+  agent_args=()
+  if [[ ${auto_agent} != 1 ]]; then
+    agent_args=(--agent "${agent}")
+  fi
+  "${xprobe_bin}" measure \
+    --pid "${target_pid}" \
+    "${agent_args[@]}" \
+    --from 'cuda:runtime_api:cudaLaunchKernel:entry' \
+    --to 'cuda:runtime_api:cudaLaunchKernel:exit' \
+    --match exact \
+    --duration-ms 3000 \
+    --max-events 10000 \
+    --timeout-ms 10000 \
+    --json --non-interactive --no-color \
+    >"$1/owner.json" 2>"$1/owner.stderr" &
+  owner_pid=$!
+  sleep 1
+  if run_api_measure "$1/busy"; then
+    echo "a second session took over a running capture" >&2
+    return 1
+  fi
+  wait "${owner_pid}"
+}
+
 run_measure "$1/first"
 run_measure "$1/second"
 run_api_measure "$1/api"
 run_aggregate_measure "$1/aggregate"
 run_aggregate_limit "$1/aggregate-limit"
+run_busy_pair "$1"
+run_api_measure "$1/after-busy"
 
 if [[ ${auto_agent} == 1 ]]; then
   mapped_agents=$(awk '$0 ~ /lib\/xprobe\/cuda(12|13)\/libxprobe-cupti.so/ {print $NF}' "/proc/${target_pid}/maps" | sort -u | wc -l)
