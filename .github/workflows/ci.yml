@@ -55,6 +55,12 @@ jobs:
       image: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v6
+      # The CUDA images use Canonical's archive, which has had outages; the
+      # Azure mirror is what GitHub's runner hosts use.
+      - name: Use the Azure Ubuntu mirror
+        run: >-
+          sed -i -E 's#http://(archive|security)\.ubuntu\.com#http://azure.archive.ubuntu.com#'
+          /etc/apt/sources.list
       - name: Install native build tools
         run: >-
           apt-get update && apt-get install -y --no-install-recommends
