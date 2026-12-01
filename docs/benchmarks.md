@@ -2,6 +2,13 @@
 
 ## Sample measurements
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/xprobe-bench-dark.svg">
+    <img alt="Measured xprobe profiling overhead across Python external sampling, CPU sampling, uprobes, CUPTI, perf, and py-spy" src="assets/xprobe-bench-light.svg" width="880">
+  </picture>
+</p>
+
 One run on WSL2 with an RTX 3060 Laptop GPU (xprobe 0.7), measured as the ratio of target throughput without vs. with profiling over 2 s per case (lower is better; `1.00` = zero overhead):
 
 | Collector | Workload | Throughput ratio | Event / sample rate |
