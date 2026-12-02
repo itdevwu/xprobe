@@ -46,7 +46,7 @@ Or install the standalone release archive to `~/.local` (no Python required):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL \
-  https://raw.githubusercontent.com/itdevwu/xprobe/v0.7.0/install.sh | sh
+  https://raw.githubusercontent.com/itdevwu/xprobe/v0.7.1/install.sh | sh
 ```
 
 Both ship the CLI plus CUDA 12 and CUDA 13 CUPTI Agents. See [Installation](docs/installation.md) for custom prefixes, upgrades, and verification.
