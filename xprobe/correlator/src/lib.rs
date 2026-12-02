@@ -1653,11 +1653,9 @@ fn stream_key(event: &Event) -> Option<StreamKey> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CorrelationKey {
-    Cuda {
-        pid: u32,
-        context_id: u32,
-        correlation_id: u32,
-    },
+    /// CUPTI correlation IDs are unique within a process. The context is
+    /// left out: an API call that creates its thread's context reports none.
+    Cuda { pid: u32, correlation_id: u32 },
     Nvtx {
         pid: u32,
         range_kind: NvtxRangeKind,
@@ -1676,7 +1674,6 @@ fn correlation_key(event: &Event) -> Option<CorrelationKey> {
     let cuda = event.cuda.as_ref()?;
     Some(CorrelationKey::Cuda {
         pid: event.pid,
-        context_id: cuda.context_id?,
         correlation_id: cuda.correlation_id?,
     })
 }
@@ -1902,6 +1899,17 @@ mod tests {
         assert_eq!(result.measurement.latency_ns.min, 50);
         assert_eq!(result.measurement.latency_ns.max, 80);
         assert_eq!(result.correlation.method, "exact_cupti_correlation_id");
+    }
+
+    #[test]
+    fn exact_matching_ignores_a_context_the_api_call_did_not_report() {
+        // The first API call on a thread creates its context, so CUPTI
+        // reports none for it; the kernel it launched has one.
+        let mut start = event(EventType::GpuKernelStart, 100, 3);
+        start.cuda.as_mut().unwrap().context_id = None;
+        let end = event(EventType::GpuKernelEnd, 150, 3);
+        let result = measure(&[start, end], &options(MatchPolicy::Exact)).unwrap();
+        assert_eq!(result.measurement.samples.matched, 1);
     }
 
     #[test]
