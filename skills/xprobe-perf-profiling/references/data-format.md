@@ -168,21 +168,33 @@ def merge_union(spans):  # [(start_ns, end_ns), ...] -> non-overlapping merged s
     return merged
 ```
 
-### 2. Join CUDA API ↔ memcpy (and Python caller) by `correlation_id`
+### 2. Attribute copies to the API call and Python caller
 
-Capture API (`entry`→`exit`) and `memcpy` (`start`→`end`) as two `exact` edges in one graph, then join offline on `cuda.correlation_id` (and link `api["tid"]` + `timestamp_ns` to `py.jsonl`):
+`exact` pairs a CUDA API call with the copy it issued; the API record's `tid` and `timestamp_ns` then link it to the Python stack sampled on that thread just before the call:
+
+```bash
+xprobe measure --pid "$PID" --from cuda:runtime_api:cudaMemcpyAsync:entry --to cuda:memcpy_start \
+  --match exact --duration-ms 2000 --events-out copy.jsonl
+xprobe measure --pid "$PID" --python-sample --duration-ms 2000 --events-out py.jsonl   # concurrently
+```
 
 ```python
-api_by_corr, copy_starts = {}, {}
-for e in map(json.loads, open("copy_graph.jsonl")):
-    cid = (e.get("cuda") or {}).get("correlation_id")
-    if e["event_type"] == "cuda_api_entry":
-        api_by_corr[cid] = e
-    elif e["event_type"] == "gpu_memcpy_start":
-        copy_starts[cid] = e
-    elif e["event_type"] == "gpu_memcpy_end" and cid in copy_starts and cid in api_by_corr:
-        a, s = api_by_corr[cid], copy_starts[cid]
-        # a["tid"], a["attributes"]["cuda_api_name"], s["cuda"]["bytes"], e["timestamp_ns"] - s["timestamp_ns"]
+import bisect, json
+events = [json.loads(line) for line in open("copy.jsonl")]
+calls = {e["cuda"]["correlation_id"]: e for e in events if e["event_type"] == "cuda_api_entry"}
+samples = {}
+for r in map(json.loads, open("py.jsonl")):
+    samples.setdefault(r["tid"], []).append((r["timestamp_ns"], r))
+for times in samples.values():
+    times.sort(key=lambda item: item[0])
+for copy in (e for e in events if e["event_type"] == "gpu_memcpy_start"):
+    call = calls.get(copy["cuda"]["correlation_id"])
+    if call is None:
+        continue
+    thread = samples.get(call["tid"], [])
+    at = bisect.bisect_right([t for t, _ in thread], call["timestamp_ns"]) - 1
+    python = thread[at][1] if at >= 0 else None   # nearest earlier sample: temporal, not causal
+    # copy["cuda"]["bytes"], copy["cuda"]["memcpy_kind"], copy["timestamp_ns"] - call["timestamp_ns"]
 ```
 
 ### 3. Cross-process / cross-source timeline join (same host)

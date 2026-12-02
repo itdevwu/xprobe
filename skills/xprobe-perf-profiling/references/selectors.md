@@ -32,14 +32,14 @@ Use file offsets (not runtime virtual addresses) for `+0x<offset>`. Re-validate 
 
 | Policy | Pairs | Confidence |
 | --- | --- | --- |
-| `exact` | Same CUPTI `correlation_id` (launch API ↔ kernel only), same CUDA API entry ↔ exit, kernel/memcpy/memset start ↔ end, NVTX range ID, syscall entry ↔ exit per thread, CPython GC start ↔ end | exact |
+| `exact` | Same CUPTI `correlation_id` (any CUDA API ↔ the kernel, copy, or memset it issued), same CUDA API entry ↔ exit, kernel/memcpy/memset start ↔ end, NVTX range ID, syscall entry ↔ exit per thread, CPython GC start ↔ end | exact |
 | `stack-nested` | Entry ↔ return of one host function per thread | high |
 | `stream-order` | Activity end ↔ next kernel/copy/memset start on the same stream (records **all** GPU activity; uses 6 of 8 Agent filters) | high |
-| `first-after`, `nearest` | Unrelated sources (e.g. host uprobe ↔ GPU kernel, or `cudaMemcpyAsync` ↔ `memcpy_start` if paired directly) | heuristic |
+| `first-after`, `nearest` | Unrelated sources (e.g. host uprobe ↔ GPU kernel) | heuristic |
 
 `validate` returns `policy_recommendation` with compatible alternatives; `measure` never overrides `--match` silently.
 
-**API ↔ memcpy exact correlation**: `validate` does not currently allow `--match exact` directly between `cuda:runtime_api:cudaMemcpy*` (or Driver copy APIs) and `cuda:memcpy_start`, even though both emit the same `cuda.correlation_id`. To get exact API ↔ copy pairing, capture both in one measurement graph using two `exact` edges (API `entry` → `exit` and `memcpy_start` → `memcpy_end`) and join the Event JSONL on `cuda.correlation_id` (see [data-format.md](data-format.md)).
+**API ↔ GPU activity**: a kernel, copy, or memset carries the `correlation_id` of the outermost API call that issued it, so `cuda:runtime_api:cudaMemcpyAsync:entry` → `cuda:memcpy_start` pairs exactly. A Driver API endpoint matches only work issued through the Driver API directly (`validate` warns `DRIVER_API_CORRELATION`). One call that issues several activities, such as `cudaGraphLaunch`, counts as ambiguous instead of a pair.
 
 ## JSON specs & measurement graphs
 
