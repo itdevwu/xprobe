@@ -226,6 +226,7 @@ Each inventory is a live mode that runs for `--duration-ms` and reports totals i
 - The kernel regex must reduce to a literal the hot path can filter on.
 - Names cut at 127 bytes set `name_complete: false` and give a prefix hint.
 - Memcpy groups split by `src_memory` and `dst_memory` (`pageable`, `pinned`, `device`, `managed`, and others).
+- An activity still running on the GPU when the capture stops is not counted.
 
 ### Triage
 
