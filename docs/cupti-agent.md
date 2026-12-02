@@ -15,7 +15,8 @@ Release packages ship separate builds linked to `libcupti.so.12` and `libcupti.s
    - `STOP` keeps the control socket open so a preloaded Agent can handle later captures.
    - `CLOSE` (used after automatic injection) also removes the private socket.
    - Neither path calls `dlclose`: unloading callback code in a live CUDA process is unsafe.
-   - Keep the installed `libxprobe-cupti.so` path on disk while injected targets remain running; deleting the install directory or venv breaks later attaches until those processes restart. Check mapped state with `xprobe validate` (`requirements.agent_activation`) or `grep libxprobe-cupti /proc/$PID/maps`.
+   - After a capture the Agent stays mapped with CUPTI callbacks and activity off, and keeps the last capture's record buffers: 200 bytes per `--max-events` record, plus as much again for a trigger's ring snapshot, until the next capture replaces them or the target exits.
+   - A later `measure` finds the mapped Agent by the name it was loaded under (`dlopen` with `RTLD_NOLOAD`), so deleting its file, as when a temporary venv is removed, does not stop later captures. `validate` warns `CUPTI_AGENT_ALREADY_LOADED` with `agent_path` and `file_deleted`.
 
 **Prerequisites**: target and xprobe must share a mount namespace, and ptrace permissions (Yama, `CAP_SYS_PTRACE`, seccomp, LSM) apply. Every remote ptrace call saves and restores registers and touched stack memory on both success and failure.
 
