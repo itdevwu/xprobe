@@ -217,7 +217,7 @@ Each inventory is a live mode that runs for `--duration-ms` and reports totals i
 - For blocked threads it reports native waits from `/proc/<pid>/task/<tid>/syscall`.
 - Every sample is written with its `CLOCK_MONOTONIC` time to a JSONL artifact (`schemas/python-sample-record.schema.json`).
 - Frames report `first_line`, the line where the function starts, not the current line.
-- Every stack group, hotspot, and native wait has `estimated_ns`: samples times the average GIL tick (wall time of the GIL holder) or sweep interval (thread time summed over threads).
+- Every stack group, hotspot, and native wait has `estimated_ns`. A GIL sample counts one average GIL tick (wall time of the GIL holder); a sweep sample counts the interval of its own sweep (thread time summed over threads).
 
 **`--syscall-aggregate`** filters by PID in BPF maps sized by `--max-inflight` and `--max-groups`. It reports each syscall's count, errors, min, mean, max, and total duration, with selector hints. It records no per-call events and no pointer values.
 
