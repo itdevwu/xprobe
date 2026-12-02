@@ -4,8 +4,63 @@ use clap::Subcommand;
 use clap::ValueEnum;
 use std::path::PathBuf;
 
+const TOP_HELP: &str = "Common measurements:
+  xprobe doctor                                    what this host and container allow
+  xprobe discover --pid ROOT                       CUDA processes under a process tree
+  xprobe measure --pid PID --python-sample --duration-ms 2000
+                                                   CPython stacks and the GIL holder
+  xprobe measure --pid PID --cpu-sample --duration-ms 2000
+                                                   on-CPU native callchains
+  xprobe measure --pid PID --syscall-aggregate --duration-ms 2000
+                                                   syscall counts and durations
+  xprobe measure --pid PID --from cuda:kernel_start --to cuda:kernel_end \\
+      --match exact --aggregate --duration-ms 2000 GPU kernel totals
+  xprobe measure --pid PID --from cuda:kernel_end --to cuda:kernel_start \\
+      --match stream-order --duration-ms 2000      every GPU activity, gaps, idle
+  xprobe measure --pid PID --trigger-idle-ms 10 --events-out DIR
+                                                   wait for a rare GPU idle span
+  xprobe measure --pid PID --triage --duration-ms 2000
+                                                   one window of every source
+
+`xprobe measure --help` lists selectors, policies, and every option.";
+
+const MEASURE_HELP: &str = "Selectors (--from / --to):
+  uprobe:<binary>:<symbol>:entry|return     native function (symbol=<C++ signature>, +0x<offset>)
+  syscall:<name>:entry|exit                 system call
+  tracepoint:<category>:<name>              kernel tracepoint
+  python:gc_start | python:gc_end           CPython garbage collection
+  cuda:launch_api:entry|exit                any kernel launch API
+  cuda:runtime_api:<name>:entry|exit        CUDA Runtime API (also driver_api)
+  cuda:kernel_start|kernel_end[:name~REGEX] kernel activity
+  cuda:memcpy_start|memcpy_end[:kind=HtoD|DtoH|DtoD|HtoH|PtoP]
+  cuda:memset_start|memset_end
+  cuda:nvtx_range_start|nvtx_range_end:name~REGEX
+
+Policies (--match):
+  exact          same CUPTI correlation ID, API entry/exit, activity start/end,
+                 NVTX range, or syscall/GC lifecycle on one thread
+  stack-nested   entry and return of one host function per thread
+  stream-order   an activity end and the next activity on its stream
+  first-after    the first end after each start (heuristic)
+  nearest        the closest end to each start (heuristic)
+
+Examples:
+  xprobe measure --pid 4242 --from cuda:launch_api:exit --to cuda:kernel_start \\
+      --match exact --samples 200
+  xprobe measure --pid 4242 --from cuda:runtime_api:cudaMemcpyAsync:entry \\
+      --to cuda:memcpy_start --match exact --duration-ms 2000 --events-out copy.jsonl
+  xprobe measure --input trace.jsonl --from A --to B --match exact
+  xprobe measure --spec graph.json
+
+Live captures print the defaults they used on stderr.";
+
 #[derive(Debug, Parser)]
-#[command(name = "xprobe", version, about = "Runtime host-to-GPU latency probe")]
+#[command(
+    name = "xprobe",
+    version,
+    about = "Live Linux CPU, Python, syscall, and CUDA profiler",
+    after_help = TOP_HELP
+)]
 pub(crate) struct Cli {
     /// Print human-readable output even when stdout is not a terminal.
     #[arg(long, global = true)]
@@ -69,9 +124,11 @@ pub(crate) enum Command {
     /// Resolve a userspace event selector against a target process.
     #[command(hide = true)]
     Resolve(ResolveArgs),
-    /// Validate two event selectors and their correlation policy.
+    /// Check selectors and a policy, or a sampling mode, without attaching.
     Validate(ValidateArgs),
-    /// Measure latency between two events in files or a running process.
+    /// Profile a running process or saved captures: event latency, GPU
+    /// activity, CPU and Python samples, syscalls, triggers, and triage.
+    #[command(after_help = MEASURE_HELP)]
     Measure(Box<MeasureArgs>),
     /// Run a live measurement from a versioned specification.
     #[command(hide = true)]
@@ -271,23 +328,25 @@ pub(crate) struct ValidateArgs {
     )]
     pub(crate) spec: Option<PathBuf>,
 
-    /// Start event selector.
+    /// Start event selector, e.g. `cuda:launch_api:exit`; `xprobe measure
+    /// --help` lists them.
     #[arg(long)]
     pub(crate) from: Option<String>,
 
-    /// End event selector.
+    /// End event selector, e.g. `cuda:kernel_start:name~gemm`.
     #[arg(long)]
     pub(crate) to: Option<String>,
 
-    /// Correlation policy.
+    /// Correlation policy: exact, stack-nested, stream-order, first-after,
+    /// or nearest.
     #[arg(long = "match")]
     pub(crate) match_policy: Option<String>,
 
-    /// Validate bounded PID-scoped CPU sampling instead of an event pair.
+    /// Check CPU sampling of the target instead of an event pair.
     #[arg(long, conflicts_with_all = ["from", "to", "match_policy", "syscall_aggregate"])]
     pub(crate) cpu_sample: bool,
 
-    /// Validate bounded PID-scoped syscall aggregation instead of an event pair.
+    /// Check syscall totals of the target instead of an event pair.
     #[arg(long, conflicts_with_all = ["from", "to", "match_policy", "cpu_sample"])]
     pub(crate) syscall_aggregate: bool,
 
@@ -301,36 +360,37 @@ pub(crate) struct ValidateArgs {
     reason = "mutually exclusive clap mode flags with declared conflicts"
 )]
 pub(crate) struct MeasureArgs {
-    /// Versioned measurement JSON for a live target.
-    #[arg(long, conflicts_with_all = ["input", "pid", "from", "to", "match_policy", "cpu_sample", "syscall_aggregate", "samples", "duration_ms", "timeout_ms", "max_events", "frequency_hz", "stack_depth", "max_threads", "max_inflight", "aggregate", "max_groups", "name"])]
+    /// Versioned measurement or graph JSON for a live target.
+    #[arg(help_heading = "Target and input", long, conflicts_with_all = ["input", "pid", "from", "to", "match_policy", "cpu_sample", "syscall_aggregate", "samples", "duration_ms", "timeout_ms", "max_events", "frequency_hz", "stack_depth", "max_threads", "max_inflight", "aggregate", "max_groups", "name"])]
     pub(crate) spec: Option<PathBuf>,
 
     /// Completed CUPTI binary, host capture JSON, or Event JSONL; repeat to merge.
-    #[arg(long)]
+    #[arg(help_heading = "Target and input", long)]
     pub(crate) input: Vec<PathBuf>,
 
     /// Collect from a running target process instead of completed capture files.
-    #[arg(long)]
+    #[arg(help_heading = "Target and input", long)]
     pub(crate) pid: Option<u32>,
 
     /// Unix socket exposed by the target's xprobe CUPTI agent.
     #[arg(long, hide = true)]
     pub(crate) cupti_socket: Option<PathBuf>,
 
-    /// CUPTI agent shared object used for automatic online injection.
-    #[arg(long)]
+    /// CUPTI Agent to inject; by default the one installed with xprobe.
+    #[arg(help_heading = "Target and input", long)]
     pub(crate) agent: Option<PathBuf>,
 
-    /// Write the complete bounded event capture to this file. Live captures
-    /// default to a private file under the temporary directory.
-    #[arg(long)]
+    /// Where to write the capture: Event JSONL, the samples of --cpu-sample
+    /// and --python-sample, or a directory of trigger windows. Defaults to a
+    /// private temporary file.
+    #[arg(help_heading = "Output", long)]
     pub(crate) events_out: Option<PathBuf>,
 
-    /// Take a broad look over one bounded window: thread time, cgroup
-    /// throttling, CPU and Python samples, syscall totals, GPU health, and
-    /// CUDA kernel activity, with rule-based hints and a possible next
-    /// measurement. Requires --pid and --duration-ms.
+    /// One window of thread time, cgroup throttling, CPU and Python
+    /// samples, syscall totals, GPU health, and kernel totals, with
+    /// rule-based leads to check. Requires --pid and --duration-ms.
     #[arg(
+        help_heading = "Triage",
         long,
         requires_all = ["pid", "duration_ms"],
         conflicts_with_all = [
@@ -343,6 +403,7 @@ pub(crate) struct MeasureArgs {
     /// Inline matched pairs: `summary` keeps rank exemplars and the artifact
     /// path; `full` also inlines every pair.
     #[arg(
+        help_heading = "Output",
         long,
         value_enum,
         default_value_t = EvidenceArg::Summary,
@@ -351,48 +412,51 @@ pub(crate) struct MeasureArgs {
     pub(crate) evidence: EvidenceArg,
 
     /// Evidence event format; defaults to jsonl when --events-out is set.
-    #[arg(long, value_enum)]
+    #[arg(help_heading = "Output", long, value_enum)]
     pub(crate) format: Option<ExportFormatArg>,
 
-    /// Bound foreground collection and cleanup to this many milliseconds.
-    #[arg(long, default_value_t = 30_000)]
+    /// Give up and clean up after this many milliseconds.
+    #[arg(help_heading = "Limits", long, default_value_t = 30_000)]
     pub(crate) timeout_ms: u64,
 
-    /// Start event selector.
-    #[arg(long)]
+    /// Start event selector; see Selectors below.
+    #[arg(help_heading = "Event pairs", long)]
     pub(crate) from: Option<String>,
 
-    /// End event selector.
-    #[arg(long)]
+    /// End event selector; see Selectors below.
+    #[arg(help_heading = "Event pairs", long)]
     pub(crate) to: Option<String>,
 
-    /// Correlation policy.
-    #[arg(long = "match")]
+    /// Correlation policy; see Policies below.
+    #[arg(help_heading = "Event pairs", long = "match")]
     pub(crate) match_policy: Option<String>,
 
-    /// Sample PID-scoped CPU callchains; writes every timestamped sample to
-    /// --events-out (JSONL) and lists the heaviest stacks and hotspots.
-    #[arg(long, conflicts_with_all = ["input", "from", "to", "match_policy", "samples", "aggregate", "format", "cupti_socket", "agent"])]
+    /// Sample the target's on-CPU callchains with perf; writes every sample
+    /// with its time to --events-out and lists the heaviest stacks.
+    #[arg(help_heading = "CPU sampling", long, conflicts_with_all = ["input", "from", "to", "match_policy", "samples", "aggregate", "format", "cupti_socket", "agent"])]
     pub(crate) cpu_sample: bool,
 
-    /// Target CPU sampling frequency in hertz.
+    /// Samples per second of each thread's on-CPU time [default: 999].
     #[arg(
+        help_heading = "CPU sampling",
         long,
         requires = "cpu_sample",
         default_value_if("cpu_sample", "true", "999")
     )]
     pub(crate) frequency_hz: Option<u64>,
 
-    /// Bound user-space callchain depth.
+    /// Deepest callchain kept [default: 64].
     #[arg(
+        help_heading = "CPU sampling",
         long,
         requires = "cpu_sample",
         default_value_if("cpu_sample", "true", "64")
     )]
     pub(crate) stack_depth: Option<u32>,
 
-    /// Bound target threads attached by CPU sampling.
+    /// Most target threads sampled [default: 1024].
     #[arg(
+        help_heading = "CPU sampling",
         long,
         requires = "cpu_sample",
         default_value_if("cpu_sample", "true", "1024")
@@ -404,6 +468,7 @@ pub(crate) struct MeasureArgs {
     /// --python-threads-hz. Needs ptrace access to the target; requires
     /// --pid and --duration-ms.
     #[arg(
+        help_heading = "Python sampling",
         long,
         requires_all = ["pid", "duration_ms"],
         conflicts_with_all = [
@@ -415,45 +480,56 @@ pub(crate) struct MeasureArgs {
 
     /// Samples per second of the thread holding the GIL; 0 samples only the
     /// all-thread sweeps.
-    #[arg(long, requires = "python_sample", default_value_t = 999)]
+    #[arg(
+        help_heading = "Python sampling",
+        long,
+        requires = "python_sample",
+        default_value_t = 999
+    )]
     pub(crate) python_hz: u32,
 
     /// Sweeps per second over every Python thread; 0 turns them off. By
     /// default sweeps run up to 100 times a second and slow down when the
     /// threads would take more than 6,400 stack reads a second.
-    #[arg(long, requires = "python_sample")]
+    #[arg(help_heading = "Python sampling", long, requires = "python_sample")]
     pub(crate) python_threads_hz: Option<u32>,
 
-    /// Aggregate all syscall lifecycles in bounded BPF maps.
-    #[arg(long, conflicts_with_all = ["input", "from", "to", "match_policy", "samples", "cpu_sample", "aggregate", "events_out", "format", "cupti_socket", "agent"])]
+    /// Count each system call and its duration in BPF maps; needs eBPF.
+    #[arg(help_heading = "Syscall totals", long, conflicts_with_all = ["input", "from", "to", "match_policy", "samples", "cpu_sample", "aggregate", "events_out", "format", "cupti_socket", "agent"])]
     pub(crate) syscall_aggregate: bool,
 
-    /// Bound concurrent syscall lifecycle starts retained in BPF.
+    /// System calls in progress at once that BPF tracks [default: 1024].
     #[arg(
+        help_heading = "Syscall totals",
         long,
         requires = "syscall_aggregate",
         default_value_if("syscall_aggregate", "true", "1024")
     )]
     pub(crate) max_inflight: Option<u64>,
 
-    /// Stop after this many matched samples.
-    #[arg(long)]
+    /// Stop after this many matched pairs.
+    #[arg(help_heading = "Limits", long)]
     pub(crate) samples: Option<usize>,
 
-    /// Restrict events to this many milliseconds from the first selected event.
-    #[arg(long)]
+    /// Collect for this many milliseconds; offline, keep this long after the
+    /// first selected event.
+    #[arg(help_heading = "Limits", long)]
     pub(crate) duration_ms: Option<u64>,
 
-    /// Reject captures containing more events than this limit.
-    #[arg(long, default_value_t = 100_000)]
+    /// Records a live capture holds; a duration capture that fills it fails
+    /// with `EVENT_RATE_TOO_HIGH`, and a trigger keeps the newest this many.
+    #[arg(help_heading = "Limits", long, default_value_t = 100_000)]
     pub(crate) max_events: usize,
 
-    /// Return bounded activity aggregates instead of exact event evidence.
-    #[arg(long, conflicts_with_all = ["input", "samples", "events_out", "format"])]
+    /// Count matching kernels, copies, or memsets in the Agent instead of
+    /// recording each one.
+    #[arg(help_heading = "Event pairs", long, conflicts_with_all = ["input", "samples", "events_out", "format"])]
     pub(crate) aggregate: bool,
 
-    /// Bound distinct groups retained by aggregate or CPU inventory mode.
+    /// Groups kept by --aggregate (4096) and --syscall-aggregate (256), or
+    /// listed by --cpu-sample (256).
     #[arg(
+        help_heading = "Limits",
         long,
         default_value_if("aggregate", "true", "4096"),
         default_value_if("cpu_sample", "true", "256"),
@@ -462,16 +538,16 @@ pub(crate) struct MeasureArgs {
     pub(crate) max_groups: Option<usize>,
 
     /// Optional measurement name.
-    #[arg(long)]
+    #[arg(help_heading = "Output", long)]
     pub(crate) name: Option<String>,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Triggers")]
     pub(crate) trigger: TriggerArgs,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Triggers")]
     pub(crate) trigger_window: TriggerWindowArgs,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Output")]
     pub(crate) output: CommonOutputArgs,
 }
 
