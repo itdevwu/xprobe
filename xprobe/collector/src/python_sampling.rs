@@ -847,7 +847,12 @@ impl<M: RemoteMemory> Run<'_, '_, M> {
     /// the sample is kept only if no other thread took the GIL meanwhile,
     /// and any sample only if its thread state named one OS thread
     /// throughout, since an exited thread's state can be reused.
-    fn read(&mut self, thread: u64, gil: Option<GilState>) -> Result<(), SamplerError> {
+    fn read(
+        &mut self,
+        thread: u64,
+        gil: Option<GilState>,
+        sweep: Option<u32>,
+    ) -> Result<(), SamplerError> {
         let timestamp_ns = monotonic_ns()?;
         let started = Instant::now();
         let outcome = self.consistent_stack(thread, gil);
@@ -879,6 +884,7 @@ impl<M: RemoteMemory> Run<'_, '_, M> {
             tid,
             gil: gil.is_some(),
             stack,
+            sweep,
             native,
         });
         Ok(())
@@ -960,9 +966,11 @@ impl<M: RemoteMemory> Run<'_, '_, M> {
                 .map_or(TidSource::Unmapped, TidSource::Pthread);
         }
         self.capture.counters.thread_sweeps += 1;
+        let sweep = u32::try_from(self.capture.sweeps.len()).unwrap_or(u32::MAX);
+        self.capture.sweeps.push(monotonic_ns()?);
         let count = threads.len();
         for thread in threads {
-            self.read(thread, None)?;
+            self.read(thread, None, Some(sweep))?;
         }
         Ok(count)
     }
@@ -993,6 +1001,8 @@ pub fn sample<M: RemoteMemory>(
         capture: PythonCapture {
             samples: Vec::new(),
             stacks: Vec::new(),
+            sweeps: Vec::new(),
+            end_ns: 0,
             codes: Vec::new(),
             counters: SamplerCounters::default(),
             read_times: ReadTimes::default(),
@@ -1033,7 +1043,7 @@ pub fn sample<M: RemoteMemory>(
                         holder: Some(holder),
                         ..
                     },
-                ) => run.read(holder, Some(state))?,
+                ) => run.read(holder, Some(state), None)?,
                 Ok(GilState { holder: None, .. }) => run.capture.counters.gil_idle += 1,
                 Err(ReadError::Fault) => run.capture.counters.inconsistent += 1,
                 Err(error) => {
@@ -1056,6 +1066,7 @@ pub fn sample<M: RemoteMemory>(
     }
     let mut capture = run.capture;
     capture.elapsed = start.elapsed();
+    capture.end_ns = monotonic_ns()?;
     capture.codes = std::mem::take(&mut run.walker.codes);
     Ok(capture)
 }
@@ -1284,6 +1295,8 @@ mod tests {
             capture: xprobe_core::python_sampling::PythonCapture {
                 samples: Vec::new(),
                 stacks: Vec::new(),
+                sweeps: Vec::new(),
+                end_ns: 0,
                 codes: Vec::new(),
                 counters: xprobe_core::python_sampling::SamplerCounters::default(),
                 read_times: super::ReadTimes::default(),
@@ -1301,8 +1314,8 @@ mod tests {
         let memory = python_312();
         let mut walker = Walker::new(&memory, runtime(12), 64);
         let mut run = run(&mut walker);
-        run.read(0x3000, None).unwrap();
-        run.read(0x3000, None).unwrap();
+        run.read(0x3000, None, None).unwrap();
+        run.read(0x3000, None, None).unwrap();
         assert_eq!(run.capture.samples.len(), 2);
         assert_eq!(run.capture.stacks.len(), 1);
         assert_eq!(run.capture.samples[1].stack, run.capture.samples[0].stack);
@@ -1337,13 +1350,13 @@ mod tests {
         let before = walker.gil_state(0x2000).unwrap();
         assert_eq!((before.holder, before.switches), (Some(0x3000), 5));
         let mut run = run(&mut walker);
-        run.read(0x3000, Some(before)).unwrap();
+        run.read(0x3000, Some(before), None).unwrap();
         assert_eq!(run.capture.samples.len(), 1);
         assert_eq!(run.capture.samples[0].tid, Some(4242));
 
         // The holder released the GIL during the read without a switch.
         memory.put(0x7000 + 16, &[0, 0, 0, 0, 0, 0, 0, 0]);
-        run.read(0x3000, Some(before)).unwrap();
+        run.read(0x3000, Some(before), None).unwrap();
         assert_eq!(run.capture.samples.len(), 2);
 
         // The GIL went to another thread and came back during the read.
@@ -1353,6 +1366,7 @@ mod tests {
                 switches: 3,
                 ..before
             }),
+            None,
         )
         .unwrap();
         assert_eq!(run.capture.samples.len(), 2);

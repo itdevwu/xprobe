@@ -36,8 +36,8 @@ pub struct PythonNativeWait {
     pub samples: u64,
     /// Share of thread samples.
     pub proportion: f64,
-    /// Thread time spent here, summed over threads: samples times the
-    /// average sweep interval.
+    /// Thread time spent here, summed over threads: each sample counts its
+    /// own sweep's interval.
     pub estimated_ns: u64,
 }
 
@@ -49,9 +49,9 @@ pub struct PythonStackGroup {
     pub samples: u64,
     /// Share of the samples this group was drawn from.
     pub proportion: f64,
-    /// Time in this stack: samples times the average GIL tick (GIL groups,
-    /// wall time) or sweep interval (thread groups, thread time summed over
-    /// threads).
+    /// Time in this stack: each GIL sample counts one average GIL tick (wall
+    /// time); each sweep sample counts its own sweep's interval (thread time
+    /// summed over threads).
     pub estimated_ns: u64,
 }
 

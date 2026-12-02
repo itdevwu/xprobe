@@ -41,6 +41,9 @@ pub struct PythonSample {
     pub gil: bool,
     /// Index into [`PythonCapture::stacks`].
     pub stack: u32,
+    /// The sweep it was taken in, an index into [`PythonCapture::sweeps`];
+    /// `None` for a GIL sample.
+    pub sweep: Option<u32>,
     /// Where a blocked thread waits in native code (sweep samples only).
     pub native: Option<NativeLeaf>,
 }
@@ -148,6 +151,10 @@ pub struct PythonCapture {
     pub samples: Vec<PythonSample>,
     /// Distinct stacks, which samples index.
     pub stacks: Vec<Stack>,
+    /// `CLOCK_MONOTONIC` start of each sweep of every thread.
+    pub sweeps: Vec<u64>,
+    /// `CLOCK_MONOTONIC` end of the run.
+    pub end_ns: u64,
     pub codes: Vec<Code>,
     pub counters: SamplerCounters,
     /// Wall time of the kept stack reads.
@@ -233,11 +240,53 @@ fn estimate(samples: u64, sample_ns: f64) -> u64 {
     (samples as f64 * sample_ns).round() as u64
 }
 
-/// How a list's proportions and time estimates are computed.
+/// How a list's proportions and time estimates are computed. A GIL sample
+/// stands for one average tick; a sweep sample for its own sweep's interval,
+/// since sweeps slow down as threads are added.
 #[derive(Clone, Copy)]
-struct Scale {
+struct Scale<'s> {
     total: u64,
-    sample_ns: f64,
+    gil_ns: f64,
+    sweep_ns: &'s [f64],
+}
+
+impl Scale<'_> {
+    fn weight(&self, sample: &PythonSample) -> f64 {
+        sample
+            .sweep
+            .and_then(|sweep| self.sweep_ns.get(sweep as usize).copied())
+            .unwrap_or(self.gil_ns)
+    }
+}
+
+/// Each sweep's interval: until the next sweep starts, or the run ends.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "nanosecond intervals stay far below 2^52"
+)]
+fn sweep_intervals(capture: &PythonCapture) -> Vec<f64> {
+    capture
+        .sweeps
+        .iter()
+        .enumerate()
+        .map(|(index, start)| {
+            let next = capture
+                .sweeps
+                .get(index + 1)
+                .copied()
+                .unwrap_or(capture.end_ns);
+            next.saturating_sub(*start) as f64
+        })
+        .collect()
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "estimates are rounded nonnegative nanoseconds"
+)]
+fn rounded(ns: f64) -> u64 {
+    ns.round() as u64
 }
 
 fn groups<'a>(
@@ -245,22 +294,24 @@ fn groups<'a>(
     capture: &PythonCapture,
     scale: Scale,
 ) -> Vec<PythonStackGroup> {
-    let mut counts = BTreeMap::<&[u32], u64>::new();
+    let mut counts = BTreeMap::<&[u32], (u64, f64)>::new();
     for sample in samples {
-        *counts
+        let entry = counts
             .entry(capture.stacks[sample.stack as usize].frames.as_slice())
-            .or_default() += 1;
+            .or_default();
+        entry.0 += 1;
+        entry.1 += scale.weight(sample);
     }
     let mut groups = counts
         .into_iter()
-        .map(|(frames, samples)| PythonStackGroup {
+        .map(|(frames, (samples, ns))| PythonStackGroup {
             frames: frames
                 .iter()
                 .map(|index| frame(&capture.codes, *index))
                 .collect(),
             samples,
             proportion: ratio(samples, scale.total),
-            estimated_ns: estimate(samples, scale.sample_ns),
+            estimated_ns: rounded(ns),
         })
         .collect::<Vec<_>>();
     groups.sort_by(|left, right| {
@@ -278,30 +329,36 @@ fn hotspots<'a>(
     capture: &PythonCapture,
     scale: Scale,
 ) -> Vec<PythonHotspot> {
-    let mut inclusive = BTreeMap::<u32, u64>::new();
-    let mut exclusive = BTreeMap::<u32, u64>::new();
+    let mut inclusive = BTreeMap::<u32, (u64, f64)>::new();
+    let mut exclusive = BTreeMap::<u32, (u64, f64)>::new();
     for sample in samples {
         let frames = &capture.stacks[sample.stack as usize].frames;
+        let weight = scale.weight(sample);
         // A recursive function counts once per sample.
         for index in frames.iter().collect::<BTreeSet<_>>() {
-            *inclusive.entry(*index).or_default() += 1;
+            let entry = inclusive.entry(*index).or_default();
+            entry.0 += 1;
+            entry.1 += weight;
         }
         if let Some(leaf) = frames.first() {
-            *exclusive.entry(*leaf).or_default() += 1;
+            let entry = exclusive.entry(*leaf).or_default();
+            entry.0 += 1;
+            entry.1 += weight;
         }
     }
     let mut hotspots = inclusive
         .into_iter()
-        .map(|(index, inclusive_samples)| {
-            let exclusive_samples = exclusive.get(&index).copied().unwrap_or(0);
+        .map(|(index, (inclusive_samples, inclusive_ns))| {
+            let (exclusive_samples, exclusive_ns) =
+                exclusive.get(&index).copied().unwrap_or_default();
             PythonHotspot {
                 frame: frame(&capture.codes, index),
                 inclusive_samples,
                 exclusive_samples,
                 inclusive_proportion: ratio(inclusive_samples, scale.total),
                 exclusive_proportion: ratio(exclusive_samples, scale.total),
-                inclusive_estimated_ns: estimate(inclusive_samples, scale.sample_ns),
-                exclusive_estimated_ns: estimate(exclusive_samples, scale.sample_ns),
+                inclusive_estimated_ns: rounded(inclusive_ns),
+                exclusive_estimated_ns: rounded(exclusive_ns),
             }
         })
         .collect::<Vec<_>>();
@@ -410,13 +467,15 @@ pub fn analyze(
         .iter()
         .filter(|sample| capture.stacks[sample.stack as usize].truncated)
         .count() as u64;
+    let sweep_ns = sweep_intervals(capture);
     let gil_scale = Scale {
         total: counters.gil_ticks,
-        sample_ns: sample_ns(capture.elapsed, counters.gil_ticks),
+        gil_ns: sample_ns(capture.elapsed, counters.gil_ticks),
+        sweep_ns: &sweep_ns,
     };
     let thread_scale = Scale {
         total: thread_samples,
-        sample_ns: sample_ns(capture.elapsed, counters.thread_sweeps),
+        ..gil_scale
     };
     PythonSampleResult {
         schema_version: SchemaVersion3::current(),
@@ -430,7 +489,7 @@ pub fn analyze(
             gil_stack_groups: groups(gil(), capture, gil_scale),
             gil_hotspots: hotspots(gil(), capture, gil_scale),
             gil_released_proportion: ratio(counters.gil_idle, counters.gil_ticks),
-            gil_released_estimated_ns: estimate(counters.gil_idle, gil_scale.sample_ns),
+            gil_released_estimated_ns: estimate(counters.gil_idle, gil_scale.gil_ns),
             thread_stack_groups: groups(threads(), capture, thread_scale),
             native_waits: native_waits(threads(), native, thread_scale),
         },
@@ -495,17 +554,21 @@ fn native_waits<'a>(
     native: &BTreeMap<u64, CpuStackFrame>,
     scale: Scale,
 ) -> Vec<PythonNativeWait> {
-    let mut counts = BTreeMap::<PythonNativeLeaf, u64>::new();
-    for leaf in samples.filter_map(|sample| sample.native) {
-        *counts.entry(native_leaf(leaf, native)).or_default() += 1;
+    let mut counts = BTreeMap::<PythonNativeLeaf, (u64, f64)>::new();
+    for sample in samples {
+        if let Some(leaf) = sample.native {
+            let entry = counts.entry(native_leaf(leaf, native)).or_default();
+            entry.0 += 1;
+            entry.1 += scale.weight(sample);
+        }
     }
     let mut waits = counts
         .into_iter()
-        .map(|(leaf, samples)| PythonNativeWait {
+        .map(|(leaf, (samples, ns))| PythonNativeWait {
             leaf,
             samples,
             proportion: ratio(samples, scale.total),
-            estimated_ns: estimate(samples, scale.sample_ns),
+            estimated_ns: rounded(ns),
         })
         .collect::<Vec<_>>();
     waits.sort_by(|left, right| {
@@ -562,12 +625,14 @@ mod tests {
         Stack, TidSource, analyze, parse_task_syscall, write_records,
     };
 
+    /// A GIL sample, or a sample of the first sweep.
     fn sample(gil: bool, stack: u32) -> PythonSample {
         PythonSample {
             timestamp_ns: 1,
             tid: Some(7),
             gil,
             stack,
+            sweep: (!gil).then_some(0),
             native: None,
         }
     }
@@ -612,14 +677,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn aggregates_gil_and_thread_samples_separately() {
+    /// Four GIL samples and one sweep sample over a 2 ms run.
+    fn two_ms_capture() -> PythonCapture {
         let code = |function: &str| Code {
             function: function.to_owned(),
             file: "app.py".to_owned(),
             first_line: 1,
         };
-        let capture = PythonCapture {
+        PythonCapture {
             // Three GIL samples in `step` under `main`, one in `load`; the
             // fifth GIL tick found the GIL released.
             samples: vec![
@@ -630,6 +695,9 @@ mod tests {
                 sample(false, 1),
             ],
             stacks: vec![stack(&[0, 2]), stack(&[1, 2])],
+            // One sweep over the whole 2 ms run.
+            sweeps: vec![0],
+            end_ns: 2_000_000,
             codes: vec![code("step"), code("load"), code("main")],
             counters: SamplerCounters {
                 gil_ticks: 5,
@@ -647,8 +715,11 @@ mod tests {
             elapsed: Duration::from_millis(2),
             tid_source: TidSource::Native,
             threads: BTreeSet::from([7]),
-        };
-        let request = SamplingRequest {
+        }
+    }
+
+    fn two_ms_request() -> SamplingRequest {
+        SamplingRequest {
             session_id: "xp".to_owned(),
             name: None,
             target: TargetIdentity {
@@ -662,7 +733,13 @@ mod tests {
             threads_hz: 500,
             sweep_reads_per_second: None,
             stack_depth: 128,
-        };
+        }
+    }
+
+    #[test]
+    fn aggregates_gil_and_thread_samples_separately() {
+        let capture = two_ms_capture();
+        let request = two_ms_request();
         let result = analyze(&request, &capture, &std::collections::BTreeMap::new());
         let inventory = &result.inventory;
         assert_eq!(inventory.gil_stack_groups[0].samples, 3);
@@ -704,5 +781,36 @@ mod tests {
         assert_eq!(lines.lines().count(), 5);
         assert_eq!(first.frames[0].function, "step");
         assert_eq!(first.frames[1].function, "main");
+    }
+
+    #[test]
+    fn weights_each_sweep_sample_by_its_own_sweep() {
+        // Sweeps that slow down as threads are added: a sample of the second,
+        // 9 ms sweep stands for 9 ms, not the 5 ms average.
+        let mut slowing = two_ms_capture();
+        slowing.samples = vec![
+            sample(false, 0),
+            PythonSample {
+                sweep: Some(1),
+                ..sample(false, 1)
+            },
+        ];
+        slowing.sweeps = vec![0, 1_000_000];
+        slowing.end_ns = 10_000_000;
+        slowing.elapsed = Duration::from_millis(10);
+        slowing.counters.thread_sweeps = 2;
+        let groups = analyze(
+            &two_ms_request(),
+            &slowing,
+            &std::collections::BTreeMap::new(),
+        )
+        .inventory
+        .thread_stack_groups;
+        let by_leaf = groups
+            .iter()
+            .map(|group| (group.frames[0].function.as_str(), group.estimated_ns))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(by_leaf["step"], 1_000_000);
+        assert_eq!(by_leaf["load"], 9_000_000);
     }
 }

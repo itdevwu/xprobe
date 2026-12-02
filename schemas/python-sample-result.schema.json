@@ -216,7 +216,7 @@
       "type": "object",
       "properties": {
         "estimated_ns": {
-          "description": "Thread time spent here, summed over threads: samples times the\naverage sweep interval.",
+          "description": "Thread time spent here, summed over threads: each sample counts its\nown sweep's interval.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -462,7 +462,7 @@
       "type": "object",
       "properties": {
         "estimated_ns": {
-          "description": "Time in this stack: samples times the average GIL tick (GIL groups,\nwall time) or sweep interval (thread groups, thread time summed over\nthreads).",
+          "description": "Time in this stack: each GIL sample counts one average GIL tick (wall\ntime); each sweep sample counts its own sweep's interval (thread time\nsummed over threads).",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
