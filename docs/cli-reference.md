@@ -150,7 +150,7 @@ xprobe measure --pid 4242 \
 
 # CPU callchain hotspot inventory
 xprobe measure --pid 4242 --cpu-sample --duration-ms 2000 \
-  --frequency-hz 999 --max-samples 20000 --max-groups 2048 --stack-depth 64 --max-threads 1024
+  --max-groups 256 --stack-depth 64 --max-threads 1024 --events-out cpu-samples.jsonl
 
 # External CPython stacks & GIL holder
 xprobe measure --pid 4242 --python-sample --duration-ms 2000
@@ -202,9 +202,9 @@ Each inventory is a live mode that runs for `--duration-ms` and reports totals i
 | `--syscall-aggregate` | Per-syscall counts and durations in BPF maps | `2.0` |
 | `--aggregate` | Agent-side totals for one kernel, memcpy, or memset start/end pair | `3.0` |
 
-`--cpu-sample`, `--syscall-aggregate`, and `--aggregate` write no Event JSONL, so their output cannot be passed to `--input` or `--events-out`.
+`--syscall-aggregate` and `--aggregate` write no Event JSONL, so their output cannot be passed to `--input` or `--events-out`.
 
-**`--cpu-sample`** defaults to 99 Hz, 10,000 samples, 256 groups, depth 64, and 1,024 threads. For short 1–2 s captures on busy native processes, raise `--frequency-hz` (e.g. `499`–`999`) and `--max-groups` (e.g. `2048`) to avoid sparse counts or `CPU_GROUP_CAPACITY_REACHED`. It resolves ELF symbols and `/tmp/perf-<pid>.map` Python frames separately; when `python_status` is `unsupported` (CPython <3.12) or `inactive` (no `-X perf`), use `--python-sample` instead.
+**`--cpu-sample`** defaults to 999 Hz, depth 64, and 1,024 threads. Every sample is kept and written with its `CLOCK_MONOTONIC` time to `--events-out` (or a private file) as JSONL (`schemas/cpu-sample-record.schema.json`): each stack once, before the first sample that uses it, then samples that name it. `--max-groups` (default 256) sets how many stack groups and hotspots are listed; every sample is counted. Each group and hotspot gives `estimated_ns`, the on-CPU time summed from perf periods, and `collection.cpu_time_ns` the total. It resolves ELF symbols and `/tmp/perf-<pid>.map` Python frames separately; when `python_status` is `unsupported` (CPython <3.12) or `inactive` (no `-X perf`), use `--python-sample` instead.
 
 **`--python-sample`** reads CPython 3.9–3.14 memory with `process_vm_readv`. It needs ptrace access but no perf events, eBPF, `-X perf`, or injection.
 

@@ -96,7 +96,6 @@ fn run_measure(args: MeasureArgs) -> ExitCode {
         python_hz,
         python_threads_hz,
         frequency_hz,
-        max_samples,
         stack_depth,
         max_threads,
         max_inflight,
@@ -161,11 +160,11 @@ fn run_measure(args: MeasureArgs) -> ExitCode {
             frequency_hz.expect("clap supplies CPU sampling frequency"),
             duration_ms,
             timeout_ms,
-            max_samples.expect("clap supplies CPU sample capacity"),
             u64::try_from(max_groups.expect("clap supplies CPU group capacity"))
                 .unwrap_or(u64::MAX),
             stack_depth.expect("clap supplies CPU stack depth"),
             max_threads.expect("clap supplies CPU thread capacity"),
+            events_out.as_deref(),
             json,
         );
     }

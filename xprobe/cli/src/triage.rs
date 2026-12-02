@@ -34,12 +34,10 @@ use crate::{
 
 /// Entries kept inline per summary list; full results go to artifacts.
 const TOP: usize = 5;
-const CPU_FREQUENCY_HZ: u64 = 99;
+const CPU_FREQUENCY_HZ: u64 = 999;
 const CPU_MAX_GROUPS: u64 = 256;
 const CPU_STACK_DEPTH: u32 = 64;
 const CPU_MAX_THREADS: u32 = 1024;
-/// Concurrently running threads the CPU sample capacity is sized for.
-const CPU_SAMPLED_THREAD_BUDGET: u64 = 64;
 const SYSCALL_MAX_GROUPS: u64 = 256;
 const SYSCALL_MAX_INFLIGHT: u64 = 1024;
 const GPU_MAX_GROUPS: usize = 4096;
@@ -152,7 +150,13 @@ fn triage(request: &TriageRequest) -> Result<TriageResult, CommandFailure> {
         events_out: Some(&python_artifact),
     };
     let (cpu, syscalls, gpu_activity, gpu_rounds, python) = thread::scope(|scope| {
-        let cpu = scope.spawn(|| cpu_inventory(&cpu_spec(&report, request), Some(report.clone())));
+        let cpu = scope.spawn(|| {
+            cpu_inventory(
+                &cpu_spec(&report, request),
+                Some(report.clone()),
+                Some(&artifacts.join("cpu-samples.jsonl")),
+            )
+        });
         let syscalls = scope
             .spawn(|| syscall_inventory(&syscall_spec(&report, request), Some(report.clone())));
         let gpu_activity = report
@@ -457,8 +461,6 @@ fn cpu_spec(report: &ProcessReport, request: &TriageRequest) -> CpuSamplingSpec 
         frequency_hz: CPU_FREQUENCY_HZ,
         duration_ms: request.duration_ms,
         timeout_ms: request.timeout_ms,
-        max_samples: (CPU_FREQUENCY_HZ * request.duration_ms / 1000 + 1)
-            * CPU_SAMPLED_THREAD_BUDGET,
         max_groups: CPU_MAX_GROUPS,
         stack_depth: CPU_STACK_DEPTH,
         max_threads: CPU_MAX_THREADS,

@@ -1,11 +1,14 @@
 use std::{
+    collections::HashMap,
     error::Error,
     fmt, io, thread,
     time::{Duration, Instant},
 };
 
 use perf_event_open::{
-    config::{CallChain as CallChainConfig, Cpu, Opts, Priv as ExcludedPriv, Proc, SampleOn},
+    config::{
+        CallChain as CallChainConfig, Clock, Cpu, Opts, Priv as ExcludedPriv, Proc, SampleOn,
+    },
     count::Counter,
     event::sw::Software,
     sample::{
@@ -23,20 +26,27 @@ pub struct CpuSamplingRequest {
     pub frequency_hz: u64,
     pub duration: Duration,
     pub timeout: Duration,
-    pub max_samples: usize,
     pub max_threads: usize,
     pub stack_depth: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawCpuStack {
+/// One sample: its thread, `CLOCK_MONOTONIC` time, perf period (on-CPU
+/// nanoseconds it stands for), and index into the distinct stacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawCpuSample {
     pub thread_id: u32,
-    pub addresses: Vec<u64>,
+    pub timestamp_ns: u64,
+    pub period_ns: u64,
+    pub stack: u32,
 }
 
+/// Every sample is kept: memory grows by a sample's few dozen bytes plus
+/// each distinct stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuSampleCapture {
-    pub stacks: Vec<RawCpuStack>,
+    pub samples: Vec<RawCpuSample>,
+    /// Distinct user-space callchains, innermost address first.
+    pub stacks: Vec<Vec<u64>>,
     pub observed_samples: u64,
     pub lost_samples: u64,
     pub truncated_stacks: u64,
@@ -44,8 +54,19 @@ pub struct CpuSampleCapture {
     pub threads_observed: usize,
     pub threads_attached: usize,
     pub skipped_threads: Vec<u32>,
-    pub capacity_reached: bool,
     pub elapsed: Duration,
+}
+
+impl CpuSampleCapture {
+    fn intern(&mut self, ids: &mut HashMap<Vec<u64>, u32>, addresses: Vec<u64>) -> u32 {
+        if let Some(id) = ids.get(&addresses) {
+            return *id;
+        }
+        let id = u32::try_from(self.stacks.len()).unwrap_or(u32::MAX);
+        self.stacks.push(addresses.clone());
+        ids.insert(addresses, id);
+        id
+    }
 }
 
 #[derive(Debug)]
@@ -178,7 +199,8 @@ pub fn collect(request: &CpuSamplingRequest) -> Result<CpuSampleCapture, CpuSamp
                 "duration overflows the monotonic clock",
             ))?;
     let mut capture = CpuSampleCapture {
-        stacks: Vec::with_capacity(request.max_samples.min(4096)),
+        samples: Vec::new(),
+        stacks: Vec::new(),
         observed_samples: 0,
         lost_samples: 0,
         truncated_stacks: 0,
@@ -186,26 +208,24 @@ pub fn collect(request: &CpuSamplingRequest) -> Result<CpuSampleCapture, CpuSamp
         threads_observed: observed,
         threads_attached: samplers.len(),
         skipped_threads,
-        capacity_reached: false,
         elapsed: Duration::ZERO,
     };
+    let mut stack_ids = HashMap::new();
 
-    while Instant::now() < capture_deadline && capture.observed_samples < request.max_samples as u64
-    {
+    while Instant::now() < capture_deadline {
         if Instant::now() >= deadline {
             disable_all(&samplers)?;
             return Err(CpuSamplingError::Timeout);
         }
-        drain(&samplers, request, &mut capture);
+        drain(&samplers, request, &mut capture, &mut stack_ids);
         let now = Instant::now();
-        if now < capture_deadline && capture.observed_samples < request.max_samples as u64 {
+        if now < capture_deadline {
             thread::sleep(DRAIN_INTERVAL.min(capture_deadline.duration_since(now)));
         }
     }
 
     disable_all(&samplers)?;
-    drain(&samplers, request, &mut capture);
-    capture.capacity_reached = capture.observed_samples >= request.max_samples as u64;
+    drain(&samplers, request, &mut capture, &mut stack_ids);
     capture.elapsed = capture_started.elapsed();
     Ok(capture)
 }
@@ -229,11 +249,6 @@ fn validate_request(request: &CpuSamplingRequest) -> Result<(), CpuSamplingError
     if request.timeout < request.duration {
         return Err(CpuSamplingError::InvalidRequest(
             "timeout must be at least the capture duration",
-        ));
-    }
-    if request.max_samples == 0 {
-        return Err(CpuSamplingError::InvalidRequest(
-            "max_samples must be positive",
         ));
     }
     if request.max_threads == 0 {
@@ -260,8 +275,12 @@ fn sampling_options(request: &CpuSamplingRequest) -> Opts {
             idle: true,
             user: false,
         },
+        // Sample times on CLOCK_MONOTONIC line up with GPU and Python records.
+        timer: Some(Clock::Monotonic),
         ..Opts::default()
     };
+    opts.record_id_format.time = true;
+    opts.sample_format.period = true;
     opts.sample_format.code_addr = true;
     opts.sample_format.call_chain = Some(CallChainConfig {
         exclude_user: false,
@@ -314,25 +333,29 @@ fn disable_subset(samplers: &[ThreadSampler]) -> Vec<String> {
         .collect()
 }
 
-fn drain(samplers: &[ThreadSampler], request: &CpuSamplingRequest, capture: &mut CpuSampleCapture) {
+fn drain(
+    samplers: &[ThreadSampler],
+    request: &CpuSamplingRequest,
+    capture: &mut CpuSampleCapture,
+    stack_ids: &mut HashMap<Vec<u64>, u32>,
+) {
     for sampler in samplers {
         for (_, record) in sampler.sampler.iter() {
             match record {
-                Record::Sample(sample) if capture.observed_samples < request.max_samples as u64 => {
+                Record::Sample(sample) => {
                     capture.observed_samples += 1;
                     if let Some((addresses, truncated)) =
                         user_addresses(&sample, request.stack_depth)
                     {
                         capture.truncated_stacks += u64::from(truncated);
-                        capture.stacks.push(RawCpuStack {
+                        let stack = capture.intern(stack_ids, addresses);
+                        capture.samples.push(RawCpuSample {
                             thread_id: sampler.thread_id,
-                            addresses,
+                            timestamp_ns: sample.record_id.time.unwrap_or(0),
+                            period_ns: sample.period.unwrap_or(0),
+                            stack,
                         });
                     }
-                }
-                Record::Sample(_) => {
-                    capture.capacity_reached = true;
-                    return;
                 }
                 Record::LostRecords(lost) => {
                     capture.lost_samples = capture.lost_samples.saturating_add(lost.lost_records);
@@ -344,10 +367,6 @@ fn drain(samplers: &[ThreadSampler], request: &CpuSamplingRequest, capture: &mut
                     capture.throttled_records = capture.throttled_records.saturating_add(1);
                 }
                 _ => {}
-            }
-            if capture.observed_samples >= request.max_samples as u64 {
-                capture.capacity_reached = true;
-                return;
             }
         }
     }
@@ -386,7 +405,6 @@ mod tests {
             frequency_hz: 99,
             duration: Duration::from_millis(10),
             timeout: Duration::from_millis(20),
-            max_samples: 100,
             max_threads: 8,
             stack_depth: 64,
         }
@@ -395,7 +413,7 @@ mod tests {
     #[test]
     fn rejects_zero_resource_bounds() {
         let mut value = request();
-        value.max_samples = 0;
+        value.max_threads = 0;
         assert!(matches!(
             validate_request(&value),
             Err(CpuSamplingError::InvalidRequest(_))

@@ -179,6 +179,10 @@ DATA_FORMAT_SECTIONS = {
     "Stdout & artifact paths by mode": ALL_RESULT_SCHEMAS,
     "Event JSONL (`*.jsonl`)": ["event"],
     "Capture manifest (`<artifact>.manifest.json`)": ["capture-manifest"],
+    "CPU sample JSONL (`--cpu-sample`)": [
+        "cpu-sample-record",
+        "cpu-sample-inventory-result",
+    ],
     "Python sample JSONL (`--python-sample`)": [
         "python-sample-record",
         "python-sample-result",
@@ -414,8 +418,15 @@ def check_schemas(workspace: pathlib.Path) -> None:
     for path in schema_paths:
         schema = json.loads(path.read_text())
         assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
-        assert schema["type"] == "object"
-        assert schema["additionalProperties"] is False
+        # A JSONL record with several line shapes lists them in anyOf; each
+        # shape is a closed object like any other document.
+        shapes = [
+            schema["$defs"][variant["$ref"].removeprefix("#/$defs/")]
+            for variant in schema.get("anyOf", [])
+        ] or [schema]
+        for shape in shapes:
+            assert shape["type"] == "object", path
+            assert shape["additionalProperties"] is False, path
 
 
 def check_installation_docs(workspace: pathlib.Path) -> None:

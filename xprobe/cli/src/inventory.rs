@@ -30,10 +30,10 @@ pub(crate) fn run_direct_cpu_sampling(
     frequency_hz: u64,
     duration_ms: u64,
     timeout_ms: u64,
-    max_samples: u64,
     max_groups: u64,
     stack_depth: u32,
     max_threads: u32,
+    events_out: Option<&Path>,
     json: bool,
 ) -> ExitCode {
     let report = match inspect::run(pid) {
@@ -50,28 +50,31 @@ pub(crate) fn run_direct_cpu_sampling(
         frequency_hz,
         duration_ms,
         timeout_ms,
-        max_samples,
         max_groups,
         stack_depth,
         max_threads,
     };
-    run_cpu_sampling_spec(&spec, Some(report), json)
+    run_cpu_sampling_spec(&spec, Some(report), events_out, json)
 }
 
 pub(crate) fn run_cpu_sampling_spec(
     spec: &CpuSamplingSpec,
     inspected: Option<ProcessReport>,
+    events_out: Option<&Path>,
     json: bool,
 ) -> ExitCode {
-    match cpu_inventory(spec, inspected) {
+    match cpu_inventory(spec, inspected, events_out) {
         Ok(result) => emit_cpu_inventory(&result, json),
         Err(error) => emit_command_failure(error, json),
     }
 }
 
+/// Sample, analyze, and write every sample to `events_out` (or a private
+/// file) as JSON lines.
 pub(crate) fn cpu_inventory(
     spec: &CpuSamplingSpec,
     inspected: Option<ProcessReport>,
+    events_out: Option<&Path>,
 ) -> Result<CpuSampleInventoryResult, CommandFailure> {
     let report = match inspected.map_or_else(|| inspect::run(spec.target.pid), Ok) {
         Ok(report) => report,
@@ -125,13 +128,17 @@ pub(crate) fn cpu_inventory(
     }
     let capture = CpuCaptureData {
         samples: capture
-            .stacks
+            .samples
             .into_iter()
-            .map(|stack| RawCpuSample {
-                thread_id: stack.thread_id,
-                addresses: stack.addresses,
+            .map(|sample| RawCpuSample {
+                thread_id: sample.thread_id,
+                timestamp_ns: sample.timestamp_ns,
+                period_ns: sample.period_ns,
+                stack: sample.stack,
             })
             .collect(),
+        stacks: capture.stacks,
+        elapsed: capture.elapsed,
         observed_samples: capture.observed_samples,
         lost_samples: capture.lost_samples,
         truncated_stacks: capture.truncated_stacks,
@@ -139,16 +146,15 @@ pub(crate) fn cpu_inventory(
         threads_observed: capture.threads_observed,
         threads_attached: capture.threads_attached,
         skipped_threads: capture.skipped_threads,
-        capacity_reached: capture.capacity_reached,
         python_status: validation.python_status,
     };
-    let result = match cpu_sampling_analysis::analyze(
+    let analysis = match cpu_sampling_analysis::analyze(
         &report,
         spec,
         format!("xp_cpu_{}", std::process::id()),
         &capture,
     ) {
-        Ok(result) => result,
+        Ok(analysis) => analysis,
         Err(error) => {
             return Err(CommandFailure::new(
                 error.code(),
@@ -157,7 +163,36 @@ pub(crate) fn cpu_inventory(
             ));
         }
     };
+    let mut result = analysis.result;
+    result.artifact = Some(write_cpu_samples(
+        &capture,
+        &analysis.frames,
+        spec.target.pid,
+        events_out,
+    )?);
     Ok(result)
+}
+
+/// Write every CPU sample to `events_out`, or a private file, as JSON lines.
+fn write_cpu_samples(
+    capture: &CpuCaptureData,
+    frames: &[Vec<xprobe_protocol::CpuStackFrame>],
+    pid: u32,
+    events_out: Option<&Path>,
+) -> Result<xprobe_protocol::EvidenceArtifact, CommandFailure> {
+    let path = match events_out {
+        Some(path) => path.to_path_buf(),
+        None => crate::private_artifact_dir()?.join("cpu-samples.jsonl"),
+    };
+    let lines = crate::dev::write_export_with(&path, |writer| {
+        cpu_sampling_analysis::write_records(capture, frames, pid, writer)
+    })
+    .map_err(|error| CommandFailure::new(ErrorCode::TraceExportFailed, error, false))?;
+    Ok(xprobe_protocol::EvidenceArtifact {
+        path: path.display().to_string(),
+        format: xprobe_protocol::ExportFormat::Jsonl,
+        events: lines,
+    })
 }
 
 pub(crate) fn cpu_collector_request(
@@ -165,24 +200,16 @@ pub(crate) fn cpu_collector_request(
 ) -> Result<CpuSamplingRequest, CommandFailure> {
     if spec.frequency_hz == 0
         || spec.duration_ms == 0
-        || spec.max_samples == 0
         || spec.max_groups == 0
         || spec.stack_depth == 0
         || spec.max_threads == 0
     {
         return Err(CommandFailure::new(
             ErrorCode::SessionLimitExceeded,
-            "CPU sampling frequency, duration, samples, groups, stack depth, and threads must be positive",
+            "CPU sampling frequency, duration, groups, stack depth, and threads must be positive",
             true,
         ));
     }
-    let max_samples = usize::try_from(spec.max_samples).map_err(|error| {
-        CommandFailure::new(
-            ErrorCode::SessionLimitExceeded,
-            format!("CPU max_samples exceed this platform: {error}"),
-            true,
-        )
-    })?;
     let max_threads = usize::try_from(spec.max_threads).map_err(|error| {
         CommandFailure::new(
             ErrorCode::SessionLimitExceeded,
@@ -205,7 +232,6 @@ pub(crate) fn cpu_collector_request(
         frequency_hz: spec.frequency_hz,
         duration: Duration::from_millis(spec.duration_ms),
         timeout: Duration::from_millis(spec.timeout_ms),
-        max_samples,
         max_threads,
         stack_depth,
     })
@@ -484,7 +510,7 @@ pub(crate) fn run_cpu_sampling_file_spec(
             );
         }
     };
-    run_cpu_sampling_spec(&spec, None, json)
+    run_cpu_sampling_spec(&spec, None, None, json)
 }
 
 pub(crate) fn run_syscall_aggregate_file_spec(

@@ -3,6 +3,17 @@
   "title": "CpuSampleInventoryResult",
   "type": "object",
   "properties": {
+    "artifact": {
+      "description": "Every sample with its time, as `CpuSampleRecord` lines.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EvidenceArtifact"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "collection": {
       "$ref": "#/$defs/CpuSampleCollectionSummary"
     },
@@ -71,6 +82,11 @@
             "null"
           ]
         },
+        "exclusive_estimated_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "exclusive_proportion": {
           "type": "number",
           "format": "double"
@@ -82,6 +98,12 @@
         },
         "frame": {
           "$ref": "#/$defs/CpuStackFrame"
+        },
+        "inclusive_estimated_ns": {
+          "description": "On-CPU time with this frame on the stack, and as the leaf.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         },
         "inclusive_proportion": {
           "type": "number",
@@ -105,7 +127,9 @@
         "inclusive_samples",
         "exclusive_samples",
         "inclusive_proportion",
-        "exclusive_proportion"
+        "exclusive_proportion",
+        "inclusive_estimated_ns",
+        "exclusive_estimated_ns"
       ]
     },
     "CpuSampleCollectionSummary": {
@@ -114,7 +138,13 @@
         "completeness": {
           "$ref": "#/$defs/CpuCaptureCompleteness"
         },
-        "group_capacity": {
+        "cpu_time_ns": {
+          "description": "On-CPU time of every sample: the sum of their perf periods.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "elapsed_ns": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -125,6 +155,7 @@
           "minimum": 0
         },
         "groups": {
+          "description": "Distinct stacks; `max_groups` of them are listed.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -139,19 +170,10 @@
           "format": "uint64",
           "minimum": 0
         },
-        "sample_capacity": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
         "stack_depth": {
           "type": "integer",
           "format": "uint32",
           "minimum": 0
-        },
-        "table_utilization": {
-          "type": "number",
-          "format": "double"
         },
         "thread_capacity": {
           "type": "integer",
@@ -180,10 +202,9 @@
         "observed_samples",
         "grouped_samples",
         "lost_samples",
-        "sample_capacity",
-        "group_capacity",
         "groups",
-        "table_utilization",
+        "elapsed_ns",
+        "cpu_time_ns",
         "stack_depth",
         "truncated_stacks",
         "threads_observed",
@@ -310,6 +331,12 @@
     "CpuStackGroup": {
       "type": "object",
       "properties": {
+        "estimated_ns": {
+          "description": "On-CPU time: the sum of the samples' perf periods.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "frames": {
           "type": "array",
           "items": {
@@ -330,7 +357,8 @@
       "required": [
         "frames",
         "samples",
-        "proportion"
+        "proportion",
+        "estimated_ns"
       ]
     },
     "CpuSymbolizationSummary": {
@@ -367,6 +395,36 @@
         "resolved_python_frames",
         "unresolved_frames",
         "python_status"
+      ]
+    },
+    "EvidenceArtifact": {
+      "description": "Bounded capture written by `measure`; re-correlate it with `measure --input`.",
+      "type": "object",
+      "properties": {
+        "events": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "format": {
+          "$ref": "#/$defs/ExportFormat"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "format",
+        "events"
+      ]
+    },
+    "ExportFormat": {
+      "type": "string",
+      "enum": [
+        "jsonl",
+        "chrome"
       ]
     },
     "PythonSymbolizationStatus": {

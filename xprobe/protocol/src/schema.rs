@@ -2,8 +2,8 @@ use schemars::{Schema, schema_for};
 
 use crate::{
     AggregateInventoryResult, CapabilityReport, CaptureManifest, CpuSampleInventoryResult,
-    CpuSamplingSpec, CpuSamplingValidationResult, DiscoveryResult, ErrorResponse, Event,
-    HostCaptureResult, MeasurementGraphResult, MeasurementGraphSpec,
+    CpuSampleRecord, CpuSamplingSpec, CpuSamplingValidationResult, DiscoveryResult, ErrorResponse,
+    Event, HostCaptureResult, MeasurementGraphResult, MeasurementGraphSpec,
     MeasurementGraphValidationResult, MeasurementResult, MeasurementSpec, ProcessReport,
     PythonSampleRecord, PythonSampleResult, ResolvedProbe, SyscallAggregateResult,
     SyscallAggregateSpec, SyscallAggregateValidationResult, TraceExportResult, TriageResult,
@@ -11,7 +11,7 @@ use crate::{
 };
 
 #[must_use]
-pub fn generated_schemas() -> [(&'static str, Schema); 26] {
+pub fn generated_schemas() -> [(&'static str, Schema); 27] {
     [
         ("event.schema.json", schema_for!(Event)),
         ("capture-manifest.schema.json", schema_for!(CaptureManifest)),
@@ -63,6 +63,10 @@ pub fn generated_schemas() -> [(&'static str, Schema); 26] {
         (
             "python-sample-record.schema.json",
             schema_for!(PythonSampleRecord),
+        ),
+        (
+            "cpu-sample-record.schema.json",
+            schema_for!(CpuSampleRecord),
         ),
         ("triage-result.schema.json", schema_for!(TriageResult)),
         ("trigger-result.schema.json", schema_for!(TriggerResult)),

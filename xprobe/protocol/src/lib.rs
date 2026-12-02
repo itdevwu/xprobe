@@ -26,9 +26,9 @@ pub use capability::{
 pub use capture::HostCaptureResult;
 pub use cpu_sampling::{
     CpuCaptureCompleteness, CpuFrameLanguage, CpuHotspot, CpuSampleCollectionSummary,
-    CpuSampleEvent, CpuSampleInventory, CpuSampleInventoryResult, CpuSamplingRequirements,
-    CpuSamplingSpec, CpuSamplingValidationResult, CpuStackFrame, CpuStackGroup,
-    CpuSymbolizationSummary, PythonSymbolizationStatus,
+    CpuSampleEvent, CpuSampleInventory, CpuSampleInventoryResult, CpuSampleLine, CpuSampleRecord,
+    CpuSamplingRequirements, CpuSamplingSpec, CpuSamplingValidationResult, CpuStackFrame,
+    CpuStackGroup, CpuStackRecord, CpuSymbolizationSummary, PythonSymbolizationStatus,
 };
 pub use discover::{CudaProcessCandidate, DiscoveryResult};
 pub use error::{ErrorCode, ErrorResponse, XprobeError};
