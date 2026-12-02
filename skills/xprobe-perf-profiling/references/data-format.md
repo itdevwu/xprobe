@@ -10,10 +10,10 @@ Every `xprobe` command prints one JSON document to stdout when stdout is not a t
 | Graph `measure --spec` | `artifact.path` (also on each `edges[].evidence.artifact.path`) | `edges[].{name, measurement, quality, evidence}` |
 | `--python-sample` | `artifact.path` (Python sample JSONL) | `inventory.{gil_hotspots, gil_released_proportion, gil_stack_groups, thread_stack_groups, native_waits}`, `collection` |
 | `--trigger-*` | `windows[].artifact.path` (one Event JSONL per window) | `trigger`, `observed`, `windows[].{fired, start_ns, end_ns, truncated, longest}`, `collection` |
-| `--aggregate` | none (inline only) | `inventory.groups[]`, `collection.{cuda_devices, dropped_activities, table_utilization}` |
+| `--aggregate` | none (inline only; no `quality` field) | `inventory.groups[]`, `collection.{completeness, cuda_devices, dropped_activities, table_utilization}` |
 | `--cpu-sample` | none (inline only) | `inventory.{hotspots, stack_groups}`, `symbolization.python_status`, `collection` |
 | `--syscall-aggregate` | none (inline only) | `inventory.groups[]`, `collection` |
-| `--triage` | per-source paths in `sources[]` | `sources[]`, `not_covered`, `threads`, `cgroup`, `cpu_hotspots`, `python_hotspots`, `syscalls`, `gpu_activity`, `gpu_devices`, `findings` |
+| `--triage` | per-source paths in `sources[]` (`artifact.path`) | `window_ms`, `sources[]`, `not_covered`, `threads`, `cgroup`, `cpu_hotspots`, `python_hotspots`, `gil_released_proportion`, `syscalls`, `gpu_activity`, `gpu_devices`, `cuda_devices`, `findings` |
 
 Errors exit non-zero and print JSON (`ok: false`, `error.{code, message, details, hints}`), preserving any written artifact path in `details`.
 
@@ -30,9 +30,10 @@ One JSON object per line (`schema_version: "2.0"`). Concrete shapes for the main
 Key details that trip up scripts:
 
 - **`event_type` values**: `gpu_kernel_start|end`, `gpu_memcpy_start|end`, `gpu_memset_start|end`, `cuda_api_entry|exit`, `nvtx_range_start|end`, `host_function_entry|exit`, `kernel_function_entry|exit`, `syscall_entry|exit`, `tracepoint`, `python_gc_start|end`, `marker`.
-- **Where names live**: `cuda.kernel_name`, `cuda.memcpy_kind` (`HtoD|DtoH|DtoD|HtoH|PtoP|unknown`), `cuda.bytes`, **`attributes.cuda_api_name`** (not inside `cuda`!), `nvtx.name` (plus `nvtx.range_kind`, `nvtx.range_id`, `nvtx.start_tid`), `host.symbol_demangled` / `host.symbol` / `host.binary_path` / `host.return_value`.
-- **GPU activity is two lines**: a `*_start` and `*_end` paired by `(kind, pid, cuda.device_id, cuda.context_id, cuda.stream_id, cuda.correlation_id, name)`. Records with `attributes.get("start_unknown")` were still running at STOP: their time is their stream's previous end, they mark the stream busy, and they never give a duration, gap, or latency.
-- **Clocks**: `host_monotonic` and `cupti_normalized_to_host_monotonic` both use `CLOCK_MONOTONIC` and compare directly with each other, with `--python-sample` timestamps, and across processes on the same host. Raw `cupti` timestamps only compare with raw `cupti` from the same capture. Within identical timestamps, order by `sequence`.
+- **Where names live**: `cuda.kernel_name`, `cuda.memcpy_kind` (`HtoD|DtoH|DtoD|HtoH|PtoP|unknown`), `cuda.bytes`, **`attributes.cuda_api_name`** and **`attributes.cuda_api_domain`** (not inside `cuda`!), `nvtx.name` (plus `nvtx.range_kind`, `nvtx.range_id`, `nvtx.start_tid`), `host.symbol_demangled` / `host.symbol` / `host.binary_path` / `host.return_value`.
+- **Memcpy memory type**: Event JSONL `cuda` records carry `memcpy_kind` and `bytes` only — pageable vs pinned source/destination memory types are reported only by `--aggregate` over `cuda:memcpy_start` → `cuda:memcpy_end`.
+- **GPU activity is two lines**: a `*_start` and `*_end` paired by `(kind, pid, cuda.device_id, cuda.context_id, cuda.stream_id, cuda.correlation_id, name)`. Records with `attributes.get("start_unknown")` were still running at STOP: they mark the stream busy through capture end and never give a duration, gap, or latency.
+- **Clocks**: `host_monotonic` and `cupti_normalized_to_host_monotonic` both use `CLOCK_MONOTONIC` and compare directly with each other, with `--python-sample` timestamps, and across processes on the same host. Because CUPTI reports no numeric interpolation error bound, cross-process GPU-to-host comparisons can still have small millisecond-scale offsets. Raw `cupti` timestamps only compare within the same capture. Within identical timestamps, order by `sequence`.
 
 ## Capture manifest (`<artifact>.manifest.json`)
 
@@ -74,15 +75,24 @@ One line per sample at `result["artifact"]["path"]`:
 - `timestamp_ns` is `CLOCK_MONOTONIC` (joins directly with Event JSONL).
 - `frames[0]` is the **innermost** frame; `first_line` is where the function starts, not the executing line.
 - `gil: true` = high-rate GIL-holder ticks (default 2000 Hz); `gil: false` = all-thread sweep samples (default 100 Hz), with `native` populated when a swept thread was blocked in a syscall/native call.
-- Stdout `collection` reports `gil_hz_achieved`, `inconsistent_reads`, `tid_source`, and `wall_clock`.
+- **Converting proportions/counts to estimated time**: `inventory` reports `samples` and `proportion` only. Estimate GIL-held wall time as `proportion * collection.elapsed_ns` (or `samples / collection.gil_hz_achieved` seconds); estimate per-thread sweep time as `samples / collection.threads_hz_achieved` seconds.
+- **Completeness**: check `collection.over_capacity == 0` and `warnings` for `PYTHON_SAMPLES_OVER_CAPACITY`. When `over_capacity > 0`, `status` is still `completed` and only the earliest prefix of the window was kept; lower `--python-threads-hz` and re-capture.
+- `collection` also reports `gil_hz_achieved`, `threads_hz_achieved`, `elapsed_ns`, `threads`, `sample_capacity`, `inconsistent_reads`, `tid_source`, and `wall_clock`.
 
-## Inventory, measurement, and trigger stdout fields
+## Inventory, measurement, triage, and quality fields
 
 - **Exact / Graph**: `measurement.latency_ns.{min, mean, p50, p90, p95, p99, max}`, `measurement.samples.{matched, unmatched_start, unmatched_end, ambiguous, dropped}`, `quality.{verdict, issues}` (`good` or `caution`), `correlation.{method, confidence}`, `clock.{alignment, estimated_error_ns}`, `collection.{coverage, cupti, cuda_devices, wall_clock}`. `timed_out` stats are partial.
-- **GPU `--aggregate`**: `inventory.groups[]` entries have `activity` (`kernel|memcpy|memset`), `name`, `name_complete`, `memcpy_kind`, `src_memory`, `dst_memory` (`pageable` = staged sync copy), `device_id`, `count`, `total_bytes`, `duration_ns.{min, mean, max, total}`, `start_selector_hint`, `end_selector_hint`.
-- **CPU `--cpu-sample`**: `inventory.hotspots[]` (`frame.{symbol, module_path, language}`, `exclusive_proportion`, `inclusive_proportion`, `entry_selector_hint`, `return_selector_hint`), `inventory.stack_groups[]`, `symbolization.python_status` (`inactive`/`unsupported` means native frames only), `collection.{lost_samples, truncated_stacks, threads_attached, threads_observed}`.
+- **GPU `--aggregate`**: no `quality` object; check `collection.{completeness, dropped_activities, table_utilization, cuda_devices}`. `inventory.groups[]` entries have `activity` (`kernel|memcpy|memset`), `name`, `name_complete`, `memcpy_kind`, `src_memory`, `dst_memory` (`pageable` = staged sync copy), `device_id`, `count`, `total_bytes`, `duration_ns.{min, mean, max, total}`, `start_selector_hint`, `end_selector_hint`.
+- **CPU `--cpu-sample`**: `inventory.hotspots[]` (`frame.{symbol, module_path, language, file_offset, build_id}`, `exclusive_proportion`, `inclusive_proportion`, `entry_selector_hint`, `return_selector_hint`), `inventory.stack_groups[]`, `symbolization.python_status` (`inactive`/`unsupported` means native frames only — use `--python-sample` for CPython 3.9–3.14), `collection.{completeness, lost_samples, truncated_stacks, threads_attached, threads_observed, table_utilization}`. Check `warnings` for `CPU_GROUP_CAPACITY_REACHED`.
 - **Syscall `--syscall-aggregate`**: `inventory.groups[]` (`syscall_name`, `syscall_number`, `count`, `errors`, `duration_ns.{min, mean, max, total}`, `entry_selector_hint`, `exit_selector_hint`). Blocked time includes idle waiting.
 - **Trigger `--trigger-*`**: `trigger.{kind, threshold_ns}`, `observed.{spans, over_threshold, longest}`, `windows[]` (`fired`, `start_ns`, `end_ns`, `truncated`, `longest`, `artifact`), `collection.{overwritten_records, dropped_records, lost_windows, revoked_windows}`. On timeout with no windows, fails with `TRIGGER_NOT_OBSERVED` and `details.longest_ns`.
+- **Triage `--triage`**: `window_ms` is the actual wall span (often longer than `--duration-ms` because of attach/setup), `threads` (`window_ns`, `top_threads[]`), `cgroup`, `cpu_hotspots[]`, `python_hotspots[]`, `gil_released_proportion`, `syscalls[]`, `gpu_activity[]`, `gpu_devices[]`, `cuda_devices[]`, `sources[]` (with per-source `status` and `artifact.path`), `not_covered[]`, and `findings[]` (static heuristic hints — verify against raw inventories).
+
+### Reading quality and collection diagnostics
+
+- **`inconsistent_reads`** (`--python-sample`): stack reads discarded because the GIL holder or innermost frame changed mid-read. A few percent of ticks is normal; only investigate if it rivals kept `gil_samples`.
+- **`AMBIGUOUS_PAIRS` / `UNMATCHED_EVENTS`**: under `stream-order`, overlapping activities on a stream or capture-edge boundaries commonly trigger these (`UNMATCHED_EVENTS` is `info` when unmatched `<= matched`, `caution` when `> matched`). Check `measurement.samples` counts to see if they are tiny edge artifacts or a real selector mismatch.
+- **`CLOCK_ERROR_UNAVAILABLE`**: informational (`info`, does not make `quality.verdict` `caution`). CUPTI reports no numeric interpolation error bound for `cupti_normalized_to_host_monotonic`.
 
 ## Bundled analyzer (`scripts/analyze_trace.py`)
 
@@ -92,7 +102,7 @@ Use it instead of rewriting interval-union math by hand:
 # Single trace: per-GPU busy/idle/compute/comm/transfer, kernels, memcpy bandwidth, stream gaps
 scripts/analyze_trace.py trace.jsonl --comm-kernel 'nccl|custom_allreduce'
 
-# Vertical slice around the largest GPU idle gap + concurrent Python stacks
+# Vertical slice across the largest GPU idle gap (±2 ms) + concurrent Python stacks
 scripts/analyze_trace.py trace.jsonl --slice-gap 1 --window-ms 2 --python-samples py.jsonl
 
 # Slice around slowest measured pair or explicit CLOCK_MONOTONIC timestamps
@@ -103,11 +113,29 @@ scripts/analyze_trace.py trace.jsonl --around 1000000:2000000 --python-samples p
 scripts/analyze_trace.py rank0.jsonl rank1.jsonl rank2.jsonl rank3.jsonl
 ```
 
-Key output fields: `devices[]` (`uuid`, `span`, `busy_ns`, `idle_ns`, `compute_ns`, `communication_ns`, `communication_only_ns`, `transfer_ns`, `top_idle_gaps`, `top_compute_gaps`), `kernels.by_name[]` (with `selector_hint` and `launch_variants`), `memcpy` (`bandwidth_gbps`), `streams[].top_gaps`, `gpu.top_idle_gaps`, `slice` (with `python`), `warnings` (`WALL_CLOCK_DRIFT`, `GPU_ACTIVITY_COVERAGE_UNKNOWN`, `CAPTURE_INCOMPLETE`). Multi-trace mode adds `devices[].shares` and `spread` (`compute_share`, `most_compute`, `most_communication_only`, `most_idle`). `--comm-kernel` defaults to `nccl`, unanchored so it matches mangled names such as `_Z40ncclDevKernel_AllReduce...`; extend it for custom collectives (vLLM, TRT-LLM, FlashInfer, NVSHMEM/DeepEP).
+Concrete single-trace output shape:
+
+```json
+{
+  "analysis_version": "1.5",
+  "capture": {"manifest": true, "all_gpu_activity": true, "window": {"start_ns": 1000, "end_ns": 3000}, "wall_clock_drift_ns": 0},
+  "devices": [{"pid": 4242, "device_id": 0, "uuid": "GPU-...", "span": {"start_ns": 1000, "end_ns": 3000, "ns": 2000}, "busy_ns": 1500, "idle_ns": 500, "compute_ns": 1200, "communication_ns": 300, "communication_only_ns": 200, "transfer_ns": 100, "top_idle_gaps": [{"start_ns": 1400, "end_ns": 1900, "gap_ns": 500}], "top_compute_gaps": []}],
+  "gpu": {"summed_activity_ns": 1600, "top_idle_gaps": [{"pid": 4242, "device_id": 0, "clock_domain": "cupti_normalized_to_host_monotonic", "start_ns": 1400, "end_ns": 1900, "gap_ns": 500, "after": "gemm", "before": "attn"}]},
+  "kernels": {"duration": {"count": 10, "total_ns": 1200, "min_ns": 80, "p50_ns": 120, "p95_ns": 180, "max_ns": 200}, "busy_union_ns": 1200, "overlap_factor": 1.0, "by_name": [{"name": "gemm", "selector_hint": {}, "launch_variants": []}]},
+  "memcpy": {"duration": {}, "total_bytes": 0, "bandwidth_gbps": null, "by_kind": []},
+  "streams": [{"stream_id": 7, "gaps": {}, "top_gaps": []}],
+  "slice": {"start_ns": 1400, "end_ns": 1900, "events": [], "total_events": 12, "truncated": false, "python": {"samples": 40, "gil_samples": 30, "gil_stacks": [], "threads": {}, "native_waits": []}},
+  "warnings": []
+}
+```
+
+- `--slice-gap N` covers the **entire** N-th idle gap `[gap.start_ns - window_ms, gap.end_ns + window_ms]`; Event JSONL is capped by `--max-slice-events` (default 200), while `--python-samples` summarizes every sample inside that full range. To inspect one specific thread (`tid`) over a long gap, filter `py.jsonl` directly in Python.
+- Multi-trace mode adds `devices[].shares` (`busy`, `idle`, `compute`, `communication_only`) and `spread` (`compute_share`, `most_compute`, `most_communication_only`, `most_idle`).
+- `--comm-kernel` defaults to `nccl` (unanchored, matching mangled names such as `_Z40ncclDevKernel_AllReduce...`); extend it for custom collectives (vLLM, TRT-LLM, FlashInfer, NVSHMEM/DeepEP).
 
 ## One-off script recipes & RSI loops
 
-### 1. Pair GPU intervals & compute true device busy/idle (avoid overlap double-counting)
+### 1. Pair GPU intervals & compute true device busy/idle
 
 ```python
 import collections, json
@@ -140,21 +168,39 @@ def merge_union(spans):  # [(start_ns, end_ns), ...] -> non-overlapping merged s
     return merged
 ```
 
-### 2. Cross-process / cross-source timeline join (same host)
+### 2. Join CUDA API ↔ memcpy (and Python caller) by `correlation_id`
 
-Run concurrent `xprobe measure --pid ...` captures (e.g., API server `--python-sample` + GPU worker Event JSONL, or two GPU ranks). All `host_monotonic`, `cupti_normalized_to_host_monotonic`, and Python sample `timestamp_ns` values share the host `CLOCK_MONOTONIC`:
+Capture API (`entry`→`exit`) and `memcpy` (`start`→`end`) as two `exact` edges in one graph, then join offline on `cuda.correlation_id` (and link `api["tid"]` + `timestamp_ns` to `py.jsonl`):
+
+```python
+api_by_corr, copy_starts = {}, {}
+for e in map(json.loads, open("copy_graph.jsonl")):
+    cid = (e.get("cuda") or {}).get("correlation_id")
+    if e["event_type"] == "cuda_api_entry":
+        api_by_corr[cid] = e
+    elif e["event_type"] == "gpu_memcpy_start":
+        copy_starts[cid] = e
+    elif e["event_type"] == "gpu_memcpy_end" and cid in copy_starts and cid in api_by_corr:
+        a, s = api_by_corr[cid], copy_starts[cid]
+        # a["tid"], a["attributes"]["cuda_api_name"], s["cuda"]["bytes"], e["timestamp_ns"] - s["timestamp_ns"]
+```
+
+### 3. Cross-process / cross-source timeline join (same host)
+
+Run concurrent `xprobe measure --pid ...` captures (e.g., API/scheduler `--python-sample` + GPU worker Event JSONL, or two GPU ranks). All `host_monotonic`, `cupti_normalized_to_host_monotonic`, and Python sample `timestamp_ns` values share the host `CLOCK_MONOTONIC`:
 
 ```python
 HOST_CLOCKS = {"host_monotonic", "cupti_normalized_to_host_monotonic"}
-t0, t1 = gap_start_ns - 2_000_000, gap_end_ns + 2_000_000
-py_in_gap = [json.loads(l) for l in open("api_py.jsonl") if t0 <= json.loads(l)["timestamp_ns"] <= t1]
+t0, t1 = gap_start_ns, gap_end_ns
+py_in_gap = [r for r in map(json.loads, open("api_py.jsonl")) if t0 <= r["timestamp_ns"] <= t1]
+main_tid_in_gap = [r for r in py_in_gap if r["tid"] == main_tid]
 gpu_in_gap = [e for e in map(json.loads, open("worker_gpu.jsonl"))
               if e["clock_domain"] in HOST_CLOCKS and t0 <= e["timestamp_ns"] <= t1]
 ```
 
 For traces from **different hosts**, clocks are unrelated: compare normalized shares (`idle_ns / span_ns`) or map each trace through its manifest `wall_clock` to UTC.
 
-### 3. Convert `CLOCK_MONOTONIC` to UTC wall time (join with app logs)
+### 4. Convert `CLOCK_MONOTONIC` to UTC wall time (join with app logs)
 
 ```python
 wc = json.load(open("trace.jsonl.manifest.json"))["wall_clock"]
@@ -165,10 +211,10 @@ def mono_to_utc_ns(t_ns):
 
 Check `abs((wc["end"]["realtime_ns"] - wc["end"]["monotonic_ns"]) - (wc["start"]["realtime_ns"] - wc["start"]["monotonic_ns"]))`: a large diff means wall clock drifted or stepped during capture.
 
-### 4. Quantitative before/after diff in an RSI loop
+### 5. Quantitative before/after diff in an RSI loop
 
 Pin the exact same `--spec` (or CLI flags/bounds) before and after each optimization candidate:
-- Guard every comparison: require `ok == True`, no drops, and check `quality.verdict` (plus `all_gpu_activity == True` when comparing `idle_ns`).
+- Guard every comparison: require `ok == True`, zero drops, `collection.over_capacity == 0` (Python), `collection.lost_samples == 0` (CPU), no truncation `warnings`, and check `quality.verdict` (plus `all_gpu_activity == True` when comparing `idle_ns`).
 - Compare directly on machine-readable metrics:
   - Latency edge: `measurement.latency_ns["p50"]` and `["p95"]`
   - GPU budget (`analyze_trace.py`): `devices[0]["compute_ns"]`, `devices[0]["idle_ns"]`, `devices[0]["communication_only_ns"]`, or `kernels["by_name"]` totals

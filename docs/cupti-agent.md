@@ -15,6 +15,7 @@ Release packages ship separate builds linked to `libcupti.so.12` and `libcupti.s
    - `STOP` keeps the control socket open so a preloaded Agent can handle later captures.
    - `CLOSE` (used after automatic injection) also removes the private socket.
    - Neither path calls `dlclose`: unloading callback code in a live CUDA process is unsafe.
+   - Keep the installed `libxprobe-cupti.so` path on disk while injected targets remain running; deleting the install directory or venv breaks later attaches until those processes restart. Check mapped state with `xprobe validate` (`requirements.agent_activation`) or `grep libxprobe-cupti /proc/$PID/maps`.
 
 **Prerequisites**: target and xprobe must share a mount namespace, and ptrace permissions (Yama, `CAP_SYS_PTRACE`, seccomp, LSM) apply. Every remote ptrace call saves and restores registers and touched stack memory on both success and failure.
 
@@ -47,7 +48,7 @@ An aggregate `ARM` allocates a fixed `--max-groups` hash table instead of per-ev
 ### Capture window edges
 
 - Activity that ended before `ARM` is excluded; activity still running at `ARM` keeps its earlier start so overlapping work isn't hidden.
-- Activity still running at `STOP` keeps a start record so the stream and GPU stay busy through the capture end rather than looking idle. CUPTI may report no start for it, or one not yet converted to host time, so the Agent writes the record without a time and flags it (`XPROBE_CUPTI_RECORD_START_UNKNOWN`); the clock check skips it. The CLI sets its time to the stream's last activity end, or to the capture start if nothing else ran, and adds the `start_unknown` attribute. It is never used as a duration, gap, or latency endpoint.
+- Activity still running at `STOP` keeps a start record so the stream stays busy through capture end rather than looking idle. When CUPTI reports no start time (or an unconverted one), the Agent flags it (`XPROBE_CUPTI_RECORD_START_UNKNOWN`) and skips the clock check. The CLI assigns the stream's last activity end (or capture start if empty) and marks `attributes.start_unknown`; these records never become duration, gap, or latency endpoints.
 - Records with unavailable timestamps after the first timed activity count as dropped.
 
 ## Control and capture ABI
@@ -64,7 +65,7 @@ Defined in `cupti/include/xprobe/cupti_agent.h`:
 - The response header's `record_offset` is the first returned record; a value above the requested offset counts overwritten records. Sets `XPROBE_CUPTI_FEATURE_RING_RECORDS`.
 
 ### Capture ABI v4 (`xprobe_cupti_output_header`, 88 bytes)
-- Followed by an optional device table (`XPROBE_CUPTI_FEATURE_DEVICE_TABLE`: count, entry size, and 48-byte `xprobe_cupti_device_entry` records mapping each CUDA ordinal to its GPU/MIG UUID, read from the driver outside CUDA init and Agent locks without recording the Agent's own driver calls).
+- Followed by an optional device table (`XPROBE_CUPTI_FEATURE_DEVICE_TABLE`): count, entry size, and 48-byte `xprobe_cupti_device_entry` records mapping each CUDA ordinal to its GPU or MIG UUID. The Agent reads UUIDs from the driver outside CUDA init and Agent locks without recording its own driver calls.
 - Followed by 200-byte exact records (`xprobe_cupti_record`) or aggregate records (`xprobe_cupti_aggregate_record`).
 - Header tracks capture state, stop reason, capacity, observed/retained counts, Agent and CUPTI drops, unknown records, record sizes, feature flags, and payload offset (so the CLI rejects gaps, replays, or counter rollback).
 - Capacity comes directly from `--max-events` / `--max-groups` (no `2^16` cap). Reaching the limit freezes capture and fails explicitly.

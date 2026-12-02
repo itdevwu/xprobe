@@ -54,7 +54,7 @@ Asks NVML for active CUDA compute processes under the process tree rooted at `--
 NVML lists processes from every container that shares a GPU:
 
 - PIDs this PID namespace cannot see, or that exited during inspection, are reported in `nvml_pids` with `NVML_PROCESS_UNAVAILABLE` instead of failing the command.
-- When none are visible, `NVML_PID_NAMESPACE_MISMATCH` notes that NVML returned host PIDs. Inside a container, pass the namespace-local PID to `validate` and `measure` directly.
+- When none are visible, `NVML_PID_NAMESPACE_MISMATCH` notes that NVML returned host PIDs. Inside a container, locate CUDA processes via `ps` or `/proc/*/maps` (`libcuda`) / `/proc/*/fd` (`/dev/nvidia*`), then pass the namespace-local PID to `validate` and `measure` directly.
 - A failed NVML query or a missing root PID is an error.
 
 ## Selectors
@@ -115,7 +115,7 @@ A read-only check of target identity, probe resolution, CUDA filters, correlatio
 
 | Policy | Pairs |
 | --- | --- |
-| `exact` | By CUPTI correlation ID, NVTX range kind and ID, same-thread syscall entry and exit, or same-thread CPython GC start and end |
+| `exact` | Launch API ↔ kernel (by CUPTI correlation ID), same CUDA API entry ↔ exit, kernel/memcpy/memset start ↔ end, NVTX range kind and ID, same-thread syscall entry and exit, or same-thread CPython GC start and end |
 | `stack-nested` | Same-thread host function entry and return, innermost first |
 | `stream-order` | A GPU activity end with the next kernel, copy, or memset start on the same device, context, and stream |
 | `first-after`, `nearest` | By time across unrelated sources; always warned as heuristic |
@@ -149,8 +149,8 @@ xprobe measure --pid 4242 \
   --to 'cuda:nvtx_range_end:name~^forward$' --match exact --samples 100 --max-events 1000
 
 # CPU callchain hotspot inventory
-xprobe measure --pid 4242 --cpu-sample --duration-ms 1000 \
-  --frequency-hz 99 --max-samples 10000 --max-groups 256 --stack-depth 64 --max-threads 1024
+xprobe measure --pid 4242 --cpu-sample --duration-ms 2000 \
+  --frequency-hz 999 --max-samples 20000 --max-groups 2048 --stack-depth 64 --max-threads 1024
 
 # External CPython stacks & GIL holder
 xprobe measure --pid 4242 --python-sample --duration-ms 2000
@@ -159,8 +159,10 @@ xprobe measure --pid 4242 --python-sample --duration-ms 2000
 xprobe measure --pid 4242 --syscall-aggregate --duration-ms 1000 \
   --max-groups 256 --max-inflight 1024
 
-# GPU kernel/memcpy/memset totals inventory
+# GPU kernel or memcpy totals inventory (one activity kind per run)
 xprobe measure --pid 4242 --from 'cuda:kernel_start' --to 'cuda:kernel_end' \
+  --match exact --aggregate --duration-ms 1000 --max-groups 4096
+xprobe measure --pid 4242 --from 'cuda:memcpy_start' --to 'cuda:memcpy_end' \
   --match exact --aggregate --duration-ms 1000 --max-groups 4096
 
 # Same-window multi-source snapshot
@@ -202,16 +204,18 @@ Each inventory is a live mode that runs for `--duration-ms` and reports totals i
 
 `--cpu-sample`, `--syscall-aggregate`, and `--aggregate` write no Event JSONL, so their output cannot be passed to `--input` or `--events-out`.
 
-**`--cpu-sample`** defaults to 99 Hz, 10,000 samples, 256 groups, depth 64, and 1,024 threads. It resolves ELF symbols and `/tmp/perf-<pid>.map` Python frames separately and reports `python_status`, uprobe selector hints, lost samples, and truncation.
+**`--cpu-sample`** defaults to 99 Hz, 10,000 samples, 256 groups, depth 64, and 1,024 threads. For short 1–2 s captures on busy native processes, raise `--frequency-hz` (e.g. `499`–`999`) and `--max-groups` (e.g. `2048`) to avoid sparse counts or `CPU_GROUP_CAPACITY_REACHED`. It resolves ELF symbols and `/tmp/perf-<pid>.map` Python frames separately; when `python_status` is `unsupported` (CPython <3.12) or `inactive` (no `-X perf`), use `--python-sample` instead.
 
 **`--python-sample`** reads CPython 3.9–3.14 memory with `process_vm_readv`. It needs ptrace access but no perf events, eBPF, `-X perf`, or injection.
 
 - It samples the GIL holder at `--python-hz` (default 2000) and all threads at `--python-threads-hz` (default 100).
+- Sample capacity is sized assuming 64 threads (`(python_hz + python_threads_hz * 64) * duration_s`). On processes with many more threads, lower `--python-threads-hz` (or set it to `0` for GIL-only) and check `collection.over_capacity == 0` and `warnings` (`PYTHON_SAMPLES_OVER_CAPACITY`): capacity overflow keeps only the earliest prefix of the window while still reporting `status: "completed"`.
 - On 3.13 and later it checks its offsets against `_Py_DebugOffsets`. Unsupported and free-threaded builds return `UNSUPPORTED_PYTHON_VERSION`.
 - Reads that race with the interpreter are discarded and counted in `inconsistent_reads`.
 - For blocked threads it reports native waits from `/proc/<pid>/task/<tid>/syscall`.
 - Every sample is written with its `CLOCK_MONOTONIC` time to a JSONL artifact (`schemas/python-sample-record.schema.json`).
 - Frames report `first_line`, the line where the function starts, not the current line.
+- `inventory` reports counts and proportions; estimate wall time from `proportion * collection.elapsed_ns` (or `samples / collection.gil_hz_achieved` / `threads_hz_achieved`).
 
 **`--syscall-aggregate`** filters by PID in BPF maps sized by `--max-inflight` and `--max-groups`. It reports each syscall's count, errors, min, mean, max, and total duration, with selector hints. It records no per-call events and no pointer values.
 
@@ -231,7 +235,7 @@ Each inventory is a live mode that runs for `--duration-ms` and reports totals i
 - NVML device health
 - the CUDA kernel aggregate, which may inject CUPTI
 
-Full inventories go to one artifact per source, and the top 5 entries of each are kept inline. Optional rule-based `findings` and `not_covered` notes are attached. A source that is unavailable or saturated is marked `unavailable` with `TRIAGE_SOURCE_UNAVAILABLE` instead of failing the run. Schema `3.0`.
+Full inventories go to one artifact per source, and the top 5 entries of each are kept inline. Optional rule-based `findings` and `not_covered` notes are attached. Because triage includes attach and multi-collector setup around `--duration-ms`, read the actual `window_ms` (and `threads.window_ns`) rather than assuming the requested duration. A source that is unavailable or saturated is marked `unavailable` with `TRIAGE_SOURCE_UNAVAILABLE` instead of failing the run. Schema `3.0`.
 
 ### Triggered capture
 
@@ -264,7 +268,7 @@ Results follow `schemas/trigger-result.schema.json` (schema `3.0`).
 - Host endpoints attach every eBPF link before arming. A duration capture that reaches `--max-events` fails with `EVENT_RATE_TOO_HIGH`.
 - CUDA endpoints find the Agent from `--agent`, then `XPROBE_CUPTI_AGENT_PATH`, then `../lib/xprobe/cuda12|cuda13`, then the matching build path.
 - One xprobe session owns the Agent at a time. While it runs, another `measure` on the same target fails with `CUPTI_AGENT_BUSY` and leaves the capture alone; combine edges into one measurement graph instead. If torch.profiler or an Nsight tool holds the target's CUPTI subscriber, `measure` fails with `CUPTI_NOT_AVAILABLE` and a hint naming them.
-- Live injection needs Linux x86_64, the same mount namespace as the target, and ptrace permission. It prints a warning to stderr and emits `CUPTI_AGENT_INJECTED`. On stop it disables CUPTI and removes its private socket; the `.so` stays mapped.
+- Live injection needs Linux x86_64, the same mount namespace as the target, and ptrace permission. It prints a warning to stderr and emits `CUPTI_AGENT_INJECTED`. On stop it disables CUPTI and removes its private socket while leaving the `.so` mapped. Keep the installed `libxprobe-cupti.so` path on disk while injected targets remain running (deleting a temporary venv or install directory breaks re-attaches until those processes restart). Check mapped state with `xprobe validate` or `grep libxprobe-cupti /proc/$PID/maps`; see [CUPTI Agent](cupti-agent.md) for lifecycle details.
 - NVTX thread ranges are tracked by `(tid, push_level)` and process ranges by `range_id` across threads (`start_tid`). ASCII `PushA`/`StartA` and the `Ex` forms are supported; wide and registered strings and CUPTI Range Profiling are not.
 
 ### Artifacts and offline input
@@ -307,4 +311,4 @@ A graph measures 1–8 edges over 1–8 named endpoints from one capture (`schem
 - `target.process_start_time` is optional; `measure` reads it and checks it around attach.
 - Either every edge sets `samples`, or the graph sets `duration_ms`. `max_events` caps the capture.
 - Collectors attach once per unique endpoint. Uprobes have no limit; CUDA endpoints share the 8 Agent filters; syscall, tracepoint, and USDT endpoints share 2 Linux slots.
-- Each edge correlates on its own (`schemas/measurement-graph-result.schema.json`, schema `3.0`). If any edge fails, the command fails with `details.edge`, and the shared Event JSONL is still written for offline `measure --input`.
+- Each edge correlates on its own (`schemas/measurement-graph-result.schema.json`, schema `3.0`). Validation errors on any edge fail before collection with no artifact written; if an edge fails after collection has run, the command fails with `details.edge` while still writing the shared Event JSONL for offline `measure --input`.

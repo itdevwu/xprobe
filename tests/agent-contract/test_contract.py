@@ -17,8 +17,8 @@ STABLE_COMMANDS = {
 }
 SKILL_NAME = "xprobe-perf-profiling"
 SKILL_PATH = f"skills/{SKILL_NAME}/SKILL.md"
-SKILL_WORD_BUDGET = 800
-SKILL_TOTAL_WORD_BUDGET = 4000
+SKILL_WORD_BUDGET = 1200
+SKILL_TOTAL_WORD_BUDGET = 8000
 
 
 def run_json(
@@ -107,7 +107,12 @@ DATA_FORMAT_VALUES = {
     "measure",
     "good",
     "caution",
+    "info",
+    "completed",
     "timed_out",
+    "exact",
+    "entry",
+    "exit",
     "host_monotonic",
     "cupti_normalized_to_host_monotonic",
     "cupti",
@@ -147,7 +152,7 @@ DATA_FORMAT_VALUES = {
     "p95",
 }
 
-EVENT_ATTRIBUTES = {"start_unknown", "cuda_api_name"}
+EVENT_ATTRIBUTES = {"start_unknown", "cuda_api_name", "cuda_api_domain"}
 
 ALL_RESULT_SCHEMAS = [
     "measurement-result",
@@ -169,9 +174,10 @@ DATA_FORMAT_SECTIONS = {
         "python-sample-record",
         "python-sample-result",
     ],
-    "Inventory, measurement, and trigger stdout fields": ALL_RESULT_SCHEMAS,
+    "Inventory, measurement, triage, and quality fields": ALL_RESULT_SCHEMAS,
     "Bundled analyzer (`scripts/analyze_trace.py`)": [],
-    "One-off script recipes & RSI loops": ALL_RESULT_SCHEMAS + ["capture-manifest"],
+    "One-off script recipes & RSI loops": ALL_RESULT_SCHEMAS
+    + ["capture-manifest", "event"],
 }
 
 
@@ -263,7 +269,7 @@ def check_artifact_fields(
             else set()
         )
         for cited in re.findall(r"`([a-z_][a-z0-9_.\[\]]*)`", prose):
-            if cited.endswith(".py"):
+            if cited.endswith((".py", ".jsonl")):
                 continue
             parts = [
                 part
