@@ -134,22 +134,28 @@ fn triage(request: &TriageRequest) -> Result<TriageResult, CommandFailure> {
     // Thread and cgroup counters span exactly the window; the other sources
     // each run it after their own setup, alongside.
     let counters = || -> Result<_, CommandFailure> {
-        let cgroup_before = match &cgroup {
-            Some(cgroup) => Some(cgroup.counters().map_err(|error| inspect_failure(&error))?),
-            None => None,
+        let cgroup_counters = || match &cgroup {
+            Some(cgroup) => cgroup
+                .counters()
+                .map(Some)
+                .map_err(|error| inspect_failure(&error)),
+            None => Ok(None),
         };
-        let threads_before =
-            thread_time::snapshot(request.pid).map_err(|error| inspect_failure(&error))?;
-        let opened = Instant::now();
+        // A snapshot reads one thread at a time; time it from the middle of
+        // each read so a slow read over many threads does not skew rates.
+        let snapshot = || {
+            let started = Instant::now();
+            let threads =
+                thread_time::snapshot(request.pid).map_err(|error| inspect_failure(&error))?;
+            Ok::<_, CommandFailure>((started + started.elapsed() / 2, threads))
+        };
+        let (opened, threads_before) = snapshot()?;
+        let cgroup_before = cgroup_counters()?;
         thread::sleep(window);
-        let threads_after =
-            thread_time::snapshot(request.pid).map_err(|error| inspect_failure(&error))?;
-        let cgroup_after = match &cgroup {
-            Some(cgroup) => Some(cgroup.counters().map_err(|error| inspect_failure(&error))?),
-            None => None,
-        };
+        let cgroup_after = cgroup_counters()?;
+        let (closed, threads_after) = snapshot()?;
         Ok((
-            opened.elapsed(),
+            closed - opened,
             threads_before,
             threads_after,
             cgroup_before.zip(cgroup_after),
