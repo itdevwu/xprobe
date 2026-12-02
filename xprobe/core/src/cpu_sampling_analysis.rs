@@ -46,11 +46,11 @@ pub struct CpuCaptureData {
     pub python_status: PythonSymbolizationStatus,
 }
 
-/// An analyzed capture and the symbolized frames of each distinct stack,
+/// An analyzed capture and the symbolized frame of each distinct address,
 /// for [`write_records`].
 pub struct CpuAnalysis {
     pub result: CpuSampleInventoryResult,
-    pub frames: Vec<Vec<CpuStackFrame>>,
+    pub frames: BTreeMap<u64, CpuStackFrame>,
 }
 
 /// One distinct stack: its samples and their summed perf periods.
@@ -232,30 +232,29 @@ pub fn analyze(
         .flat_map(|addresses| addresses.iter().copied())
         .collect::<BTreeSet<_>>();
     let mut symbolizer = Symbolizer::load(report, capture.python_status, &sampled)?;
-    let frames = capture
-        .stacks
+    // Leaf addresses differ from sample to sample, so stacks repeat far less
+    // than the addresses in them: symbolize each address once.
+    let frames = sampled
         .iter()
-        .map(|addresses| {
-            addresses
-                .iter()
-                .map(|address| symbolizer.symbolize(*address))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
+        .map(|address| (*address, symbolizer.symbolize(*address)))
+        .collect::<BTreeMap<_, _>>();
     let sample_denominator = capture.observed_samples.max(1);
     let listed = usize::try_from(spec.max_groups).unwrap_or(usize::MAX);
-    let all_groups = totals
+    let stack_groups = totals
         .iter()
+        .take(listed)
         .map(|total| CpuStackGroup {
-            frames: frames[total.stack as usize].clone(),
+            frames: capture.stacks[total.stack as usize]
+                .iter()
+                .map(|address| frames[address].clone())
+                .collect(),
             samples: total.samples,
             proportion: ratio(total.samples, sample_denominator),
             estimated_ns: total.period_ns,
         })
         .collect::<Vec<_>>();
-    let symbolization = summarize_symbolization(&all_groups, symbolizer.python_status);
-    let mut stack_groups = all_groups;
-    stack_groups.truncate(listed);
+    let symbolization =
+        summarize_symbolization(&totals, capture, &frames, symbolizer.python_status);
     let hotspots = aggregate_hotspots(
         &totals,
         capture,
@@ -361,21 +360,23 @@ fn stack_totals(capture: &CpuCaptureData) -> Vec<StackTotal> {
     totals
 }
 
-/// Write every sample in time order as JSON lines, each stack on its own
-/// line before the first sample that uses it. Returns the lines written.
+/// Write every sample in time order as JSON lines: each frame once, before
+/// the first stack with its address, and each stack once, before the first
+/// sample that uses it. Returns the lines written.
 ///
 /// # Errors
 ///
 /// Returns the writer's I/O error.
 pub fn write_records(
     capture: &CpuCaptureData,
-    frames: &[Vec<CpuStackFrame>],
+    frames: &BTreeMap<u64, CpuStackFrame>,
     pid: u32,
     writer: &mut impl Write,
 ) -> io::Result<u64> {
     let mut order = (0..capture.samples.len()).collect::<Vec<_>>();
     order.sort_by_key(|index| capture.samples[*index].timestamp_ns);
     let mut written = BTreeSet::new();
+    let mut frames_written = BTreeSet::new();
     let mut lines = 0_u64;
     let mut line = |record: &CpuSampleRecord, writer: &mut dyn Write| -> io::Result<()> {
         serde_json::to_writer(&mut *writer, record).map_err(io::Error::other)?;
@@ -386,10 +387,18 @@ pub fn write_records(
     for index in order {
         let sample = capture.samples[index];
         if written.insert(sample.stack) {
+            let addresses = &capture.stacks[sample.stack as usize];
+            for address in addresses {
+                if frames_written.insert(*address)
+                    && let Some(frame) = frames.get(address)
+                {
+                    line(&CpuSampleRecord::Frame(frame.clone()), writer)?;
+                }
+            }
             line(
                 &CpuSampleRecord::Stack(CpuStackRecord {
                     stack: sample.stack,
-                    frames: frames[sample.stack as usize].clone(),
+                    addresses: addresses.clone(),
                 }),
                 writer,
             )?;
@@ -579,8 +588,11 @@ fn selector_hints(frame: &CpuStackFrame) -> (Option<String>, Option<String>) {
     )
 }
 
+/// Frames over every distinct stack, resolved or not.
 fn summarize_symbolization(
-    groups: &[CpuStackGroup],
+    totals: &[StackTotal],
+    capture: &CpuCaptureData,
+    frames: &BTreeMap<u64, CpuStackFrame>,
     python_status: PythonSymbolizationStatus,
 ) -> CpuSymbolizationSummary {
     let mut summary = CpuSymbolizationSummary {
@@ -590,8 +602,11 @@ fn summarize_symbolization(
         unresolved_frames: 0,
         python_status,
     };
-    for group in groups {
-        for frame in &group.frames {
+    for total in totals {
+        for frame in capture.stacks[total.stack as usize]
+            .iter()
+            .filter_map(|address| frames.get(address))
+        {
             summary.total_frames += 1;
             match (frame.language, frame.symbol.is_some()) {
                 (CpuFrameLanguage::Native, true) => summary.resolved_native_frames += 1,
@@ -986,34 +1001,33 @@ mod tests {
         let frames = capture
             .stacks
             .iter()
-            .map(|stack| {
-                stack
-                    .iter()
-                    .map(|address| unresolved_frame(*address))
-                    .collect()
-            })
-            .collect::<Vec<_>>();
+            .flatten()
+            .map(|address| (*address, unresolved_frame(*address)))
+            .collect::<BTreeMap<_, _>>();
         let mut text = Vec::new();
-        assert_eq!(write_records(&capture, &frames, 7, &mut text).unwrap(), 5);
-        let lines = String::from_utf8(text)
+        assert_eq!(write_records(&capture, &frames, 7, &mut text).unwrap(), 9);
+        let shape = String::from_utf8(text)
             .unwrap()
             .lines()
-            .map(|line| serde_json::from_str::<CpuSampleRecord>(line).unwrap())
-            .collect::<Vec<_>>();
-        let shape = lines
-            .iter()
-            .map(|record| match record {
-                CpuSampleRecord::Stack(stack) => format!("stack {}", stack.stack),
-                CpuSampleRecord::Sample(sample) => {
-                    format!("sample {} at {}", sample.stack, sample.timestamp_ns)
-                }
-            })
+            .map(
+                |line| match serde_json::from_str::<CpuSampleRecord>(line).unwrap() {
+                    CpuSampleRecord::Frame(frame) => format!("frame {}", frame.address),
+                    CpuSampleRecord::Stack(stack) => format!("stack {}", stack.stack),
+                    CpuSampleRecord::Sample(sample) => {
+                        format!("sample {} at {}", sample.stack, sample.timestamp_ns)
+                    }
+                },
+            )
             .collect::<Vec<_>>();
         assert_eq!(
             shape,
             [
+                "frame 1",
+                "frame 2",
                 "stack 0",
                 "sample 0 at 10",
+                "frame 3",
+                "frame 4",
                 "stack 1",
                 "sample 1 at 20",
                 "sample 1 at 30"

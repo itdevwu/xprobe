@@ -633,36 +633,66 @@ def slice_events(
 HOST_CLOCKS = {"host_monotonic", "cupti_normalized_to_host_monotonic"}
 
 
-def load_python_samples(path: pathlib.Path) -> list[dict]:
-    """Records written by `measure --python-sample`."""
-    samples = []
-    for number, line in enumerate(path.read_text().splitlines(), 1):
-        if not line.strip():
-            continue
-        record = json.loads(line)
+def json_lines(path: pathlib.Path):
+    """(line number, record) for each non-empty line, read one line at a time."""
+    with path.open() as stream:
+        for number, line in enumerate(stream, 1):
+            if line.strip():
+                yield number, json.loads(line)
+
+
+def keep_sample(sample: dict, pids: set, start_ns: int, end_ns: int, other: list) -> bool:
+    if not start_ns <= sample["timestamp_ns"] <= end_ns:
+        return False
+    if sample.get("pid") not in pids:
+        other[0] += 1
+        return False
+    return True
+
+
+def load_python_samples(
+    path: pathlib.Path, pids: set, start_ns: int, end_ns: int
+) -> tuple[list[dict], int]:
+    """Samples from `measure --python-sample` inside the window, and how many
+    samples in the window came from other processes."""
+    samples, other = [], [0]
+    for number, record in json_lines(path):
         if not isinstance(record, dict) or "timestamp_ns" not in record or "frames" not in record:
             raise ValueError(f"{path}:{number}: not a Python sample record")
-        samples.append(record)
-    return samples
-
-
-def load_cpu_samples(path: pathlib.Path) -> tuple[dict, list[dict]]:
-    """Stacks and samples written by `measure --cpu-sample`."""
-    stacks, samples = {}, []
-    for number, line in enumerate(path.read_text().splitlines(), 1):
-        if not line.strip():
-            continue
-        record = json.loads(line)
-        if isinstance(record, dict) and "frames" in record and "stack" in record:
-            stacks[record["stack"]] = record["frames"]
-        elif isinstance(record, dict) and "timestamp_ns" in record and "cpu_ns" in record:
+        if keep_sample(record, pids, start_ns, end_ns, other):
             samples.append(record)
+    return samples, other[0]
+
+
+def load_cpu_samples(
+    path: pathlib.Path, pids: set, start_ns: int, end_ns: int
+) -> tuple[dict, list[dict], int]:
+    """Stacks (as frame lists) and samples from `measure --cpu-sample` inside
+    the window, and how many samples in the window came from other processes."""
+    frames, stacks, samples, other = {}, {}, [], [0]
+    for number, record in json_lines(path):
+        if not isinstance(record, dict):
+            raise ValueError(f"{path}:{number}: not a CPU sample record")
+        if "timestamp_ns" in record and "cpu_ns" in record:
+            if record["stack"] not in stacks:
+                raise ValueError(f"{path}:{number}: stack {record['stack']} was not written before")
+            if keep_sample(record, pids, start_ns, end_ns, other):
+                samples.append(record)
+        elif "addresses" in record and "stack" in record:
+            missing = [address for address in record["addresses"] if address not in frames]
+            if missing:
+                raise ValueError(f"{path}:{number}: frame {missing[0]} was not written before")
+            stacks[record["stack"]] = record["addresses"]
+        elif "address" in record and "language" in record:
+            frames[record["address"]] = record
         else:
             raise ValueError(f"{path}:{number}: not a CPU sample record")
-    missing = {sample["stack"] for sample in samples} - stacks.keys()
-    if missing:
-        raise ValueError(f"{path}: samples name stacks never written: {sorted(missing)[:5]}")
-    return stacks, samples
+    used = {sample["stack"] for sample in samples}
+    return (
+        {stack: [frames[address] for address in stacks[stack]] for stack in used},
+        samples,
+        other[0],
+    )
 
 
 def native_label(frame: dict) -> str:
@@ -674,11 +704,8 @@ def native_label(frame: dict) -> str:
     return f"0x{frame['address']:x}"
 
 
-def cpu_slice(
-    stacks: dict, samples: list[dict], start_ns: int, end_ns: int, limit: int = 10
-) -> dict:
-    """On-CPU stacks sampled inside [start_ns, end_ns], by CPU time."""
-    inside = [sample for sample in samples if start_ns <= sample["timestamp_ns"] <= end_ns]
+def cpu_slice(stacks: dict, inside: list[dict], limit: int = 10) -> dict:
+    """On-CPU stacks from samples already cut to the window, by CPU time."""
     total = sum(sample["cpu_ns"] for sample in inside)
     by_stack = collections.Counter()
     counts = collections.Counter()
@@ -708,9 +735,8 @@ def frame_label(frame: dict) -> str:
     return f"{frame['function']} ({frame['file']}:{frame['first_line']})"
 
 
-def python_slice(samples: list[dict], start_ns: int, end_ns: int, limit: int = 10) -> dict:
-    """Python stacks sampled inside [start_ns, end_ns]."""
-    inside = [sample for sample in samples if start_ns <= sample["timestamp_ns"] <= end_ns]
+def python_slice(inside: list[dict], limit: int = 10) -> dict:
+    """Python stacks from samples already cut to the window."""
     gil = [sample for sample in inside if sample["gil"]]
     stacks = collections.Counter(
         tuple(frame_label(frame) for frame in sample["frames"]) for sample in gil
@@ -991,22 +1017,18 @@ def analyze(
                     )
                     continue
                 if name == "python":
-                    samples = load_python_samples(path_arg)
+                    samples, other = load_python_samples(path_arg, pids, start_ns, end_ns)
+                    window_report[name] = python_slice(samples)
                 else:
-                    stacks, samples = load_cpu_samples(path_arg)
-                matching = [sample for sample in samples if sample.get("pid") in pids]
-                if len(matching) != len(samples):
+                    stacks, samples, other = load_cpu_samples(path_arg, pids, start_ns, end_ns)
+                    window_report[name] = cpu_slice(stacks, samples)
+                if other:
                     warnings.append(
                         {
                             "code": f"{name.upper()}_SAMPLES_OTHER_PROCESS",
-                            "message": f"{len(samples) - len(matching)} {label} samples come from processes other than the slice's and were left out",
+                            "message": f"{other} {label} samples in the slice come from processes other than the slice's and were left out",
                         }
                     )
-                window_report[name] = (
-                    python_slice(matching, start_ns, end_ns)
-                    if name == "python"
-                    else cpu_slice(stacks, matching, start_ns, end_ns)
-                )
     if outlier_report and outlier_report["source"] == ["rank_exemplars"]:
         warnings.append(
             {

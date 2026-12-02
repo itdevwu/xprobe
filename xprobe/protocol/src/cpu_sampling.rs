@@ -149,11 +149,13 @@ pub struct CpuSampleInventoryResult {
     pub warnings: Vec<Warning>,
 }
 
-/// One line of a CPU sample artifact: a stack, written before the first
-/// sample that uses it, or a sample.
+/// One line of a CPU sample artifact: a frame, written before the first
+/// stack that holds its address; a stack, written before the first sample
+/// that uses it; or a sample.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum CpuSampleRecord {
+    Frame(CpuStackFrame),
     Stack(CpuStackRecord),
     Sample(CpuSampleLine),
 }
@@ -162,8 +164,8 @@ pub enum CpuSampleRecord {
 #[serde(deny_unknown_fields)]
 pub struct CpuStackRecord {
     pub stack: u32,
-    /// Innermost frame first.
-    pub frames: Vec<CpuStackFrame>,
+    /// Frame addresses, innermost first, each written on an earlier line.
+    pub addresses: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

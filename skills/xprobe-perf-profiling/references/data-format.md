@@ -65,15 +65,16 @@ Written beside every Event JSONL (`schema_version: "1.0"`). Keep it beside the t
 
 ## CPU sample JSONL (`--cpu-sample`)
 
-At `result["artifact"]["path"]`. A stack line comes before the first sample that uses it; samples are in time order:
+At `result["artifact"]["path"]`. Each frame line comes before the first stack that uses it, each stack line before its first sample; samples are in time order:
 
 ```json
-{"stack":0,"frames":[{"address":4198400,"module_path":"/srv/app","build_id":"ab12","file_offset":4096,"symbol":"hot_loop","symbol_offset":16,"language":"native","source_path":null,"line":null}]}
+{"address":4198400,"module_path":"/srv/app","build_id":"ab12","file_offset":4096,"symbol":"hot_loop","symbol_offset":16,"language":"native","source_path":null,"line":null}
+{"stack":0,"addresses":[4198400]}
 {"timestamp_ns":1001234,"pid":4242,"tid":4250,"cpu_ns":1001001,"stack":0}
 ```
 
 - `timestamp_ns` is `CLOCK_MONOTONIC`; `cpu_ns` is the on-CPU time the sample stands for (its perf period).
-- `frames[0]` is the innermost frame. Build `stacks = {r["stack"]: r["frames"] for r in lines if "frames" in r}` first.
+- `addresses[0]` is the innermost frame. Read frame lines into `frames = {r["address"]: r}` and stack lines into `stacks = {r["stack"]: [frames[a] for a in r["addresses"]]}`, then join samples by `stack`.
 
 ## Python sample JSONL (`--python-sample`)
 

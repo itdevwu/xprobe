@@ -176,7 +176,7 @@ pub(crate) fn cpu_inventory(
 /// Write every CPU sample to `events_out`, or a private file, as JSON lines.
 fn write_cpu_samples(
     capture: &CpuCaptureData,
-    frames: &[Vec<xprobe_protocol::CpuStackFrame>],
+    frames: &std::collections::BTreeMap<u64, xprobe_protocol::CpuStackFrame>,
     pid: u32,
     events_out: Option<&Path>,
 ) -> Result<xprobe_protocol::EvidenceArtifact, CommandFailure> {
