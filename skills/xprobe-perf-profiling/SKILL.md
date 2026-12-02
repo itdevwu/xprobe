@@ -19,7 +19,7 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
 | Syscall count & duration totals | `xprobe measure --pid "$PID" --syscall-aggregate --duration-ms 2000` | Needs eBPF |
 | GPU kernel totals | `xprobe measure --pid "$PID" --from cuda:kernel_start --to cuda:kernel_end --match exact --aggregate --duration-ms 2000` | Aggregates **one** activity kind per run |
 | GPU memcpy totals (pageable vs pinned) | `xprobe measure --pid "$PID" --from cuda:memcpy_start --to cuda:memcpy_end --match exact --aggregate --duration-ms 2000` | Only `--aggregate` reports `src_memory`/`dst_memory` (`pageable` vs `pinned`); use `cuda:memset_*` for memset |
-| Exact A → B latency + Event JSONL | `xprobe measure --pid "$PID" --from cuda:launch_api:exit --to cuda:kernel_start --match exact --samples 200` | `exact` supports launch API ↔ kernel, same-API entry/exit, activity start/end (not API ↔ memcpy; see [selectors.md](references/selectors.md)) |
+| Exact A → B latency + Event JSONL | `xprobe measure --pid "$PID" --from cuda:launch_api:exit --to cuda:kernel_start --match exact --samples 200` | `exact` pairs any CUDA API with the kernel, copy, or memset it issued, an API's entry/exit, or an activity's start/end (see [selectors.md](references/selectors.md)) |
 | Full GPU timeline / stream gaps / idle | `xprobe measure --pid "$PID" --from cuda:kernel_end --to cuda:kernel_start --match stream-order --duration-ms 2000 --events-out trace.jsonl` | Captures all GPU activity (`all_gpu_activity: true`) |
 | Up to 8 edges in one capture | `xprobe measure --spec graph.json` | Shares one capture and 8 CUPTI filters |
 | Wait for rare GPU bubble / gap / spike | `xprobe measure --pid "$PID" --trigger-idle-ms 10 --pre-ms 50 --post-ms 50 --events-out spikes` | In-Agent ring; writes `window-N.events.jsonl` |
@@ -29,7 +29,7 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
 ## Analyze outputs & build scripts
 
 - **Standard GPU analysis**: run `scripts/analyze_trace.py trace.jsonl` for per-GPU busy/idle/compute/comm budgets, top idle and stream gaps, vertical slices (`--slice-gap`, `--slice-outlier`, `--around`, `--python-samples`), and multi-rank comparison (`scripts/analyze_trace.py rank0.jsonl rank1.jsonl ...`).
-- **One-off scripts & RSI loops**: read [data-format.md](references/data-format.md) for stdout keys, artifact paths, JSONL shapes, `analyze_trace.py` output fields, Python time-conversion formulas, API↔memcpy correlation joins, cross-process alignment, and quality codes.
+- **One-off scripts & RSI loops**: read [data-format.md](references/data-format.md) for stdout keys, artifact paths, JSONL shapes, `analyze_trace.py` output fields, Python time-conversion formulas, API-to-Python-caller joins, cross-process alignment, and quality codes.
 - **Selectors, policies, tuning & graphs**: read [selectors.md](references/selectors.md) and `examples/` (`request-path-graph.json`, `kernel-duration.json`).
 
 ## Runtime limits & validity checks

@@ -982,6 +982,12 @@ fn check_policy(
             "exact matching requires endpoints that share a deterministic correlation key"
                 .to_owned(),
         )),
+        MatchPolicy::Exact if driver_api_with_activity(&start.kind, &end.kind) => {
+            warnings.push(warning(
+                "DRIVER_API_CORRELATION",
+                "GPU activity carries the correlation ID of the outermost API call; a Driver API endpoint matches only work the target issued through the Driver API directly, not through the Runtime API",
+            ));
+        }
         MatchPolicy::FirstAfter => warnings.push(warning(
             "HEURISTIC_CORRELATION",
             "first-after matching does not prove request-level causality",
@@ -1021,10 +1027,20 @@ fn supports_exact(start: &EndpointKind, end: &EndpointKind) -> bool {
                 name: end_name,
             },
         ) => start_domain == end_domain && start_name == end_name,
+        // A kernel, copy, or memset carries the correlation ID of the API
+        // call that issued it.
         (EndpointKind::Kernel, EndpointKind::Kernel)
         | (EndpointKind::Memcpy, EndpointKind::Memcpy)
         | (EndpointKind::Memset, EndpointKind::Memset)
-        | (EndpointKind::PythonGcStart, EndpointKind::PythonGcEnd) => true,
+        | (EndpointKind::PythonGcStart, EndpointKind::PythonGcEnd)
+        | (
+            EndpointKind::CudaApi { .. },
+            EndpointKind::Kernel | EndpointKind::Memcpy | EndpointKind::Memset,
+        )
+        | (
+            EndpointKind::Kernel | EndpointKind::Memcpy | EndpointKind::Memset,
+            EndpointKind::CudaApi { .. },
+        ) => true,
         (
             EndpointKind::NvtxRange {
                 name_regex: start_name,
@@ -1037,12 +1053,22 @@ fn supports_exact(start: &EndpointKind, end: &EndpointKind) -> bool {
             EndpointKind::SyscallEntry { name: start_name },
             EndpointKind::SyscallExit { name: end_name },
         ) => start_name == end_name,
-        (EndpointKind::CudaApi { domain, name }, EndpointKind::Kernel)
-        | (EndpointKind::Kernel, EndpointKind::CudaApi { domain, name }) => {
-            domain == "launch_api" || xprobe_protocol::is_cuda_launch_api(domain, name)
-        }
         _ => false,
     }
+}
+
+/// A Driver API endpoint paired with GPU activity: the activity carries the
+/// ID of the outermost API call, the Runtime one when the Runtime API made
+/// the Driver call.
+fn driver_api_with_activity(start: &EndpointKind, end: &EndpointKind) -> bool {
+    let activity = |kind: &EndpointKind| {
+        matches!(
+            kind,
+            EndpointKind::Kernel | EndpointKind::Memcpy | EndpointKind::Memset
+        )
+    };
+    let driver = |kind: &EndpointKind| matches!(kind, EndpointKind::CudaApi { domain, .. } if domain == "driver_api");
+    (driver(start) && activity(end)) || (activity(start) && driver(end))
 }
 
 fn supports_stack_nested(start: &Endpoint, end: &Endpoint) -> bool {
@@ -1306,6 +1332,54 @@ mod tests {
             result.policy_recommendation.reason,
             PolicyRecommendationReason::DeterministicCorrelationKey
         );
+    }
+
+    #[test]
+    fn any_cuda_api_pairs_exactly_with_the_activity_it_issued() {
+        let report = inspect::run(std::process::id()).unwrap();
+        for (from, to) in [
+            (
+                "cuda:runtime_api:cudaMemcpyAsync:entry",
+                "cuda:memcpy_start:kind=HtoD",
+            ),
+            ("cuda:memset_end", "cuda:runtime_api:cudaMemsetAsync:exit"),
+            (
+                "cuda:runtime_api:cudaGraphLaunch:entry",
+                "cuda:kernel_start",
+            ),
+        ] {
+            let result = run(&report, from, to, "exact").unwrap();
+            assert!(result.valid, "{from} -> {to}: {:?}", result.issues);
+            assert_eq!(
+                result.policy_recommendation.reason,
+                PolicyRecommendationReason::DeterministicCorrelationKey,
+                "{from} -> {to}"
+            );
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .all(|warning| warning.code != "DRIVER_API_CORRELATION")
+            );
+        }
+        let driver = run(
+            &report,
+            "cuda:driver_api:cuMemcpyHtoDAsync_v2:exit",
+            "cuda:memcpy_start",
+            "exact",
+        )
+        .unwrap();
+        assert!(driver.valid, "{:?}", driver.issues);
+        assert!(
+            driver
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "DRIVER_API_CORRELATION")
+        );
+        // Two different activities never share an ID.
+        let copy_after_kernel =
+            run(&report, "cuda:kernel_end", "cuda:memcpy_start", "exact").unwrap();
+        assert!(!copy_after_kernel.valid);
     }
 
     #[test]

@@ -269,10 +269,27 @@ def main() -> None:
                 "cuda:kernel_start:name~xprobe_test_kernel.*",
                 "3",
             )
+            # A copy or memset carries the correlation ID of the API call
+            # that issued it.
+            api_to_copy = measure(
+                xprobe,
+                capture,
+                "cuda:runtime_api:cudaMemcpy:entry",
+                "cuda:memcpy_start:kind=HtoD",
+                "2",
+            )
+            api_to_memset = measure(
+                xprobe,
+                capture,
+                "cuda:runtime_api:cudaMemset:entry",
+                "cuda:memset_end",
+                "1",
+            )
         else:
             assert cross_domain.returncode != 0
             assert cross_measurement["error"]["code"] == "CLOCK_ALIGNMENT_FAILED"
             driver_measurement = None
+            api_to_copy = api_to_memset = None
         memcpy_measurement = measure(
             xprobe,
             capture,
@@ -482,6 +499,12 @@ def main() -> None:
     assert memset_measurement["measurement"]["samples"]["matched"] == 1
     assert memset_measurement["measurement"]["latency_ns"]["min"] > 0
     assert memset_measurement["correlation"]["confidence"] == "exact"
+    for api_to_activity, expected in ((api_to_copy, 2), (api_to_memset, 1)):
+        if api_to_activity is None:
+            continue
+        assert api_to_activity["measurement"]["samples"]["matched"] == expected, api_to_activity
+        assert api_to_activity["correlation"]["confidence"] == "exact"
+        assert api_to_activity["measurement"]["latency_ns"]["min"] > 0
 
     print(
         json.dumps(

@@ -91,7 +91,7 @@ Single-edge and measurement-graph live runs share one capture loop (attach, poll
 
 | Policy | Pairing | Confidence |
 | --- | --- | --- |
-| `exact` | Launch API ↔ kernel (CUPTI correlation ID), same CUDA API entry ↔ exit, kernel/memcpy/memset start ↔ end, NVTX range ID, or same-thread syscall/CPython GC | exact |
+| `exact` | CUDA API ↔ the kernel, copy, or memset it issued (CUPTI correlation ID), same CUDA API entry ↔ exit, kernel/memcpy/memset start ↔ end, NVTX range ID, or same-thread syscall/CPython GC | exact |
 | `first-after` | First unused end at or after each start | heuristic |
 | `nearest` | Nearest unused end by timestamp | heuristic |
 | `stack-nested` | Per-thread LIFO host entry/return | high |

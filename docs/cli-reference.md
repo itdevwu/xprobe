@@ -115,7 +115,7 @@ A read-only check of target identity, probe resolution, CUDA filters, correlatio
 
 | Policy | Pairs |
 | --- | --- |
-| `exact` | Launch API ↔ kernel (by CUPTI correlation ID), same CUDA API entry ↔ exit, kernel/memcpy/memset start ↔ end, NVTX range kind and ID, same-thread syscall entry and exit, or same-thread CPython GC start and end |
+| `exact` | A CUDA API call ↔ the kernel, copy, or memset it issued (by CUPTI correlation ID), same CUDA API entry ↔ exit, kernel/memcpy/memset start ↔ end, NVTX range kind and ID, same-thread syscall entry and exit, or same-thread CPython GC start and end |
 | `stack-nested` | Same-thread host function entry and return, innermost first |
 | `stream-order` | A GPU activity end with the next kernel, copy, or memset start on the same device, context, and stream |
 | `first-after`, `nearest` | By time across unrelated sources; always warned as heuristic |
