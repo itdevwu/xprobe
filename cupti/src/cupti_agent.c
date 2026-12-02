@@ -191,6 +191,9 @@ static char snapshot_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
  * owner's PID is not visible from the target. Guarded by flush_mutex. */
 static pid_t owner_pid;
 static unsigned long long owner_start_time;
+/* A start is closing and reopening the control socket. Guarded by
+ * flush_mutex. */
+static int restarting;
 static pthread_mutex_t flush_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t subscriber_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t snapshot_thread;
@@ -2411,6 +2414,9 @@ static int owned_by_another_session(pid_t pid, unsigned long long start_time)
 {
     unsigned long long current;
 
+    if (restarting != 0) {
+        return 1;
+    }
     if (owner_pid == 0 || (owner_pid == pid && owner_start_time == start_time)) {
         return 0;
     }
@@ -3020,10 +3026,11 @@ static int activate_capture(void)
         XPROBE_CUPTI_AGENT_READY) {
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
     }
-    if (needs_runtime != 0 || needs_driver != 0 || needs_nvtx != 0) {
-        if (ensure_subscriber() != XPROBE_CUPTI_AGENT_READY) {
-            return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
-        }
+    /* Subscribe even for activity alone: CUPTI allows one subscriber, so
+     * this fails on a process another tool (torch.profiler, Nsight) is
+     * profiling, before its activity buffer callbacks would be replaced. */
+    if (ensure_subscriber() != XPROBE_CUPTI_AGENT_READY) {
+        return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
     }
     if (needs_activities != 0) {
 #if CUPTI_API_VERSION < 130000
@@ -3133,19 +3140,25 @@ static void finalize_agent(void)
     }
 }
 
+static int restart_agent(const char *configured_socket, uint64_t capacity);
+
 int xprobe_cupti_agent_start(const char *configured_socket, uint64_t capacity)
 {
-    size_t length;
     int busy;
+    int status;
 
     /* Restarting would close the socket and drop the capture of a session
      * that is still running. The caller is not a socket peer, so any live
-     * owner makes the Agent busy. */
+     * owner makes the Agent busy. The check and the claim are one step:
+     * while restarting, every command, including another start, is busy. */
     if (pthread_mutex_lock(&flush_mutex) != 0) {
         remember_output_error();
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
     }
     busy = owned_by_another_session(0, 0U);
+    if (busy == 0) {
+        restarting = 1;
+    }
     if (pthread_mutex_unlock(&flush_mutex) != 0) {
         remember_output_error();
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
@@ -3153,6 +3166,23 @@ int xprobe_cupti_agent_start(const char *configured_socket, uint64_t capacity)
     if (busy != 0) {
         return XPROBE_CUPTI_AGENT_BUSY;
     }
+    status = restart_agent(configured_socket, capacity);
+    if (pthread_mutex_lock(&flush_mutex) != 0) {
+        remember_output_error();
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
+    restarting = 0;
+    if (pthread_mutex_unlock(&flush_mutex) != 0) {
+        remember_output_error();
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
+    return status;
+}
+
+static int restart_agent(const char *configured_socket, uint64_t capacity)
+{
+    size_t length;
+
     stop_snapshot_server();
     if (shutdown_agent() != XPROBE_CUPTI_AGENT_READY) {
         return xprobe_cupti_agent_status();
