@@ -461,7 +461,10 @@ pub(crate) fn single_edge_plan(request: &LiveMeasureRequest) -> Result<LivePlan,
                 serde_json::to_value(&validation.policy_recommendation.compatible_policies)
                     .expect("match policies must serialize"),
             )
-            .with_hint("rerun validate with an explicitly compatible policy"));
+            .with_hint(format!(
+                "rerun with --match {}",
+                match_policy_name(validation.policy_recommendation.policy)
+            )));
     }
     if request.mode == MeasurementMode::Aggregate {
         validate_aggregate_selection(&validation)?;
@@ -1435,7 +1438,7 @@ pub(crate) fn validate_aggregate_capture(
         )
         .with_detail("group_capacity", capture.record_capacity)
         .with_detail("observed_activities", capture.observed_records)
-        .with_hint("narrow the selector or explicitly increase max-groups"));
+        .with_hint("narrow --from/--to or raise --max-groups"));
     }
     if capture.state != cupti::CuptiCaptureState::Stopped
         || capture.stop_reason != cupti::CuptiStopReason::Requested
@@ -1456,7 +1459,7 @@ pub(crate) fn validate_aggregate_capture(
             true,
         )
         .with_detail("dropped_activities", capture.dropped_records)
-        .with_hint("reduce capture duration or narrow the activity selector"));
+        .with_hint("shorten --duration-ms or narrow --from/--to"));
     }
     if capture.unknown_records != 0 {
         return Err(CommandFailure::new(

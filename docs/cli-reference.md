@@ -15,6 +15,8 @@ When stdout is not a terminal, every command writes one versioned JSON document 
 
 xprobe never prompts and never colors output; `--non-interactive` and `--no-color` are accepted for scripts that pass them. Diagnostics and injection warnings go to stderr.
 
+A live `measure` first prints the defaults it used for options you did not set, as one stderr line such as `xprobe: defaults: --max-groups 256 --max-inflight 1024 --timeout-ms 30000`. `xprobe --help` lists every mode with an example; `xprobe measure --help` groups the options by mode.
+
 | Schema version | Documents |
 | --- | --- |
 | **`3.0`** | Measurement and measurement-graph (spec, validate, result), GPU `--aggregate`, `--python-sample`, `--triage`, and `--trigger-*` results |

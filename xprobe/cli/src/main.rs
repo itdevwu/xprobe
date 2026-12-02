@@ -10,7 +10,7 @@ use std::{
 
 static EXPORT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, FromArgMatches};
 use xprobe_collector::completed;
 use xprobe_core::{cpu_sampling, discover, doctor, inspect, syscall_aggregate, validate};
 use xprobe_correlator::{MeasureOptions, finalize, measure};
@@ -25,6 +25,7 @@ use crate::coverage::CaptureRecord;
 
 mod args;
 mod coverage;
+mod defaults;
 mod dev;
 mod failure;
 mod graph;
@@ -55,7 +56,8 @@ use render::{
 };
 
 fn main() -> ExitCode {
-    let mut cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     if let Err(message) = cli.resolve_output(io::stdout().is_terminal()) {
         Cli::command()
             .error(clap::error::ErrorKind::ArgumentConflict, message)
@@ -67,7 +69,15 @@ fn main() -> ExitCode {
         Command::Inspect(args) => run_inspect(args),
         Command::Resolve(args) => run_resolve(args),
         Command::Validate(args) => run_validate(args),
-        Command::Measure(args) => run_measure(*args),
+        Command::Measure(args) => {
+            if let Some(line) = matches
+                .subcommand_matches("measure")
+                .and_then(defaults::line)
+            {
+                eprintln!("{line}");
+            }
+            run_measure(*args)
+        }
         Command::Trace(args) => run_trace(args),
         Command::Export(args) => run_export(args),
         Command::Capture(args) | Command::Dev(args) => run_capture(args),

@@ -79,23 +79,24 @@ pub(crate) fn measurement_failure(
             failure = failure.with_hint("run xprobe validate with the exact selector text");
         }
         MeasureError::InvalidPolicy(_) => {
-            failure = failure
-                .with_hint("use policy_recommendation.compatible_policies from xprobe validate");
+            failure =
+                failure.with_hint("pick --match from policy_recommendation in xprobe validate");
         }
         MeasureError::InvalidLimit(_) => {
-            failure = failure
-                .with_hint("set positive samples or duration, timeout, and max-events bounds");
+            failure = failure.with_hint(
+                "set a positive --samples or --duration-ms, --timeout-ms, and --max-events",
+            );
         }
         MeasureError::EventLimitExceeded { actual, maximum } => {
             failure = failure
                 .with_detail("observed_events", *actual as u64)
                 .with_detail("max_events", *maximum as u64)
-                .with_hint("narrow the selectors or explicitly increase max-events");
+                .with_hint("narrow --from/--to, shorten --duration-ms, or raise --max-events");
         }
         MeasureError::EventsDropped { count } => {
             failure = failure
                 .with_detail("dropped_events", *count)
-                .with_hint("reduce the event rate or explicitly increase the capture capacity");
+                .with_hint("shorten --duration-ms or raise --max-events");
         }
         MeasureError::ClockDomainsDiffer { start, end } => {
             failure = failure

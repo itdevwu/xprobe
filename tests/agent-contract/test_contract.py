@@ -458,11 +458,11 @@ def main() -> None:
     help_result = subprocess.run(
         [binary, "--help"], check=True, capture_output=True, text=True
     )
-    commands = {
-        line.split()[0]
-        for line in help_result.stdout.splitlines()
-        if line.startswith("  ") and line.strip() and not line.lstrip().startswith("-")
-    }
+    # Subcommands are the "Commands:" section, up to the next blank line.
+    lines = help_result.stdout.splitlines()
+    start = lines.index("Commands:") + 1
+    end = next((index for index in range(start, len(lines)) if not lines[index].strip()), len(lines))
+    commands = {line.split()[0] for line in lines[start:end]}
     commands.discard("help")
     assert STABLE_COMMANDS == commands, {"commands": sorted(commands)}
 
