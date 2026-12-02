@@ -7,7 +7,7 @@ Work on a feature or fix branch, rebase-merge into `master`, then tag the merged
 Update the version in:
 - `Cargo.toml` and `CMakeLists.txt`
 - `install.sh` (default version)
-- Versioned links in `README.md`, `docs/installation.md`, and `docs/agent-integration.md`
+- Versioned links in `README.md` and `docs/installation.md`
 
 `just test-agent-contract` verifies these agree.
 
