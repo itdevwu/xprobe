@@ -646,6 +646,64 @@ def load_python_samples(path: pathlib.Path) -> list[dict]:
     return samples
 
 
+def load_cpu_samples(path: pathlib.Path) -> tuple[dict, list[dict]]:
+    """Stacks and samples written by `measure --cpu-sample`."""
+    stacks, samples = {}, []
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if isinstance(record, dict) and "frames" in record and "stack" in record:
+            stacks[record["stack"]] = record["frames"]
+        elif isinstance(record, dict) and "timestamp_ns" in record and "cpu_ns" in record:
+            samples.append(record)
+        else:
+            raise ValueError(f"{path}:{number}: not a CPU sample record")
+    missing = {sample["stack"] for sample in samples} - stacks.keys()
+    if missing:
+        raise ValueError(f"{path}: samples name stacks never written: {sorted(missing)[:5]}")
+    return stacks, samples
+
+
+def native_label(frame: dict) -> str:
+    module = (frame.get("module_path") or "").rsplit("/", 1)[-1]
+    if frame.get("symbol"):
+        return f"{frame['symbol']} ({module})" if module else frame["symbol"]
+    if module and frame.get("file_offset") is not None:
+        return f"{module}+0x{frame['file_offset']:x}"
+    return f"0x{frame['address']:x}"
+
+
+def cpu_slice(
+    stacks: dict, samples: list[dict], start_ns: int, end_ns: int, limit: int = 10
+) -> dict:
+    """On-CPU stacks sampled inside [start_ns, end_ns], by CPU time."""
+    inside = [sample for sample in samples if start_ns <= sample["timestamp_ns"] <= end_ns]
+    total = sum(sample["cpu_ns"] for sample in inside)
+    by_stack = collections.Counter()
+    counts = collections.Counter()
+    threads = collections.Counter()
+    for sample in inside:
+        by_stack[sample["stack"]] += sample["cpu_ns"]
+        counts[sample["stack"]] += 1
+        threads[str(sample["tid"])] += sample["cpu_ns"]
+    ranked = sorted(by_stack.items(), key=lambda item: (-item[1], item[0]))[:limit]
+    return {
+        "samples": len(inside),
+        "cpu_ns": total,
+        "stacks": [
+            {
+                "frames": [native_label(frame) for frame in stacks[stack]],
+                "samples": counts[stack],
+                "cpu_ns": cpu_ns,
+                "proportion": round(cpu_ns / total, 6) if total else 0.0,
+            }
+            for stack, cpu_ns in ranked
+        ],
+        "threads": dict(sorted(threads.items())),
+    }
+
+
 def frame_label(frame: dict) -> str:
     return f"{frame['function']} ({frame['file']}:{frame['first_line']})"
 
@@ -850,6 +908,7 @@ def analyze(
     window_ns: int = 0,
     max_slice_events: int = 200,
     python_samples: pathlib.Path | None = None,
+    cpu_samples: pathlib.Path | None = None,
 ) -> dict:
     events = load_events(path)
     manifest = load_manifest(path)
@@ -898,9 +957,8 @@ def analyze(
             "window_ns": window_ns,
             **slice_events(events, start_ns, end_ns, max_slice_events, **scope),
         }
-        if python_samples is not None:
-            window_report["python"] = None
-            # Python samples use CLOCK_MONOTONIC; only host-clock slices line
+        if python_samples is not None or cpu_samples is not None:
+            # Sampled stacks use CLOCK_MONOTONIC; only host-clock slices line
             # up with them. A gap or outlier carries its own clock and
             # process; a time range uses the events inside it, or the whole
             # trace when it holds none.
@@ -916,24 +974,39 @@ def analyze(
             else:
                 domains = {event.get("clock_domain") for event in evidence}
                 pids = {event.get("pid") for event in evidence}
-            if not domains or not domains <= HOST_CLOCKS:
-                warnings.append(
-                    {
-                        "code": "PYTHON_CLOCK_UNALIGNED",
-                        "message": "the slice's timestamps are not all CLOCK_MONOTONIC; Python samples were not placed in it",
-                    }
-                )
-            else:
-                samples = load_python_samples(python_samples)
+            aligned = bool(domains) and domains <= HOST_CLOCKS
+            for name, label, path_arg in (
+                ("python", "Python", python_samples),
+                ("cpu", "CPU", cpu_samples),
+            ):
+                if path_arg is None:
+                    continue
+                window_report[name] = None
+                if not aligned:
+                    warnings.append(
+                        {
+                            "code": f"{name.upper()}_CLOCK_UNALIGNED",
+                            "message": f"the slice's timestamps are not all CLOCK_MONOTONIC; {label} samples were not placed in it",
+                        }
+                    )
+                    continue
+                if name == "python":
+                    samples = load_python_samples(path_arg)
+                else:
+                    stacks, samples = load_cpu_samples(path_arg)
                 matching = [sample for sample in samples if sample.get("pid") in pids]
                 if len(matching) != len(samples):
                     warnings.append(
                         {
-                            "code": "PYTHON_SAMPLES_OTHER_PROCESS",
-                            "message": f"{len(samples) - len(matching)} Python samples come from processes other than the slice's and were left out",
+                            "code": f"{name.upper()}_SAMPLES_OTHER_PROCESS",
+                            "message": f"{len(samples) - len(matching)} {label} samples come from processes other than the slice's and were left out",
                         }
                     )
-                window_report["python"] = python_slice(matching, start_ns, end_ns)
+                window_report[name] = (
+                    python_slice(matching, start_ns, end_ns)
+                    if name == "python"
+                    else cpu_slice(stacks, matching, start_ns, end_ns)
+                )
     if outlier_report and outlier_report["source"] == ["rank_exemplars"]:
         warnings.append(
             {
@@ -950,7 +1023,7 @@ def analyze(
             }
         )
     report = {
-        "analysis_version": "1.5",
+        "analysis_version": "1.6",
         "input": str(path),
         "events": {
             "total": len(events),
@@ -1077,7 +1150,7 @@ def compare(paths: list[pathlib.Path], *, top_gaps: int, comm_kernel: re.Pattern
                 "uuid": row["uuid"], "share": row["shares"][key]}
     computes = [row["shares"]["compute"] for row in rows if row["shares"]["compute"] is not None]
     return {
-        "analysis_version": "1.5",
+        "analysis_version": "1.6",
         "inputs": [str(path) for path in paths],
         "window": {"start_ns": common[0], "end_ns": common[1]} if common else None,
         "communication_kernels": comm_kernel.pattern,
@@ -1137,22 +1210,26 @@ def main() -> None:
     parser.add_argument("--max-slice-events", type=positive, default=200)
     parser.add_argument("--python-samples", type=pathlib.Path,
                         help="measure --python-sample artifact whose stacks to add to the slice")
+    parser.add_argument("--cpu-samples", type=pathlib.Path,
+                        help="measure --cpu-sample artifact whose on-CPU stacks to add to the slice")
     args = parser.parse_args()
     try:
         comm_kernel = re.compile(args.comm_kernel)
     except re.error as error:
         parser.error(f"--comm-kernel is not a regular expression: {error}")
     if len(args.trace) > 1:
-        if args.measurement or args.slice_gap or args.slice_outlier or args.around or args.python_samples:
-            parser.error("--measurement, slices, and --python-samples take one trace")
+        if (
+            args.measurement or args.slice_gap or args.slice_outlier or args.around
+            or args.python_samples or args.cpu_samples
+        ):
+            parser.error("--measurement, slices, --python-samples, and --cpu-samples take one trace")
         report = compare(args.trace, top_gaps=args.top_gaps, comm_kernel=comm_kernel)
         json.dump(report, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
         return
-    if args.python_samples is not None and not (
-        args.slice_gap or args.slice_outlier or args.around
-    ):
-        parser.error("--python-samples requires --slice-gap, --slice-outlier, or --around")
+    for flag, value in (("--python-samples", args.python_samples), ("--cpu-samples", args.cpu_samples)):
+        if value is not None and not (args.slice_gap or args.slice_outlier or args.around):
+            parser.error(f"{flag} requires --slice-gap, --slice-outlier, or --around")
     if args.window_ms < 0:
         parser.error("--window-ms must not be negative")
     window = None
@@ -1172,6 +1249,7 @@ def main() -> None:
         window_ns=round(args.window_ms * 1_000_000),
         max_slice_events=args.max_slice_events,
         python_samples=args.python_samples,
+        cpu_samples=args.cpu_samples,
     )
     json.dump(report, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")

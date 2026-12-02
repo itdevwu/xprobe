@@ -326,6 +326,11 @@
             "null"
           ]
         },
+        "exclusive_estimated_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "exclusive_proportion": {
           "type": "number",
           "format": "double"
@@ -337,6 +342,12 @@
         },
         "frame": {
           "$ref": "#/$defs/CpuStackFrame"
+        },
+        "inclusive_estimated_ns": {
+          "description": "On-CPU time with this frame on the stack, and as the leaf.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         },
         "inclusive_proportion": {
           "type": "number",
@@ -360,7 +371,9 @@
         "inclusive_samples",
         "exclusive_samples",
         "inclusive_proportion",
-        "exclusive_proportion"
+        "exclusive_proportion",
+        "inclusive_estimated_ns",
+        "exclusive_estimated_ns"
       ]
     },
     "CpuStackFrame": {

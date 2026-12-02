@@ -1,32 +1,41 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    fmt, fs, io,
+    fmt, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use cpp_demangle::{DemangleOptions, Symbol as CppSymbol};
 use object::{Object, ObjectSegment, ObjectSymbol, SymbolKind};
 use xprobe_protocol::{
     CpuCaptureCompleteness, CpuFrameLanguage, CpuHotspot, CpuSampleCollectionSummary,
-    CpuSampleEvent, CpuSampleInventory, CpuSampleInventoryResult, CpuSamplingSpec, CpuStackFrame,
-    CpuStackGroup, CpuSymbolizationSummary, ErrorCode, ProcessReport, PythonSymbolizationStatus,
-    SchemaVersion, SessionStatus, Warning,
+    CpuSampleEvent, CpuSampleInventory, CpuSampleInventoryResult, CpuSampleLine, CpuSampleRecord,
+    CpuSamplingSpec, CpuStackFrame, CpuStackGroup, CpuStackRecord, CpuSymbolizationSummary,
+    ErrorCode, ProcessReport, PythonSymbolizationStatus, SchemaVersion, SessionStatus, Warning,
 };
 
 use crate::inspect::{self, InspectError};
 
 const MAX_PERF_MAP_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One sample: its thread, `CLOCK_MONOTONIC` time, perf period (on-CPU
+/// nanoseconds it stands for), and index into [`CpuCaptureData::stacks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawCpuSample {
     pub thread_id: u32,
-    pub addresses: Vec<u64>,
+    pub timestamp_ns: u64,
+    pub period_ns: u64,
+    pub stack: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct CpuCaptureData {
     pub samples: Vec<RawCpuSample>,
+    /// Distinct user-space callchains, innermost address first.
+    pub stacks: Vec<Vec<u64>>,
+    pub elapsed: Duration,
     pub observed_samples: u64,
     pub lost_samples: u64,
     pub truncated_stacks: u64,
@@ -34,8 +43,21 @@ pub struct CpuCaptureData {
     pub threads_observed: usize,
     pub threads_attached: usize,
     pub skipped_threads: Vec<u32>,
-    pub capacity_reached: bool,
     pub python_status: PythonSymbolizationStatus,
+}
+
+/// An analyzed capture and the symbolized frames of each distinct stack,
+/// for [`write_records`].
+pub struct CpuAnalysis {
+    pub result: CpuSampleInventoryResult,
+    pub frames: Vec<Vec<CpuStackFrame>>,
+}
+
+/// One distinct stack: its samples and their summed perf periods.
+struct StackTotal {
+    stack: u32,
+    samples: u64,
+    period_ns: u64,
 }
 
 #[derive(Debug)]
@@ -201,43 +223,48 @@ pub fn analyze(
     spec: &CpuSamplingSpec,
     session_id: String,
     capture: &CpuCaptureData,
-) -> Result<CpuSampleInventoryResult, CpuAnalysisError> {
+) -> Result<CpuAnalysis, CpuAnalysisError> {
     inspect::verify_target(&report.target)?;
-    let (raw_groups, group_capacity_reached) =
-        aggregate_raw_stacks(&capture.samples, spec.max_groups);
-    let sampled = raw_groups
+    let totals = stack_totals(capture);
+    let sampled = capture
+        .stacks
         .iter()
-        .flat_map(|(addresses, _)| addresses.iter().copied())
+        .flat_map(|addresses| addresses.iter().copied())
         .collect::<BTreeSet<_>>();
     let mut symbolizer = Symbolizer::load(report, capture.python_status, &sampled)?;
-    let grouped_samples = raw_groups.iter().map(|(_, count)| count).sum::<u64>();
-    let sample_denominator = capture.observed_samples.max(1);
-    let stack_groups = raw_groups
+    let frames = capture
+        .stacks
         .iter()
-        .map(|(addresses, samples)| CpuStackGroup {
-            frames: addresses
+        .map(|addresses| {
+            addresses
                 .iter()
                 .map(|address| symbolizer.symbolize(*address))
-                .collect(),
-            samples: *samples,
-            proportion: ratio(*samples, sample_denominator),
+                .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
+    let sample_denominator = capture.observed_samples.max(1);
+    let listed = usize::try_from(spec.max_groups).unwrap_or(usize::MAX);
+    let all_groups = totals
+        .iter()
+        .map(|total| CpuStackGroup {
+            frames: frames[total.stack as usize].clone(),
+            samples: total.samples,
+            proportion: ratio(total.samples, sample_denominator),
+            estimated_ns: total.period_ns,
+        })
+        .collect::<Vec<_>>();
+    let symbolization = summarize_symbolization(&all_groups, symbolizer.python_status);
+    let mut stack_groups = all_groups;
+    stack_groups.truncate(listed);
     let hotspots = aggregate_hotspots(
-        &raw_groups,
+        &totals,
+        capture,
         &symbolizer,
         sample_denominator,
         spec.max_groups,
     );
-    let symbolization = summarize_symbolization(&stack_groups, symbolizer.python_status);
     let mut warnings = std::mem::take(&mut symbolizer.warnings);
     append_capture_warnings(capture, &mut warnings);
-    if group_capacity_reached {
-        warnings.push(warning(
-            "CPU_GROUP_CAPACITY_REACHED",
-            "distinct stack groups exceeded max_groups; only the heaviest groups and hotspots were retained",
-        ));
-    }
     if symbolization.python_status == PythonSymbolizationStatus::Active
         && symbolization.resolved_python_frames == 0
     {
@@ -248,7 +275,7 @@ pub fn analyze(
     }
     inspect::verify_target(&report.target)?;
 
-    Ok(CpuSampleInventoryResult {
+    let result = CpuSampleInventoryResult {
         schema_version: SchemaVersion::current(),
         ok: true,
         session_id,
@@ -262,44 +289,123 @@ pub fn analyze(
             stack_groups,
             hotspots,
         },
-        collection: CpuSampleCollectionSummary {
-            completeness: if capture_is_complete(capture, grouped_samples, group_capacity_reached) {
-                CpuCaptureCompleteness::Complete
-            } else {
-                CpuCaptureCompleteness::Incomplete
-            },
-            observed_samples: capture.observed_samples,
-            grouped_samples,
-            lost_samples: capture.lost_samples,
-            sample_capacity: spec.max_samples,
-            group_capacity: spec.max_groups,
-            groups: u64::try_from(raw_groups.len()).map_err(|_| CpuAnalysisError::Limit {
-                name: "group count",
-                value: u64::MAX,
-            })?,
-            table_utilization: ratio(
-                u64::try_from(raw_groups.len()).unwrap_or(u64::MAX),
-                spec.max_groups.max(1),
-            ),
-            stack_depth: spec.stack_depth,
-            truncated_stacks: capture.truncated_stacks,
-            threads_observed: u32::try_from(capture.threads_observed).map_err(|_| {
-                CpuAnalysisError::Limit {
-                    name: "observed thread count",
-                    value: u64::MAX,
-                }
-            })?,
-            threads_attached: u32::try_from(capture.threads_attached).map_err(|_| {
-                CpuAnalysisError::Limit {
-                    name: "attached thread count",
-                    value: u64::MAX,
-                }
-            })?,
-            thread_capacity: spec.max_threads,
-        },
+        collection: collection_summary(spec, capture, &totals)?,
         symbolization,
+        artifact: None,
         warnings,
+    };
+    Ok(CpuAnalysis { result, frames })
+}
+
+fn collection_summary(
+    spec: &CpuSamplingSpec,
+    capture: &CpuCaptureData,
+    totals: &[StackTotal],
+) -> Result<CpuSampleCollectionSummary, CpuAnalysisError> {
+    let grouped_samples = totals.iter().map(|total| total.samples).sum::<u64>();
+    let cpu_time_ns = totals.iter().map(|total| total.period_ns).sum::<u64>();
+    Ok(CpuSampleCollectionSummary {
+        completeness: if capture_is_complete(capture, grouped_samples) {
+            CpuCaptureCompleteness::Complete
+        } else {
+            CpuCaptureCompleteness::Incomplete
+        },
+        observed_samples: capture.observed_samples,
+        grouped_samples,
+        lost_samples: capture.lost_samples,
+        groups: u64::try_from(totals.len()).map_err(|_| CpuAnalysisError::Limit {
+            name: "group count",
+            value: u64::MAX,
+        })?,
+        elapsed_ns: u64::try_from(capture.elapsed.as_nanos()).unwrap_or(u64::MAX),
+        cpu_time_ns,
+        stack_depth: spec.stack_depth,
+        truncated_stacks: capture.truncated_stacks,
+        threads_observed: u32::try_from(capture.threads_observed).map_err(|_| {
+            CpuAnalysisError::Limit {
+                name: "observed thread count",
+                value: u64::MAX,
+            }
+        })?,
+        threads_attached: u32::try_from(capture.threads_attached).map_err(|_| {
+            CpuAnalysisError::Limit {
+                name: "attached thread count",
+                value: u64::MAX,
+            }
+        })?,
+        thread_capacity: spec.max_threads,
     })
+}
+
+/// Every distinct stack's samples and periods, most samples first.
+fn stack_totals(capture: &CpuCaptureData) -> Vec<StackTotal> {
+    let mut totals = BTreeMap::<u32, (u64, u64)>::new();
+    for sample in &capture.samples {
+        let entry = totals.entry(sample.stack).or_default();
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = entry.1.saturating_add(sample.period_ns);
+    }
+    let mut totals = totals
+        .into_iter()
+        .map(|(stack, (samples, period_ns))| StackTotal {
+            stack,
+            samples,
+            period_ns,
+        })
+        .collect::<Vec<_>>();
+    totals.sort_by(|left, right| {
+        right.samples.cmp(&left.samples).then_with(|| {
+            capture.stacks[left.stack as usize].cmp(&capture.stacks[right.stack as usize])
+        })
+    });
+    totals
+}
+
+/// Write every sample in time order as JSON lines, each stack on its own
+/// line before the first sample that uses it. Returns the lines written.
+///
+/// # Errors
+///
+/// Returns the writer's I/O error.
+pub fn write_records(
+    capture: &CpuCaptureData,
+    frames: &[Vec<CpuStackFrame>],
+    pid: u32,
+    writer: &mut impl Write,
+) -> io::Result<u64> {
+    let mut order = (0..capture.samples.len()).collect::<Vec<_>>();
+    order.sort_by_key(|index| capture.samples[*index].timestamp_ns);
+    let mut written = BTreeSet::new();
+    let mut lines = 0_u64;
+    let mut line = |record: &CpuSampleRecord, writer: &mut dyn Write| -> io::Result<()> {
+        serde_json::to_writer(&mut *writer, record).map_err(io::Error::other)?;
+        writer.write_all(b"\n")?;
+        lines += 1;
+        Ok(())
+    };
+    for index in order {
+        let sample = capture.samples[index];
+        if written.insert(sample.stack) {
+            line(
+                &CpuSampleRecord::Stack(CpuStackRecord {
+                    stack: sample.stack,
+                    frames: frames[sample.stack as usize].clone(),
+                }),
+                writer,
+            )?;
+        }
+        line(
+            &CpuSampleRecord::Sample(CpuSampleLine {
+                timestamp_ns: sample.timestamp_ns,
+                pid,
+                tid: sample.thread_id,
+                cpu_ns: sample.period_ns,
+                stack: sample.stack,
+            }),
+            writer,
+        )?;
+    }
+    Ok(lines)
 }
 
 impl Symbolizer {
@@ -390,49 +496,45 @@ impl Symbolizer {
     }
 }
 
-fn aggregate_raw_stacks(samples: &[RawCpuSample], max_groups: u64) -> (Vec<(Vec<u64>, u64)>, bool) {
-    let mut groups = BTreeMap::<Vec<u64>, u64>::new();
-    for sample in samples {
-        groups
-            .entry(sample.addresses.clone())
-            .and_modify(|count| *count = count.saturating_add(1))
-            .or_insert(1);
-    }
-    let mut groups = groups.into_iter().collect::<Vec<_>>();
-    groups.sort_by(|(left_stack, left_count), (right_stack, right_count)| {
-        right_count
-            .cmp(left_count)
-            .then_with(|| left_stack.cmp(right_stack))
-    });
-    let capacity = usize::try_from(max_groups).unwrap_or(usize::MAX);
-    let capacity_reached = groups.len() > capacity;
-    groups.truncate(capacity);
-    (groups, capacity_reached)
+/// Samples and on-CPU time with an address on the stack (inclusive) and as
+/// the leaf (exclusive).
+#[derive(Default)]
+struct AddressTotal {
+    inclusive: u64,
+    exclusive: u64,
+    inclusive_ns: u64,
+    exclusive_ns: u64,
 }
 
+/// Hotspots over every stack; `max_hotspots` of them are listed.
 fn aggregate_hotspots(
-    groups: &[(Vec<u64>, u64)],
+    totals: &[StackTotal],
+    capture: &CpuCaptureData,
     symbolizer: &Symbolizer,
     denominator: u64,
     max_hotspots: u64,
 ) -> Vec<CpuHotspot> {
-    let mut counts = BTreeMap::<u64, (u64, u64)>::new();
-    for (stack, samples) in groups {
+    let mut counts = BTreeMap::<u64, AddressTotal>::new();
+    for total in totals {
+        let stack = &capture.stacks[total.stack as usize];
         if let Some(address) = stack.first() {
             let entry = counts.entry(*address).or_default();
-            entry.1 = entry.1.saturating_add(*samples);
+            entry.exclusive = entry.exclusive.saturating_add(total.samples);
+            entry.exclusive_ns = entry.exclusive_ns.saturating_add(total.period_ns);
         }
         let mut seen = BTreeSet::new();
         for address in stack {
             if seen.insert(*address) {
                 let entry = counts.entry(*address).or_default();
-                entry.0 = entry.0.saturating_add(*samples);
+                entry.inclusive = entry.inclusive.saturating_add(total.samples);
+                entry.inclusive_ns = entry.inclusive_ns.saturating_add(total.period_ns);
             }
         }
     }
     let mut hotspots = counts
         .into_iter()
-        .map(|(address, (inclusive, exclusive))| {
+        .map(|(address, total)| {
+            let (inclusive, exclusive) = (total.inclusive, total.exclusive);
             let frame = symbolizer.symbolize(address);
             let (entry_selector_hint, return_selector_hint) = selector_hints(&frame);
             CpuHotspot {
@@ -441,6 +543,8 @@ fn aggregate_hotspots(
                 exclusive_samples: exclusive,
                 inclusive_proportion: ratio(inclusive, denominator),
                 exclusive_proportion: ratio(exclusive, denominator),
+                inclusive_estimated_ns: total.inclusive_ns,
+                exclusive_estimated_ns: total.exclusive_ns,
                 entry_selector_hint,
                 return_selector_hint,
             }
@@ -500,12 +604,6 @@ fn summarize_symbolization(
 }
 
 fn append_capture_warnings(capture: &CpuCaptureData, warnings: &mut Vec<Warning>) {
-    if capture.capacity_reached {
-        warnings.push(warning(
-            "CPU_SAMPLE_CAPACITY_REACHED",
-            "the configured sample capacity was reached; shorten or lower the sampling frequency before interpreting proportions",
-        ));
-    }
     if capture.lost_samples != 0 {
         warnings.push(warning(
             "CPU_SAMPLES_LOST",
@@ -532,14 +630,8 @@ fn append_capture_warnings(capture: &CpuCaptureData, warnings: &mut Vec<Warning>
     }
 }
 
-fn capture_is_complete(
-    capture: &CpuCaptureData,
-    grouped_samples: u64,
-    group_capacity_reached: bool,
-) -> bool {
-    !capture.capacity_reached
-        && !group_capacity_reached
-        && capture.lost_samples == 0
+fn capture_is_complete(capture: &CpuCaptureData, grouped_samples: u64) -> bool {
+    capture.lost_samples == 0
         && capture.throttled_records == 0
         && capture.skipped_threads.is_empty()
         && grouped_samples == capture.observed_samples
@@ -849,19 +941,83 @@ mod tests {
         assert_eq!(module.symbols[&(offset + 1)].file_offset, offset);
     }
 
+    /// Stacks 0 = [1, 2], 1 = [3, 4], 2 = [5, 6]; each sample one 1 ms
+    /// period, at the time given.
+    fn capture(samples: &[(u32, u64)]) -> CpuCaptureData {
+        CpuCaptureData {
+            samples: samples
+                .iter()
+                .map(|(stack, timestamp_ns)| RawCpuSample {
+                    thread_id: 1,
+                    timestamp_ns: *timestamp_ns,
+                    period_ns: 1_000_000,
+                    stack: *stack,
+                })
+                .collect(),
+            stacks: vec![vec![1, 2], vec![3, 4], vec![5, 6]],
+            elapsed: Duration::from_secs(1),
+            observed_samples: samples.len() as u64,
+            lost_samples: 0,
+            truncated_stacks: 0,
+            throttled_records: 0,
+            threads_observed: 1,
+            threads_attached: 1,
+            skipped_threads: Vec::new(),
+            python_status: PythonSymbolizationStatus::NotDetected,
+        }
+    }
+
     #[test]
-    fn keeps_the_heaviest_stack_groups_deterministically() {
-        let samples = vec![
-            raw(&[1, 2]),
-            raw(&[3, 4]),
-            raw(&[1, 2]),
-            raw(&[5, 6]),
-            raw(&[3, 4]),
-            raw(&[1, 2]),
-        ];
+    fn counts_every_stack_heaviest_first_with_its_cpu_time() {
+        let capture = capture(&[(0, 1), (1, 2), (0, 3), (2, 4), (1, 5), (0, 6)]);
+        let totals = stack_totals(&capture)
+            .into_iter()
+            .map(|total| (total.stack, total.samples, total.period_ns))
+            .collect::<Vec<_>>();
         assert_eq!(
-            aggregate_raw_stacks(&samples, 2),
-            (vec![(vec![1, 2], 3), (vec![3, 4], 2)], true)
+            totals,
+            [(0, 3, 3_000_000), (1, 2, 2_000_000), (2, 1, 1_000_000)]
+        );
+    }
+
+    #[test]
+    fn writes_samples_in_time_order_with_each_stack_first() {
+        let capture = capture(&[(1, 20), (0, 10), (1, 30)]);
+        let frames = capture
+            .stacks
+            .iter()
+            .map(|stack| {
+                stack
+                    .iter()
+                    .map(|address| unresolved_frame(*address))
+                    .collect()
+            })
+            .collect::<Vec<_>>();
+        let mut text = Vec::new();
+        assert_eq!(write_records(&capture, &frames, 7, &mut text).unwrap(), 5);
+        let lines = String::from_utf8(text)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<CpuSampleRecord>(line).unwrap())
+            .collect::<Vec<_>>();
+        let shape = lines
+            .iter()
+            .map(|record| match record {
+                CpuSampleRecord::Stack(stack) => format!("stack {}", stack.stack),
+                CpuSampleRecord::Sample(sample) => {
+                    format!("sample {} at {}", sample.stack, sample.timestamp_ns)
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shape,
+            [
+                "stack 0",
+                "sample 0 at 10",
+                "stack 1",
+                "sample 1 at 20",
+                "sample 1 at 30"
+            ]
         );
     }
 
@@ -928,12 +1084,5 @@ mod tests {
             line: None,
         };
         assert_eq!(selector_hints(&frame), (None, None));
-    }
-
-    fn raw(addresses: &[u64]) -> RawCpuSample {
-        RawCpuSample {
-            thread_id: 1,
-            addresses: addresses.to_vec(),
-        }
     }
 }

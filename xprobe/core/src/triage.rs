@@ -654,6 +654,8 @@ mod tests {
             exclusive_samples: 10,
             inclusive_proportion: exclusive,
             exclusive_proportion: exclusive,
+            inclusive_estimated_ns: 0,
+            exclusive_estimated_ns: 0,
             entry_selector_hint: Some(format!("uprobe:/srv/app:{symbol}:entry")),
             return_selector_hint: Some(format!("uprobe:/srv/app:{symbol}:return")),
         }

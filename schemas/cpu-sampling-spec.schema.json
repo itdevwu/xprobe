@@ -14,11 +14,7 @@
       "minimum": 0
     },
     "max_groups": {
-      "type": "integer",
-      "format": "uint64",
-      "minimum": 0
-    },
-    "max_samples": {
+      "description": "Stack groups and hotspots listed; every sample is counted.",
       "type": "integer",
       "format": "uint64",
       "minimum": 0
@@ -62,7 +58,6 @@
     "frequency_hz",
     "duration_ms",
     "timeout_ms",
-    "max_samples",
     "max_groups",
     "stack_depth",
     "max_threads"

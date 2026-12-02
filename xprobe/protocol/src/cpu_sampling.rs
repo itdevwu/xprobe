@@ -1,7 +1,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{CheckResult, SchemaVersion, SessionStatus, TargetIdentity, ValidationIssue, Warning};
+use crate::{
+    CheckResult, EvidenceArtifact, SchemaVersion, SessionStatus, TargetIdentity, ValidationIssue,
+    Warning,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -19,7 +22,7 @@ pub struct CpuSamplingSpec {
     pub frequency_hz: u64,
     pub duration_ms: u64,
     pub timeout_ms: u64,
-    pub max_samples: u64,
+    /// Stack groups and hotspots listed; every sample is counted.
     pub max_groups: u64,
     pub stack_depth: u32,
     pub max_threads: u32,
@@ -53,6 +56,8 @@ pub struct CpuStackGroup {
     pub frames: Vec<CpuStackFrame>,
     pub samples: u64,
     pub proportion: f64,
+    /// On-CPU time: the sum of the samples' perf periods.
+    pub estimated_ns: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -63,6 +68,9 @@ pub struct CpuHotspot {
     pub exclusive_samples: u64,
     pub inclusive_proportion: f64,
     pub exclusive_proportion: f64,
+    /// On-CPU time with this frame on the stack, and as the leaf.
+    pub inclusive_estimated_ns: u64,
+    pub exclusive_estimated_ns: u64,
     pub entry_selector_hint: Option<String>,
     pub return_selector_hint: Option<String>,
 }
@@ -94,10 +102,11 @@ pub struct CpuSampleCollectionSummary {
     pub observed_samples: u64,
     pub grouped_samples: u64,
     pub lost_samples: u64,
-    pub sample_capacity: u64,
-    pub group_capacity: u64,
+    /// Distinct stacks; `max_groups` of them are listed.
     pub groups: u64,
-    pub table_utilization: f64,
+    pub elapsed_ns: u64,
+    /// On-CPU time of every sample: the sum of their perf periods.
+    pub cpu_time_ns: u64,
     pub stack_depth: u32,
     pub truncated_stacks: u64,
     pub threads_observed: u32,
@@ -133,8 +142,41 @@ pub struct CpuSampleInventoryResult {
     pub inventory: CpuSampleInventory,
     pub collection: CpuSampleCollectionSummary,
     pub symbolization: CpuSymbolizationSummary,
+    /// Every sample with its time, as `CpuSampleRecord` lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<EvidenceArtifact>,
     #[serde(default)]
     pub warnings: Vec<Warning>,
+}
+
+/// One line of a CPU sample artifact: a stack, written before the first
+/// sample that uses it, or a sample.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum CpuSampleRecord {
+    Stack(CpuStackRecord),
+    Sample(CpuSampleLine),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CpuStackRecord {
+    pub stack: u32,
+    /// Innermost frame first.
+    pub frames: Vec<CpuStackFrame>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CpuSampleLine {
+    /// `CLOCK_MONOTONIC` time of the sample.
+    pub timestamp_ns: u64,
+    pub pid: u32,
+    pub tid: u32,
+    /// On-CPU time the sample stands for: its perf period.
+    pub cpu_ns: u64,
+    /// A stack written on an earlier line.
+    pub stack: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

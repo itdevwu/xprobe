@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CpuSampleRecord",
+  "description": "One line of a CPU sample artifact: a stack, written before the first\nsample that uses it, or a sample.",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/CpuStackRecord"
+    },
+    {
+      "$ref": "#/$defs/CpuSampleLine"
+    }
+  ],
+  "$defs": {
+    "CpuFrameLanguage": {
+      "type": "string",
+      "enum": [
+        "native",
+        "python",
+        "unknown"
+      ]
+    },
+    "CpuSampleLine": {
+      "type": "object",
+      "properties": {
+        "cpu_ns": {
+          "description": "On-CPU time the sample stands for: its perf period.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "stack": {
+          "description": "A stack written on an earlier line.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "tid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "timestamp_ns": {
+          "description": "`CLOCK_MONOTONIC` time of the sample.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "timestamp_ns",
+        "pid",
+        "tid",
+        "cpu_ns",
+        "stack"
+      ]
+    },
+    "CpuStackFrame": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "build_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file_offset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "language": {
+          "$ref": "#/$defs/CpuFrameLanguage"
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "module_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "symbol_offset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "address",
+        "language"
+      ]
+    },
+    "CpuStackRecord": {
+      "type": "object",
+      "properties": {
+        "frames": {
+          "description": "Innermost frame first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CpuStackFrame"
+          }
+        },
+        "stack": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "stack",
+        "frames"
+      ]
+    }
+  }
+}

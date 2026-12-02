@@ -69,7 +69,7 @@ CPU sampling, syscall aggregation, and measurement graphs each have their own va
 - Rust ownership detaches all links on every return path.
 
 ### CPU and external Python sampling
-- **`--cpu-sample`**: opens software CPU-clock perf events per target thread, groups exact raw callchains before top-group truncation, and resolves native ELF + optional `/tmp/perf-<pid>.map` frames while keeping loss, truncation, and symbol-coverage counters visible.
+- **`--cpu-sample`**: opens software CPU-clock perf events per target thread with `CLOCK_MONOTONIC` timestamps and periods, keeps every sample with an index into the distinct callchains, writes them as JSONL, and resolves native ELF + optional `/tmp/perf-<pid>.map` frames while keeping loss, truncation, and symbol-coverage counters visible.
 - **`--python-sample`**: reads CPython 3.9–3.14 interpreter memory from outside the target via `process_vm_readv` (no perf events, eBPF, `-X perf`, or injection; needs ptrace access). Samples the GIL holder at `--python-hz` (default 999) and sweeps all threads up to 100 times a second within 6,400 stack reads a second (`--python-threads-hz` fixes the rate), keeps every sample, discards inconsistent reads, and reading `/proc/<pid>/task/<tid>/syscall` for blocked threads' native waits. Writes every timestamped sample (`CLOCK_MONOTONIC`) to a JSONL artifact.
 
 ### CUDA / CUPTI (`cupti/`, `xprobe/collector/src/cupti.rs`)

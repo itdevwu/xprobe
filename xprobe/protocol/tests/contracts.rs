@@ -241,7 +241,6 @@ fn cpu_sampling_spec_contract_round_trips() {
         "frequency_hz": 99,
         "duration_ms": 1000,
         "timeout_ms": 30000,
-        "max_samples": 10000,
         "max_groups": 4096,
         "stack_depth": 64,
         "max_threads": 1024
@@ -275,7 +274,8 @@ fn cpu_sample_inventory_contract_round_trips() {
             "stack_groups": [{
                 "frames": [frame.clone()],
                 "samples": 80,
-                "proportion": 0.8
+                "proportion": 0.8,
+                "estimated_ns": 80_000_000
             }],
             "hotspots": [{
                 "frame": frame,
@@ -283,6 +283,8 @@ fn cpu_sample_inventory_contract_round_trips() {
                 "exclusive_samples": 60,
                 "inclusive_proportion": 0.8,
                 "exclusive_proportion": 0.6,
+                "inclusive_estimated_ns": 80_000_000,
+                "exclusive_estimated_ns": 60_000_000,
                 "entry_selector_hint": "uprobe:/srv/app:handle_request:entry",
                 "return_selector_hint": "uprobe:/srv/app:handle_request:return"
             }]
@@ -292,10 +294,9 @@ fn cpu_sample_inventory_contract_round_trips() {
             "observed_samples": 100,
             "grouped_samples": 100,
             "lost_samples": 0,
-            "sample_capacity": 10000,
-            "group_capacity": 4096,
             "groups": 4,
-            "table_utilization": 0.000_976_562_5,
+            "elapsed_ns": 1_000_000_000,
+            "cpu_time_ns": 100_000_000,
             "stack_depth": 64,
             "truncated_stacks": 0,
             "threads_observed": 8,

@@ -302,7 +302,7 @@ pub(crate) struct ValidateArgs {
 )]
 pub(crate) struct MeasureArgs {
     /// Versioned measurement JSON for a live target.
-    #[arg(long, conflicts_with_all = ["input", "pid", "from", "to", "match_policy", "cpu_sample", "syscall_aggregate", "samples", "duration_ms", "timeout_ms", "max_events", "max_samples", "frequency_hz", "stack_depth", "max_threads", "max_inflight", "aggregate", "max_groups", "name"])]
+    #[arg(long, conflicts_with_all = ["input", "pid", "from", "to", "match_policy", "cpu_sample", "syscall_aggregate", "samples", "duration_ms", "timeout_ms", "max_events", "frequency_hz", "stack_depth", "max_threads", "max_inflight", "aggregate", "max_groups", "name"])]
     pub(crate) spec: Option<PathBuf>,
 
     /// Completed CUPTI binary, host capture JSON, or Event JSONL; repeat to merge.
@@ -370,25 +370,18 @@ pub(crate) struct MeasureArgs {
     #[arg(long = "match")]
     pub(crate) match_policy: Option<String>,
 
-    /// Collect a bounded PID-scoped CPU hotspot inventory.
-    #[arg(long, conflicts_with_all = ["input", "from", "to", "match_policy", "samples", "aggregate", "events_out", "format", "cupti_socket", "agent"])]
+    /// Sample PID-scoped CPU callchains; writes every timestamped sample to
+    /// --events-out (JSONL) and lists the heaviest stacks and hotspots.
+    #[arg(long, conflicts_with_all = ["input", "from", "to", "match_policy", "samples", "aggregate", "format", "cupti_socket", "agent"])]
     pub(crate) cpu_sample: bool,
 
     /// Target CPU sampling frequency in hertz.
     #[arg(
         long,
         requires = "cpu_sample",
-        default_value_if("cpu_sample", "true", "99")
+        default_value_if("cpu_sample", "true", "999")
     )]
     pub(crate) frequency_hz: Option<u64>,
-
-    /// Bound all observed CPU sample records.
-    #[arg(
-        long,
-        requires = "cpu_sample",
-        default_value_if("cpu_sample", "true", "10000")
-    )]
-    pub(crate) max_samples: Option<u64>,
 
     /// Bound user-space callchain depth.
     #[arg(

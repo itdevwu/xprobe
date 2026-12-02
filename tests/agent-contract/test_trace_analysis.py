@@ -391,6 +391,26 @@ def check_gaps_outliers_and_slices(script: pathlib.Path) -> None:
             )
         )
 
+        cpu = pathlib.Path(directory) / "cpu-samples.jsonl"
+        native = lambda symbol: {
+            "address": 4096, "module_path": "/srv/app", "build_id": None, "file_offset": 16,
+            "symbol": symbol, "symbol_offset": 0, "language": "native", "source_path": None, "line": None,
+        }
+        cpu.write_text(
+            "".join(
+                json.dumps(record) + "\n"
+                for record in [
+                    {"stack": 0, "frames": [native("spin"), native("main")]},
+                    {"timestamp_ns": 260, "pid": 1234, "tid": 1, "cpu_ns": 1000, "stack": 0},
+                    {"stack": 1, "frames": [native("copy")]},
+                    {"timestamp_ns": 400, "pid": 1234, "tid": 2, "cpu_ns": 3000, "stack": 1},
+                    {"timestamp_ns": 410, "pid": 1234, "tid": 1, "cpu_ns": 1000, "stack": 0},
+                    {"timestamp_ns": 600, "pid": 1234, "tid": 1, "cpu_ns": 1000, "stack": 0},
+                    {"timestamp_ns": 300, "pid": 999, "tid": 9, "cpu_ns": 1000, "stack": 0},
+                ]
+            )
+        )
+
         def run(*arguments: str) -> dict:
             return json.loads(
                 subprocess.run(
@@ -410,7 +430,10 @@ def check_gaps_outliers_and_slices(script: pathlib.Path) -> None:
                 for item in events
             )
         )
-        aligned = run("--slice-gap", "1", "--window-ms", "0.00005", "--python-samples", str(python))
+        aligned = run(
+            "--slice-gap", "1", "--window-ms", "0.00005",
+            "--python-samples", str(python), "--cpu-samples", str(cpu),
+        )
         unsliced_python = subprocess.run(
             [script, trace, "--python-samples", str(python)], check=False, capture_output=True, text=True
         )
@@ -460,9 +483,17 @@ def check_gaps_outliers_and_slices(script: pathlib.Path) -> None:
     assert stacks["native_waits"] == [
         {"syscall": "futex", "module": "libc.so.6", "symbol": None, "samples": 1}
     ]
+    # On-CPU stacks in the same window, heaviest CPU time first.
+    on_cpu = aligned["slice"]["cpu"]
+    assert (on_cpu["samples"], on_cpu["cpu_ns"]) == (3, 5000), on_cpu
+    assert [(stack["frames"][0], stack["cpu_ns"]) for stack in on_cpu["stacks"]] == [
+        ("copy (app)", 3000),
+        ("spin (app)", 2000),
+    ], on_cpu
+    assert on_cpu["threads"] == {"1": 2000, "2": 3000}
     codes = {item["code"] for item in aligned["warnings"]}
     assert "PYTHON_CLOCK_UNALIGNED" not in codes
-    assert "PYTHON_SAMPLES_OTHER_PROCESS" in codes
+    assert {"PYTHON_SAMPLES_OTHER_PROCESS", "CPU_SAMPLES_OTHER_PROCESS"} <= codes
     assert unsliced_python.returncode != 0 and "requires --slice-gap" in unsliced_python.stderr
 
 
