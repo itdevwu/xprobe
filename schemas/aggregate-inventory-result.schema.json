@@ -12,6 +12,10 @@
     "ok": {
       "type": "boolean"
     },
+    "quality": {
+      "description": "An aggregate that returns has every activity counted; issues are\nlimits on reading the groups.",
+      "$ref": "#/$defs/ResultQuality"
+    },
     "schema_version": {
       "$ref": "#/$defs/SchemaVersion3"
     },
@@ -36,7 +40,8 @@
     "session_id",
     "status",
     "inventory",
-    "collection"
+    "collection",
+    "quality"
   ],
   "$defs": {
     "AggregateActivity": {
@@ -312,6 +317,67 @@
         "managed",
         "device_static",
         "managed_static"
+      ]
+    },
+    "QualityIssue": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/QualitySeverity"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "severity",
+        "message"
+      ]
+    },
+    "QualitySeverity": {
+      "type": "string",
+      "enum": [
+        "info",
+        "caution"
+      ]
+    },
+    "QualityVerdict": {
+      "oneOf": [
+        {
+          "description": "No caution-level issue; info issues may still be listed.",
+          "type": "string",
+          "const": "good"
+        },
+        {
+          "description": "At least one issue limits how the latency may be interpreted.",
+          "type": "string",
+          "const": "caution"
+        }
+      ]
+    },
+    "ResultQuality": {
+      "description": "Deterministic interpretation of the result's quality fields.",
+      "type": "object",
+      "properties": {
+        "issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QualityIssue"
+          }
+        },
+        "verdict": {
+          "$ref": "#/$defs/QualityVerdict"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "verdict",
+        "issues"
       ]
     },
     "SchemaVersion3": {

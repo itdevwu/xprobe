@@ -5,7 +5,8 @@ use std::{error::Error, fmt};
 use xprobe_protocol::{
     AggregateActivity, AggregateCollectionSummary, AggregateDuration, AggregateGroup,
     AggregateInventory, AggregateInventoryResult, CaptureCompleteness, ErrorCode, MemcpyKind,
-    MemoryKind, SchemaVersion3, SessionStatus,
+    MemoryKind, QualityIssue, QualitySeverity, QualityVerdict, ResultQuality, SchemaVersion3,
+    SessionStatus,
 };
 
 /// One Agent aggregate table slot. Several slots may describe the same group.
@@ -86,6 +87,30 @@ impl fmt::Display for GpuAggregateError {
 
 impl Error for GpuAggregateError {}
 
+/// Every activity was counted when an aggregate returns, so the verdict is
+/// good. A kernel name cut at the record's name capacity is noted: kernels
+/// sharing that prefix share a group.
+fn quality(groups: &[AggregateGroup]) -> ResultQuality {
+    let truncated = groups
+        .iter()
+        .filter(|group| group.name_complete == Some(false))
+        .count();
+    let issues = (truncated != 0)
+        .then(|| QualityIssue {
+            code: "NAME_TRUNCATED".to_owned(),
+            severity: QualitySeverity::Info,
+            message: format!(
+                "{truncated} group name(s) were cut at 127 bytes; kernels sharing a cut name share its group"
+            ),
+        })
+        .into_iter()
+        .collect();
+    ResultQuality {
+        verdict: QualityVerdict::Good,
+        issues,
+    }
+}
+
 /// Merge Agent aggregate slots into deterministic groups with selector hints.
 ///
 /// # Errors
@@ -116,6 +141,7 @@ pub fn analyze(
         .into_iter()
         .map(protocol_group)
         .collect::<Result<Vec<_>, _>>()?;
+    let quality = quality(&groups);
     Ok(AggregateInventoryResult {
         schema_version: SchemaVersion3::current(),
         ok: true,
@@ -138,6 +164,7 @@ pub fn analyze(
             occupied_slots,
             table_utilization: utilization(occupied_slots, capture.group_capacity),
         },
+        quality,
         warnings: Vec::new(),
     })
 }
@@ -305,7 +332,7 @@ fn utilization(occupied: u64, capacity: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use xprobe_protocol::{AggregateActivity, MemcpyKind, MemoryKind};
+    use xprobe_protocol::{AggregateActivity, MemcpyKind, MemoryKind, QualityVerdict};
 
     use super::{
         GpuAggregateCapture, GpuAggregateError, GpuAggregateRequest, RawGpuAggregateGroup, analyze,
@@ -381,6 +408,18 @@ mod tests {
         assert_eq!(result.collection.groups, 3);
         assert_eq!(result.collection.occupied_slots, 4);
         assert!((result.collection.table_utilization - 0.5).abs() < f64::EPSILON);
+        assert_eq!(result.quality.verdict, QualityVerdict::Good);
+        assert_eq!(result.quality.issues, []);
+
+        // A cut kernel name stays good but is noted.
+        let cut = GpuAggregateCapture {
+            groups: vec![kernel("flash_attention_prefix", false, 1, 10)],
+            observed_activities: 1,
+            group_capacity: 8,
+        };
+        let quality = analyze(request(), cut).unwrap().quality;
+        assert_eq!(quality.verdict, QualityVerdict::Good);
+        assert_eq!(quality.issues[0].code, "NAME_TRUNCATED");
     }
 
     #[test]

@@ -44,4 +44,4 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
   - `--python-sample`: `collection.over_capacity == 0` (no `PYTHON_SAMPLES_OVER_CAPACITY`)
   - `--cpu-sample`: `collection.lost_samples == 0` (no `CPU_GROUP_CAPACITY_REACHED`)
   - Exact / graph / trigger: `dropped == 0`, check `quality.verdict`, and require `all_gpu_activity == true` when reporting GPU idle time
-  - `--aggregate` (no `quality` object): check `collection.completeness`, `dropped_activities == 0`, and `table_utilization`
+  - `--aggregate`: `quality.verdict` and `quality.issues` (`NAME_TRUNCATED` merges kernels that share a cut name)
