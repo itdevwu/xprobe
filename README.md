@@ -1,7 +1,7 @@
 <div align="center">
   <h1>xprobe</h1>
   <p><strong>Minimizing friction on the path to RSI.</strong></p>
-  <p>Live Linux CPU, Python, syscall, and CUDA profiling for AI agents — eBPF, perf, and CUPTI to JSON/JSONL.</p>
+  <p>Live Linux CPU, Python, syscall, and CUDA profiler for AI agents and engineers.</p>
   <p>
     <a href="https://github.com/itdevwu/xprobe/actions/workflows/ci.yml"><img alt="CI status" src="https://img.shields.io/github/actions/workflow/status/itdevwu/xprobe/ci.yml?branch=master&amp;style=for-the-badge&amp;label=CI"></a>
     <a href="https://github.com/itdevwu/xprobe/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/itdevwu/xprobe?style=for-the-badge&amp;sort=semver"></a>
@@ -49,7 +49,7 @@ curl --proto '=https' --tlsv1.2 -fsSL \
   https://raw.githubusercontent.com/itdevwu/xprobe/v0.7.0/install.sh | sh
 ```
 
-Both ship the CLI plus CUDA 12 and CUDA 13 CUPTI Agents. See [Installation](docs/installation.md) for SHA-256 checksums, SPDX SBOMs, and GitHub build attestations.
+Both ship the CLI plus CUDA 12 and CUDA 13 CUPTI Agents. See [Installation](docs/installation.md) for custom prefixes, upgrades, and verification.
 
 ### AI Agent Skill (Claude Code, Codex, Cursor)
 
@@ -57,7 +57,7 @@ Both ship the CLI plus CUDA 12 and CUDA 13 CUPTI Agents. See [Installation](docs
 npx skills add itdevwu/xprobe
 ```
 
-Installs the [`xprobe-perf-profiling`](skills/xprobe-perf-profiling/SKILL.md) skill from [skills.sh](https://skills.sh) with exact JSON/JSONL artifact layouts, one-off scripting recipes, RSI comparison patterns, and the bundled `analyze_trace.py` analyzer. To pin the Skill to a release, see [Installation](docs/installation.md#ai-agent-skill).
+Installs the [`xprobe-perf-profiling`](skills/xprobe-perf-profiling/SKILL.md) skill from [skills.sh](https://skills.sh) with artifact layouts, scripting recipes, and the bundled `analyze_trace.py` analyzer. To pin a release, see [Installation](docs/installation.md#ai-agent-skill).
 
 ## 🚀 Quick examples
 
@@ -65,31 +65,34 @@ Installs the [`xprobe-perf-profiling`](skills/xprobe-perf-profiling/SKILL.md) sk
 # 1. Sample CPython 3.9–3.14 stacks & GIL holder from outside the process (no -X perf)
 xprobe measure --pid 4242 --python-sample --duration-ms 2000
 
-# 2. Aggregate GPU kernels or memcpy (including pageable vs pinned transfers)
+# 2. Aggregate GPU kernels or memcpy (memcpy splits by pageable vs pinned)
 xprobe measure --pid 4242 --from cuda:kernel_start --to cuda:kernel_end \
   --match exact --aggregate --duration-ms 2000
+xprobe measure --pid 4242 --from cuda:memcpy_start --to cuda:memcpy_end \
+  --match exact --aggregate --duration-ms 2000
 
-# 3. Measure exact launch-to-kernel latency (or up to 8 edges via --spec graph.json)
+# 3. Measure exact latency from a CUDA API call to the GPU work it issued
 xprobe measure --pid 4242 --from cuda:launch_api:exit \
   --to 'cuda:kernel_start:name~flash.*' --match exact --samples 200
 
-# 4. Wait for a rare ≥10 ms GPU idle bubble and keep ±50 ms of context around it
+# 4. Wait for a rare >=10 ms GPU idle bubble and keep ±50 ms of context around it
 xprobe measure --pid 4242 --trigger-idle-ms 10 --pre-ms 50 --post-ms 50 \
   --timeout-ms 300000 --events-out spikes
 ```
 
 ### Pipe into one-off scripts & RSI loops
 
-When stdout is piped, every command emits one strict JSON object alongside raw JSONL traces and a `.manifest.json` (`CLOCK_MONOTONIC` window, UTC `wall_clock` anchors, and `cuda_devices` GPU UUIDs):
+When stdout is piped, every command emits one JSON object alongside raw trace files and a `.manifest.json` (`CLOCK_MONOTONIC` window, UTC `wall_clock` anchors, and `cuda_devices` GPU UUIDs):
 
 ```bash
-# Capture once, diff metrics across optimization iterations, or join traces in Python
+# Capture once, diff metrics across iterations, or join traces in Python
 before=$(xprobe measure --spec kernel.json | jq '.measurement.latency_ns.p95')
-# ... apply kernel / runtime change ...
+# ... apply change ...
 after=$(xprobe measure --spec kernel.json | jq '.measurement.latency_ns.p95')
 
-# Slice a GPU bubble alongside concurrent Python GIL samples, or compare multi-GPU ranks
-skills/xprobe-perf-profiling/scripts/analyze_trace.py trace.jsonl --slice-gap 1 --python-samples py.jsonl
+# Slice a GPU bubble alongside concurrent Python & CPU samples, or compare multi-GPU ranks
+skills/xprobe-perf-profiling/scripts/analyze_trace.py trace.jsonl \
+  --slice-gap 1 --python-samples py.jsonl --cpu-samples cpu.jsonl
 skills/xprobe-perf-profiling/scripts/analyze_trace.py rank0.jsonl rank1.jsonl rank2.jsonl rank3.jsonl
 ```
 
