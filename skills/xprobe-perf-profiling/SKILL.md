@@ -12,7 +12,7 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
 | Need | Command | Notes |
 | --- | --- | --- |
 | Check host/container permissions | `xprobe doctor` | Read-only; run first when eBPF, perf, ptrace, or CUPTI access is unknown |
-| List CUDA PIDs under a root | `xprobe discover --pid "$ROOT"` | Uses NVML; inside containers (`NVML_PID_NAMESPACE_MISMATCH`), scan `ps` or `/proc/*/maps` (`libcuda`) |
+| List CUDA PIDs under a root | `xprobe discover --pid "$ROOT"` | Uses NVML; inside containers (`NVML_PID_NAMESPACE_MISMATCH`) see `procfs_hints`: processes that loaded `libcuda` or opened `/dev/nvidia*` |
 | Check selectors or injection state | `xprobe validate --pid "$PID" --from A --to B --match exact` | Read-only; reports `requirements.agent_activation` (`already_loaded` vs `injection_required`) |
 | Python stacks, GIL & native waits | `xprobe measure --pid "$PID" --python-sample --duration-ms 2000` | CPython 3.9–3.14; ptrace only (no eBPF/perf/injection); sweeps of every thread slow down on processes with many threads |
 | Native CPU callchain hotspots | `xprobe measure --pid "$PID" --cpu-sample --duration-ms 2000 --events-out cpu.jsonl` | Needs perf events; 999 Hz; every sample timestamped in the JSONL |

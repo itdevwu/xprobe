@@ -17,6 +17,13 @@
     "ok": {
       "type": "boolean"
     },
+    "procfs_hints": {
+      "description": "When NVML's processes are not visible in this PID namespace: processes\nat or below the root that mapped `libcuda` or hold an NVIDIA device\nfile. Each loaded CUDA or opened a device; neither shows a context.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ProcfsCudaHint"
+      }
+    },
     "root": {
       "$ref": "#/$defs/TargetIdentity"
     },
@@ -84,6 +91,49 @@
         "executable",
         "command_line",
         "gpu_uuids"
+      ]
+    },
+    "ProcfsCudaHint": {
+      "type": "object",
+      "properties": {
+        "command_line": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "executable": {
+          "type": "string"
+        },
+        "libcuda_mapped": {
+          "description": "`/proc/<pid>/maps` maps a `libcuda.so`.",
+          "type": "boolean"
+        },
+        "nvidia_device_fds": {
+          "description": "Open `/dev/nvidia*` files, or `None` when `/proc/<pid>/fd` is not\nreadable.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "parent_pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "target": {
+          "$ref": "#/$defs/TargetIdentity"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "parent_pid",
+        "executable",
+        "command_line",
+        "libcuda_mapped"
       ]
     },
     "SchemaVersion": {
