@@ -392,17 +392,20 @@ def check_gaps_outliers_and_slices(script: pathlib.Path) -> None:
         )
 
         cpu = pathlib.Path(directory) / "cpu-samples.jsonl"
-        native = lambda symbol: {
-            "address": 4096, "module_path": "/srv/app", "build_id": None, "file_offset": 16,
+        native = lambda address, symbol: {
+            "address": address, "module_path": "/srv/app", "build_id": None, "file_offset": 16,
             "symbol": symbol, "symbol_offset": 0, "language": "native", "source_path": None, "line": None,
         }
         cpu.write_text(
             "".join(
                 json.dumps(record) + "\n"
                 for record in [
-                    {"stack": 0, "frames": [native("spin"), native("main")]},
+                    native(4096, "spin"),
+                    native(8192, "main"),
+                    {"stack": 0, "addresses": [4096, 8192]},
                     {"timestamp_ns": 260, "pid": 1234, "tid": 1, "cpu_ns": 1000, "stack": 0},
-                    {"stack": 1, "frames": [native("copy")]},
+                    native(12288, "copy"),
+                    {"stack": 1, "addresses": [12288]},
                     {"timestamp_ns": 400, "pid": 1234, "tid": 2, "cpu_ns": 3000, "stack": 1},
                     {"timestamp_ns": 410, "pid": 1234, "tid": 1, "cpu_ns": 1000, "stack": 0},
                     {"timestamp_ns": 600, "pid": 1234, "tid": 1, "cpu_ns": 1000, "stack": 0},

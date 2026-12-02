@@ -1,8 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "CpuSampleRecord",
-  "description": "One line of a CPU sample artifact: a stack, written before the first\nsample that uses it, or a sample.",
+  "description": "One line of a CPU sample artifact: a frame, written before the first\nstack that holds its address; a stack, written before the first sample\nthat uses it; or a sample.",
   "anyOf": [
+    {
+      "$ref": "#/$defs/CpuStackFrame"
+    },
     {
       "$ref": "#/$defs/CpuStackRecord"
     },
@@ -129,11 +132,13 @@
     "CpuStackRecord": {
       "type": "object",
       "properties": {
-        "frames": {
-          "description": "Innermost frame first.",
+        "addresses": {
+          "description": "Frame addresses, innermost first, each written on an earlier line.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/CpuStackFrame"
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
           }
         },
         "stack": {
@@ -145,7 +150,7 @@
       "additionalProperties": false,
       "required": [
         "stack",
-        "frames"
+        "addresses"
       ]
     }
   }
