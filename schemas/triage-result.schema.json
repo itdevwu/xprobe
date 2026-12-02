@@ -717,6 +717,11 @@
     "PythonHotspot": {
       "type": "object",
       "properties": {
+        "exclusive_estimated_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "exclusive_proportion": {
           "type": "number",
           "format": "double"
@@ -728,6 +733,12 @@
         },
         "frame": {
           "$ref": "#/$defs/PythonFrame"
+        },
+        "inclusive_estimated_ns": {
+          "description": "Samples times the average GIL tick.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         },
         "inclusive_proportion": {
           "type": "number",
@@ -745,7 +756,9 @@
         "inclusive_samples",
         "exclusive_samples",
         "inclusive_proportion",
-        "exclusive_proportion"
+        "exclusive_proportion",
+        "inclusive_estimated_ns",
+        "exclusive_estimated_ns"
       ]
     },
     "SchemaVersion": {

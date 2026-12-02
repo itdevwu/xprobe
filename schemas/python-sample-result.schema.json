@@ -140,6 +140,11 @@
     "PythonHotspot": {
       "type": "object",
       "properties": {
+        "exclusive_estimated_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "exclusive_proportion": {
           "type": "number",
           "format": "double"
@@ -151,6 +156,12 @@
         },
         "frame": {
           "$ref": "#/$defs/PythonFrame"
+        },
+        "inclusive_estimated_ns": {
+          "description": "Samples times the average GIL tick.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         },
         "inclusive_proportion": {
           "type": "number",
@@ -168,7 +179,9 @@
         "inclusive_samples",
         "exclusive_samples",
         "inclusive_proportion",
-        "exclusive_proportion"
+        "exclusive_proportion",
+        "inclusive_estimated_ns",
+        "exclusive_estimated_ns"
       ]
     },
     "PythonNativeLeaf": {
@@ -202,6 +215,12 @@
       "description": "Thread samples blocked at one native leaf.",
       "type": "object",
       "properties": {
+        "estimated_ns": {
+          "description": "Thread time spent here, summed over threads: samples times the\naverage sweep interval.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "leaf": {
           "$ref": "#/$defs/PythonNativeLeaf"
         },
@@ -220,7 +239,8 @@
       "required": [
         "leaf",
         "samples",
-        "proportion"
+        "proportion",
+        "estimated_ns"
       ]
     },
     "PythonSampleCollection": {
@@ -274,12 +294,6 @@
           "format": "uint64",
           "minimum": 0
         },
-        "over_capacity": {
-          "description": "Samples not kept because the capacity was reached.",
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
         "python_binary": {
           "type": "string"
         },
@@ -298,13 +312,17 @@
             }
           ]
         },
-        "sample_capacity": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
         "stack_depth": {
           "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "sweep_reads_per_second": {
+          "description": "Stack reads per second the sweeps may spend; the sweep rate drops as\nthe thread count grows. Absent for a fixed rate.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint32",
           "minimum": 0
         },
@@ -328,6 +346,7 @@
           "format": "double"
         },
         "threads_hz_requested": {
+          "description": "The sweep rate asked for, or its cap when `sweep_reads_per_second`\nis set; 0 sweeps no threads.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0
@@ -371,8 +390,6 @@
         "inconsistent_reads",
         "native_unreadable",
         "late_ticks",
-        "sample_capacity",
-        "over_capacity",
         "stack_depth",
         "truncated_stacks"
       ]
@@ -390,6 +407,11 @@
           "items": {
             "$ref": "#/$defs/PythonHotspot"
           }
+        },
+        "gil_released_estimated_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         },
         "gil_released_proportion": {
           "description": "Share of GIL ticks on which no thread held the GIL: native code that\nreleased it, I/O, or idle waiting.",
@@ -430,6 +452,7 @@
         "gil_stack_groups",
         "gil_hotspots",
         "gil_released_proportion",
+        "gil_released_estimated_ns",
         "thread_stack_groups",
         "native_waits"
       ]
@@ -438,6 +461,12 @@
       "description": "Identical stacks, innermost frame first.",
       "type": "object",
       "properties": {
+        "estimated_ns": {
+          "description": "Time in this stack: samples times the average GIL tick (GIL groups,\nwall time) or sweep interval (thread groups, thread time summed over\nthreads).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "frames": {
           "type": "array",
           "items": {
@@ -459,7 +488,8 @@
       "required": [
         "frames",
         "samples",
-        "proportion"
+        "proportion",
+        "estimated_ns"
       ]
     },
     "PythonTidSource": {

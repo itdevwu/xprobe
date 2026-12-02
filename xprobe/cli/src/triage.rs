@@ -147,8 +147,8 @@ fn triage(request: &TriageRequest) -> Result<TriageResult, CommandFailure> {
         runtime: python_runtime.as_ref().ok().cloned(),
         name: None,
         duration_ms: request.duration_ms,
-        gil_hz: 2000,
-        threads_hz: 100,
+        gil_hz: 999,
+        threads_hz: None,
         events_out: Some(&python_artifact),
     };
     let (cpu, syscalls, gpu_activity, gpu_rounds, python) = thread::scope(|scope| {

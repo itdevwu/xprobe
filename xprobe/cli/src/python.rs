@@ -10,17 +10,18 @@ use xprobe_collector::python_sampling::{
 use xprobe_core::cpu_sampling_analysis::symbolize_native;
 use xprobe_core::inspect;
 use xprobe_core::python_layout::{self, PythonLocateError};
-use xprobe_core::python_sampling::{SamplingRequest, analyze, native_addresses, records};
+use xprobe_core::python_sampling::{SamplingRequest, analyze, native_addresses, write_records};
 use xprobe_protocol::{ErrorCode, EvidenceArtifact, ExportFormat, PythonSampleResult, ReadLatency};
 
 use crate::failure::{CommandFailure, emit_command_failure};
 
 /// Python frames kept per stack.
 pub(crate) const STACK_DEPTH: usize = 128;
-/// Threads assumed per sweep when sizing the sample capacity.
-const SIZING_THREADS: u64 = 64;
-/// Upper bound on kept samples.
-const MAX_CAPACITY: u64 = 2_000_000;
+/// Default cap on sweeps of every thread per second.
+const SWEEP_HZ: u32 = 100;
+/// Stack reads per second default sweeps may spend: 100 sweeps of 64
+/// threads. More threads slow the sweeps instead of the target's reads.
+const SWEEP_READS_PER_SECOND: u32 = 6_400;
 
 pub(crate) struct PythonSampleRequest<'a> {
     pub(crate) pid: u32,
@@ -29,7 +30,9 @@ pub(crate) struct PythonSampleRequest<'a> {
     pub(crate) name: Option<String>,
     pub(crate) duration_ms: u64,
     pub(crate) gil_hz: u32,
-    pub(crate) threads_hz: u32,
+    /// Sweeps per second; `None` adapts them to the thread count, 0 turns
+    /// them off.
+    pub(crate) threads_hz: Option<u32>,
     pub(crate) events_out: Option<&'a Path>,
 }
 
@@ -113,23 +116,23 @@ fn sampler_failure(error: &SamplerError) -> CommandFailure {
     }
 }
 
-/// Samples kept for this request: every GIL tick and every thread per sweep.
-fn capacity(request: &PythonSampleRequest<'_>) -> u64 {
-    let per_second = u64::from(request.gil_hz) + u64::from(request.threads_hz) * SIZING_THREADS;
-    (per_second.saturating_mul(request.duration_ms) / 1000).clamp(1, MAX_CAPACITY)
-}
-
 fn period(hz: u32) -> Option<Duration> {
     (hz != 0).then(|| Duration::from_secs(1) / hz)
+}
+
+/// The sweep rate (or its cap) and the read budget that adapts it.
+fn sweep_rate(threads_hz: Option<u32>) -> (u32, Option<u32>) {
+    threads_hz.map_or((SWEEP_HZ, Some(SWEEP_READS_PER_SECOND)), |hz| (hz, None))
 }
 
 pub(crate) fn python_sample(
     request: &PythonSampleRequest<'_>,
 ) -> Result<PythonSampleResult, CommandFailure> {
-    if request.duration_ms == 0 || request.threads_hz == 0 {
+    let (threads_hz, sweep_reads_per_second) = sweep_rate(request.threads_hz);
+    if request.duration_ms == 0 || (request.gil_hz == 0 && threads_hz == 0) {
         return Err(CommandFailure::new(
             ErrorCode::SessionLimitExceeded,
-            "--python-sample needs a positive --duration-ms and --python-threads-hz",
+            "--python-sample needs a positive --duration-ms and a positive --python-hz or --python-threads-hz",
             true,
         ));
     }
@@ -142,7 +145,6 @@ pub(crate) fn python_sample(
     };
     let memory = ProcessMemory::new(request.pid);
     let mut walker = Walker::new(&memory, runtime.clone(), STACK_DEPTH);
-    let sample_capacity = capacity(request);
     let duration = Duration::from_millis(request.duration_ms);
     let wall_clock_start = crate::live::clock_anchor()?;
     let capture = sample(
@@ -151,8 +153,8 @@ pub(crate) fn python_sample(
         SamplerConfig {
             duration,
             gil_period: period(request.gil_hz),
-            threads_period: period(request.threads_hz).expect("threads rate is positive"),
-            max_samples: usize::try_from(sample_capacity).unwrap_or(usize::MAX),
+            threads_period: period(threads_hz),
+            sweep_reads_per_second,
             max_depth: STACK_DEPTH,
         },
     )
@@ -177,8 +179,8 @@ pub(crate) fn python_sample(
             python_binary: runtime.binary.display().to_string(),
             duration,
             gil_hz: request.gil_hz,
-            threads_hz: request.threads_hz,
-            sample_capacity,
+            threads_hz,
+            sweep_reads_per_second,
             stack_depth: u32::try_from(STACK_DEPTH).unwrap_or(u32::MAX),
         },
         &capture,
@@ -189,47 +191,27 @@ pub(crate) fn python_sample(
         Some(path) => path.to_path_buf(),
         None => crate::private_artifact_dir()?.join("python-samples.jsonl"),
     };
-    let lines = records(&capture, request.pid, &native);
-    let mut text = String::new();
-    for line in &lines {
-        text.push_str(&serde_json::to_string(line).expect("sample record must serialize"));
-        text.push('\n');
-    }
-    crate::dev::write_export_file(&path, text.as_bytes()).map_err(|error| {
-        CommandFailure::new(
-            ErrorCode::TraceExportFailed,
-            format!("failed to write {}: {error}", path.display()),
-            false,
-        )
-    })?;
+    // Records are written as they are made; none are held as text.
+    let events = crate::dev::write_export_with(&path, |writer| {
+        write_records(&capture, request.pid, &native, writer)
+    })
+    .map_err(|error| CommandFailure::new(ErrorCode::TraceExportFailed, error, false))?;
     result.artifact = Some(EvidenceArtifact {
         path: path.display().to_string(),
         format: ExportFormat::Jsonl,
-        events: lines.len() as u64,
+        events,
     });
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PythonSampleRequest, capacity};
+    use super::{SWEEP_HZ, SWEEP_READS_PER_SECOND, sweep_rate};
 
     #[test]
-    fn capacity_covers_the_requested_rates_with_a_bound() {
-        let request = PythonSampleRequest {
-            pid: 1,
-            runtime: None,
-            name: None,
-            duration_ms: 2000,
-            gil_hz: 2000,
-            threads_hz: 100,
-            events_out: None,
-        };
-        assert_eq!(capacity(&request), 2 * (2000 + 100 * 64));
-        let long = PythonSampleRequest {
-            duration_ms: 10_000_000,
-            ..request
-        };
-        assert_eq!(capacity(&long), 2_000_000);
+    fn sweeps_adapt_by_default_and_follow_a_given_rate() {
+        assert_eq!(sweep_rate(None), (SWEEP_HZ, Some(SWEEP_READS_PER_SECOND)));
+        assert_eq!(sweep_rate(Some(50)), (50, None));
+        assert_eq!(sweep_rate(Some(0)), (0, None));
     }
 }

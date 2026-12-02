@@ -21,7 +21,7 @@ use nix::time::{ClockId, clock_gettime};
 use nix::unistd::Pid;
 use xprobe_core::python_layout::{FramePath, GilPath, PythonLayout, PythonRuntime};
 pub use xprobe_core::python_sampling::{
-    Code, NativeLeaf, PythonCapture, PythonSample, SamplerCounters, Stack, TidSource,
+    Code, NativeLeaf, PythonCapture, PythonSample, ReadTimes, SamplerCounters, Stack, TidSource,
     parse_task_syscall,
 };
 
@@ -756,16 +756,34 @@ fn search_pthread_tid_offset<M: RemoteMemory>(
     Ok(chosen.map(|(offset, _)| offset))
 }
 
-/// When and how much to sample.
+/// When and how much to sample. Every sample is kept: memory grows by a
+/// few dozen bytes per sample plus each distinct stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SamplerConfig {
     pub duration: Duration,
     /// Period of GIL-holder samples, or `None` to sample only all threads.
     pub gil_period: Option<Duration>,
-    /// Period of samples of every thread.
-    pub threads_period: Duration,
-    pub max_samples: usize,
+    /// Shortest period of sweeps of every thread, or `None` for none.
+    pub threads_period: Option<Duration>,
+    /// Stack reads per second the sweeps may spend: with many threads the
+    /// sweep period grows to fit. `None` keeps `threads_period`.
+    pub sweep_reads_per_second: Option<u32>,
     pub max_depth: usize,
+}
+
+impl SamplerConfig {
+    /// The period until the next sweep after one over `threads` threads.
+    fn sweep_period(&self, threads: usize) -> Option<Duration> {
+        let period = self.threads_period?;
+        let threads = u32::try_from(threads).unwrap_or(u32::MAX);
+        let budget = self
+            .sweep_reads_per_second
+            .filter(|reads| *reads != 0)
+            .map_or(Duration::ZERO, |reads| {
+                Duration::from_secs(1) * threads / reads
+            });
+        Some(period.max(budget))
+    }
 }
 
 fn monotonic_ns() -> Result<u64, SamplerError> {
@@ -807,22 +825,29 @@ struct Run<'w, 'm, M: RemoteMemory> {
     walker: &'w mut Walker<'m, M>,
     pid: u32,
     interpreter: u64,
-    config: SamplerConfig,
     capture: PythonCapture,
+    /// Index of each distinct stack in `capture.stacks`.
+    stack_ids: HashMap<Stack, u32>,
     /// Where `struct pthread` stores the TID, once found (before 3.11).
     pthread_offset: Option<u64>,
 }
 
 impl<M: RemoteMemory> Run<'_, '_, M> {
+    fn intern(&mut self, stack: Stack) -> u32 {
+        if let Some(id) = self.stack_ids.get(&stack) {
+            return *id;
+        }
+        let id = u32::try_from(self.capture.stacks.len()).expect("distinct stacks fit u32");
+        self.capture.stacks.push(stack.clone());
+        self.stack_ids.insert(stack, id);
+        id
+    }
+
     /// Sample one thread's stack. A GIL sample passes the GIL state it saw;
     /// the sample is kept only if no other thread took the GIL meanwhile,
     /// and any sample only if its thread state named one OS thread
     /// throughout, since an exited thread's state can be reused.
     fn read(&mut self, thread: u64, gil: Option<GilState>) -> Result<(), SamplerError> {
-        if self.capture.samples.len() >= self.config.max_samples {
-            self.capture.counters.over_capacity += 1;
-            return Ok(());
-        }
         let timestamp_ns = monotonic_ns()?;
         let started = Instant::now();
         let outcome = self.consistent_stack(thread, gil);
@@ -840,14 +865,15 @@ impl<M: RemoteMemory> Run<'_, '_, M> {
             }
         };
         self.capture
-            .read_ns
-            .push(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            .read_times
+            .record(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
         self.capture.threads.extend(tid);
         // The GIL holder runs Python; a swept thread may be blocked.
         let native = match tid.filter(|_| gil.is_none()) {
             Some(tid) => self.native_leaf(tid),
             None => None,
         };
+        let stack = self.intern(stack);
         self.capture.samples.push(PythonSample {
             timestamp_ns,
             tid,
@@ -913,7 +939,8 @@ impl<M: RemoteMemory> Run<'_, '_, M> {
     }
 
     /// Refresh the thread list and its TIDs, then sample every thread.
-    fn sweep(&mut self) -> Result<(), SamplerError> {
+    /// Returns how many threads there were.
+    fn sweep(&mut self) -> Result<usize, SamplerError> {
         let threads =
             self.walker
                 .threads(self.interpreter)
@@ -933,10 +960,11 @@ impl<M: RemoteMemory> Run<'_, '_, M> {
                 .map_or(TidSource::Unmapped, TidSource::Pthread);
         }
         self.capture.counters.thread_sweeps += 1;
+        let count = threads.len();
         for thread in threads {
             self.read(thread, None)?;
         }
-        Ok(())
+        Ok(count)
     }
 }
 
@@ -946,6 +974,10 @@ impl<M: RemoteMemory> Run<'_, '_, M> {
 ///
 /// Returns [`SamplerError`] when the runtime cannot be read or verified, the
 /// target denies access, or it exits.
+///
+/// # Panics
+///
+/// Panics if one run sees more than `u32::MAX` distinct stacks.
 pub fn sample<M: RemoteMemory>(
     walker: &mut Walker<'_, M>,
     pid: u32,
@@ -958,12 +990,12 @@ pub fn sample<M: RemoteMemory>(
         walker,
         pid,
         interpreter,
-        config,
         capture: PythonCapture {
             samples: Vec::new(),
+            stacks: Vec::new(),
             codes: Vec::new(),
             counters: SamplerCounters::default(),
-            read_ns: Vec::new(),
+            read_times: ReadTimes::default(),
             elapsed: Duration::ZERO,
             tid_source: if native_tids {
                 TidSource::Native
@@ -972,11 +1004,13 @@ pub fn sample<M: RemoteMemory>(
             },
             threads: BTreeSet::new(),
         },
+        stack_ids: HashMap::new(),
         pthread_offset: None,
     };
     let start = Instant::now();
     let end = start + config.duration;
-    let mut next_sweep = start;
+    // Without sweeps the next one never comes.
+    let mut next_sweep = config.threads_period.map_or(end, |_| start);
     let mut next_gil = start;
     loop {
         let now = Instant::now();
@@ -984,13 +1018,10 @@ pub fn sample<M: RemoteMemory>(
             break;
         }
         if now >= next_sweep {
-            run.sweep()?;
-            next_sweep = advance(
-                next_sweep,
-                config.threads_period,
-                now,
-                &mut run.capture.counters,
-            );
+            let threads = run.sweep()?;
+            next_sweep = config.sweep_period(threads).map_or(end, |period| {
+                advance(next_sweep, period, now, &mut run.capture.counters)
+            });
         }
         if let Some(period) = config.gil_period
             && now >= next_gil
@@ -1250,24 +1281,53 @@ mod tests {
             walker,
             pid: 1,
             interpreter,
-            config: super::SamplerConfig {
-                duration: std::time::Duration::from_secs(1),
-                gil_period: None,
-                threads_period: std::time::Duration::from_secs(1),
-                max_samples: 16,
-                max_depth: 64,
-            },
             capture: xprobe_core::python_sampling::PythonCapture {
                 samples: Vec::new(),
+                stacks: Vec::new(),
                 codes: Vec::new(),
                 counters: xprobe_core::python_sampling::SamplerCounters::default(),
-                read_ns: Vec::new(),
+                read_times: super::ReadTimes::default(),
                 elapsed: std::time::Duration::ZERO,
                 tid_source: xprobe_core::python_sampling::TidSource::Native,
                 threads: std::collections::BTreeSet::new(),
             },
+            stack_ids: std::collections::HashMap::new(),
             pthread_offset: None,
         }
+    }
+
+    #[test]
+    fn identical_stacks_share_one_entry_and_sweeps_slow_with_many_threads() {
+        let memory = python_312();
+        let mut walker = Walker::new(&memory, runtime(12), 64);
+        let mut run = run(&mut walker);
+        run.read(0x3000, None).unwrap();
+        run.read(0x3000, None).unwrap();
+        assert_eq!(run.capture.samples.len(), 2);
+        assert_eq!(run.capture.stacks.len(), 1);
+        assert_eq!(run.capture.samples[1].stack, run.capture.samples[0].stack);
+
+        let config = super::SamplerConfig {
+            duration: std::time::Duration::from_secs(1),
+            gil_period: None,
+            threads_period: Some(std::time::Duration::from_millis(10)),
+            sweep_reads_per_second: Some(6_400),
+            max_depth: 64,
+        };
+        // 64 threads fit 100 sweeps a second; 640 take ten times as long.
+        assert_eq!(
+            config.sweep_period(64),
+            Some(std::time::Duration::from_millis(10))
+        );
+        assert_eq!(
+            config.sweep_period(640),
+            Some(std::time::Duration::from_millis(100))
+        );
+        let off = super::SamplerConfig {
+            threads_period: None,
+            ..config
+        };
+        assert_eq!(off.sweep_period(64), None);
     }
 
     #[test]

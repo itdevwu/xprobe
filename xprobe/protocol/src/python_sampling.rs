@@ -36,6 +36,9 @@ pub struct PythonNativeWait {
     pub samples: u64,
     /// Share of thread samples.
     pub proportion: f64,
+    /// Thread time spent here, summed over threads: samples times the
+    /// average sweep interval.
+    pub estimated_ns: u64,
 }
 
 /// Identical stacks, innermost frame first.
@@ -46,6 +49,10 @@ pub struct PythonStackGroup {
     pub samples: u64,
     /// Share of the samples this group was drawn from.
     pub proportion: f64,
+    /// Time in this stack: samples times the average GIL tick (GIL groups,
+    /// wall time) or sweep interval (thread groups, thread time summed over
+    /// threads).
+    pub estimated_ns: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -56,6 +63,9 @@ pub struct PythonHotspot {
     pub exclusive_samples: u64,
     pub inclusive_proportion: f64,
     pub exclusive_proportion: f64,
+    /// Samples times the average GIL tick.
+    pub inclusive_estimated_ns: u64,
+    pub exclusive_estimated_ns: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -70,6 +80,7 @@ pub struct PythonSampleInventory {
     /// Share of GIL ticks on which no thread held the GIL: native code that
     /// released it, I/O, or idle waiting.
     pub gil_released_proportion: f64,
+    pub gil_released_estimated_ns: u64,
     /// Stacks of every thread from the slower sweeps; proportions are of
     /// thread samples.
     pub thread_stack_groups: Vec<PythonStackGroup>,
@@ -112,8 +123,14 @@ pub struct PythonSampleCollection {
     pub gil_hz_requested: u32,
     /// GIL ticks per second actually reached.
     pub gil_hz_achieved: f64,
+    /// The sweep rate asked for, or its cap when `sweep_reads_per_second`
+    /// is set; 0 sweeps no threads.
     pub threads_hz_requested: u32,
     pub threads_hz_achieved: f64,
+    /// Stack reads per second the sweeps may spend; the sweep rate drops as
+    /// the thread count grows. Absent for a fixed rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_reads_per_second: Option<u32>,
     pub gil_ticks: u64,
     pub gil_samples: u64,
     pub gil_released_ticks: u64,
@@ -128,9 +145,6 @@ pub struct PythonSampleCollection {
     pub native_unreadable: u64,
     /// Ticks that started after their deadline.
     pub late_ticks: u64,
-    pub sample_capacity: u64,
-    /// Samples not kept because the capacity was reached.
-    pub over_capacity: u64,
     pub stack_depth: u32,
     pub truncated_stacks: u64,
     /// Wall time of one kept stack read.
