@@ -890,6 +890,8 @@ mod tests {
                 exclusive_samples: 0,
                 inclusive_proportion: inclusive,
                 exclusive_proportion: exclusive,
+                inclusive_estimated_ns: 0,
+                exclusive_estimated_ns: 0,
             };
         let hotspots = [
             python("collate", 0.62, 0.62),

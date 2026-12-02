@@ -27,7 +27,11 @@ def check(minor: int, output: pathlib.Path, expected: dict) -> dict:
     collection = result["collection"]
     assert collection["python_version"] == version, collection
     assert collection["tid_source"] == ("native" if minor >= 11 else "pthread"), collection
-    assert collection["gil_hz_achieved"] >= 1800, collection
+    assert collection["gil_hz_requested"] == 999, collection
+    assert collection["gil_hz_achieved"] >= 0.9 * collection["gil_hz_requested"], collection
+    # Two threads fit the default sweep budget at its full rate.
+    assert collection["sweep_reads_per_second"] == 6400, collection
+    assert collection["threads_hz_achieved"] >= 90, collection
     assert collection["threads"] == 2, collection
     clock = collection["wall_clock"]
     assert clock["start"]["monotonic_ns"] < clock["end"]["monotonic_ns"], clock
@@ -36,6 +40,9 @@ def check(minor: int, output: pathlib.Path, expected: dict) -> dict:
     hottest = result["inventory"]["gil_hotspots"][0]
     assert hottest["frame"]["function"] == "hot_inner", hottest
     assert hottest["exclusive_proportion"] >= 0.8, hottest
+    # GIL time is wall time: the hot loop's share of the run.
+    estimated = hottest["exclusive_estimated_ns"] / collection["elapsed_ns"]
+    assert abs(estimated - hottest["exclusive_proportion"]) < 0.01, hottest
     sleeper = [
         group
         for group in result["inventory"]["thread_stack_groups"]

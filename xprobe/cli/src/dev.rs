@@ -250,6 +250,15 @@ pub(crate) fn load_completed_inputs(
 }
 
 pub(crate) fn write_export_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_export_with(path, |writer| writer.write_all(bytes))
+}
+
+/// Write an artifact through `write`, streaming into a private temporary
+/// file that replaces `path` only once it is complete.
+pub(crate) fn write_export_with<T>(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> std::io::Result<T>,
+) -> Result<T, String> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -269,10 +278,18 @@ pub(crate) fn write_export_file(path: &Path, bytes: &[u8]) -> Result<(), String>
         .mode(0o600)
         .open(&temporary)
         .map_err(|error| format!("failed to create {}: {error}", temporary.display()))?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let original = format!("failed to write {}: {error}", temporary.display());
-        return Err(remove_temporary_artifact(&temporary, original));
+    let written = {
+        let mut writer = std::io::BufWriter::new(&mut file);
+        write(&mut writer).and_then(|value| writer.flush().map(|()| value))
     }
+    .and_then(|value| file.sync_all().map(|()| value));
+    let value = match written {
+        Ok(value) => value,
+        Err(error) => {
+            let original = format!("failed to write {}: {error}", temporary.display());
+            return Err(remove_temporary_artifact(&temporary, original));
+        }
+    };
     drop(file);
     if let Err(error) = fs::rename(&temporary, path) {
         let original = format!(
@@ -289,7 +306,8 @@ pub(crate) fn write_export_file(path: &Path, bytes: &[u8]) -> Result<(), String>
                 "failed to sync artifact directory {}: {error}",
                 parent.display()
             )
-        })
+        })?;
+    Ok(value)
 }
 
 pub(crate) fn remove_temporary_artifact(path: &Path, original: String) -> String {

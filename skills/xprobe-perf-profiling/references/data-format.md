@@ -74,10 +74,9 @@ One line per sample at `result["artifact"]["path"]`:
 
 - `timestamp_ns` is `CLOCK_MONOTONIC` (joins directly with Event JSONL).
 - `frames[0]` is the **innermost** frame; `first_line` is where the function starts, not the executing line.
-- `gil: true` = high-rate GIL-holder ticks (default 2000 Hz); `gil: false` = all-thread sweep samples (default 100 Hz), with `native` populated when a swept thread was blocked in a syscall/native call.
-- **Converting proportions/counts to estimated time**: `inventory` reports `samples` and `proportion` only. Estimate GIL-held wall time as `proportion * collection.elapsed_ns` (or `samples / collection.gil_hz_achieved` seconds); estimate per-thread sweep time as `samples / collection.threads_hz_achieved` seconds.
-- **Completeness**: check `collection.over_capacity == 0` and `warnings` for `PYTHON_SAMPLES_OVER_CAPACITY`. When `over_capacity > 0`, `status` is still `completed` and only the earliest prefix of the window was kept; lower `--python-threads-hz` and re-capture.
-- `collection` also reports `gil_hz_achieved`, `threads_hz_achieved`, `elapsed_ns`, `threads`, `sample_capacity`, `inconsistent_reads`, `tid_source`, and `wall_clock`.
+- `gil: true` = GIL-holder ticks (default 999 Hz); `gil: false` = all-thread sweep samples (up to 100 Hz, slower for many threads), with `native` populated when a swept thread was blocked in a syscall/native call.
+- **Time**: `gil_stack_groups[]` and `gil_hotspots[]` give `estimated_ns` (and `inclusive_estimated_ns` / `exclusive_estimated_ns`) as GIL-holder wall time, `inventory.gil_released_estimated_ns` the time no thread held the GIL; `thread_stack_groups[]` and `native_waits[]` give thread time summed over threads. Every sample is kept, so the whole window is covered.
+- `collection` reports `gil_hz_requested`, `gil_hz_achieved`, `threads_hz_requested`, `threads_hz_achieved`, `sweep_reads_per_second` (set when sweeps adapt to the thread count), `elapsed_ns`, `threads`, `inconsistent_reads`, `tid_source`, and `wall_clock`.
 
 ## Inventory, measurement, triage, and quality fields
 
@@ -226,7 +225,7 @@ Check `abs((wc["end"]["realtime_ns"] - wc["end"]["monotonic_ns"]) - (wc["start"]
 ### 5. Quantitative before/after diff in an RSI loop
 
 Pin the exact same `--spec` (or CLI flags/bounds) before and after each optimization candidate:
-- Guard every comparison: require `ok == True`, zero drops, `collection.over_capacity == 0` (Python), `collection.lost_samples == 0` (CPU), no truncation `warnings`, and check `quality.verdict` (plus `all_gpu_activity == True` when comparing `idle_ns`).
+- Guard every comparison: require `ok == True`, zero drops, `collection.lost_samples == 0` (CPU), no truncation `warnings`, and check `quality.verdict` (plus `all_gpu_activity == True` when comparing `idle_ns`).
 - Compare directly on machine-readable metrics:
   - Latency edge: `measurement.latency_ns["p50"]` and `["p95"]`
   - GPU budget (`analyze_trace.py`): `devices[0]["compute_ns"]`, `devices[0]["idle_ns"]`, `devices[0]["communication_only_ns"]`, or `kernels["by_name"]` totals

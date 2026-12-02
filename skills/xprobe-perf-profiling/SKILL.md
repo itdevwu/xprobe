@@ -14,7 +14,7 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
 | Check host/container permissions | `xprobe doctor` | Read-only; run first when eBPF, perf, ptrace, or CUPTI access is unknown |
 | List CUDA PIDs under a root | `xprobe discover --pid "$ROOT"` | Uses NVML; inside containers (`NVML_PID_NAMESPACE_MISMATCH`), scan `ps` or `/proc/*/maps` (`libcuda`) |
 | Check selectors or injection state | `xprobe validate --pid "$PID" --from A --to B --match exact` | Read-only; reports `requirements.agent_activation` (`already_loaded` vs `injection_required`) |
-| Python stacks, GIL & native waits | `xprobe measure --pid "$PID" --python-sample --duration-ms 2000` | CPython 3.9–3.14; ptrace only (no eBPF/perf/injection); lower `--python-threads-hz` if target has >64 threads |
+| Python stacks, GIL & native waits | `xprobe measure --pid "$PID" --python-sample --duration-ms 2000` | CPython 3.9–3.14; ptrace only (no eBPF/perf/injection); sweeps of every thread slow down on processes with many threads |
 | Native CPU callchain hotspots | `xprobe measure --pid "$PID" --cpu-sample --duration-ms 2000 --frequency-hz 999 --max-groups 2048` | Needs perf events; default 99 Hz / 256 groups is too sparse for short windows |
 | Syscall count & duration totals | `xprobe measure --pid "$PID" --syscall-aggregate --duration-ms 2000` | Needs eBPF |
 | GPU kernel totals | `xprobe measure --pid "$PID" --from cuda:kernel_start --to cuda:kernel_end --match exact --aggregate --duration-ms 2000` | Aggregates **one** activity kind per run |
@@ -41,7 +41,6 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
 - **Cross-process & clocks**: run concurrent `measure --pid` captures across processes or ranks. On one host, `host_monotonic`, `cupti_normalized_to_host_monotonic`, and `--python-sample` share `CLOCK_MONOTONIC`. Never mix PIDs in `measure --input` or subtract raw `cupti` timestamps from host timestamps.
 - **Check completeness before trusting numbers**: `status == "completed"` can still hide truncation or drops. Verify:
   - `warnings` is empty (or explicitly understood)
-  - `--python-sample`: `collection.over_capacity == 0` (no `PYTHON_SAMPLES_OVER_CAPACITY`)
   - `--cpu-sample`: `collection.lost_samples == 0` (no `CPU_GROUP_CAPACITY_REACHED`)
   - Exact / graph / trigger: `dropped == 0`, check `quality.verdict`, and require `all_gpu_activity == true` when reporting GPU idle time
   - `--aggregate`: `quality.verdict` and `quality.issues` (`NAME_TRUNCATED` merges kernels that share a cut name)

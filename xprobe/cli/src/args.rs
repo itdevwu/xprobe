@@ -422,12 +422,14 @@ pub(crate) struct MeasureArgs {
 
     /// Samples per second of the thread holding the GIL; 0 samples only the
     /// all-thread sweeps.
-    #[arg(long, requires = "python_sample", default_value_t = 2000)]
+    #[arg(long, requires = "python_sample", default_value_t = 999)]
     pub(crate) python_hz: u32,
 
-    /// Sweeps per second over every Python thread.
-    #[arg(long, requires = "python_sample", default_value_t = 100)]
-    pub(crate) python_threads_hz: u32,
+    /// Sweeps per second over every Python thread; 0 turns them off. By
+    /// default sweeps run up to 100 times a second and slow down when the
+    /// threads would take more than 6,400 stack reads a second.
+    #[arg(long, requires = "python_sample")]
+    pub(crate) python_threads_hz: Option<u32>,
 
     /// Aggregate all syscall lifecycles in bounded BPF maps.
     #[arg(long, conflicts_with_all = ["input", "from", "to", "match_policy", "samples", "cpu_sample", "aggregate", "events_out", "format", "cupti_socket", "agent"])]

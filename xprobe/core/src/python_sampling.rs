@@ -4,6 +4,7 @@
 //! their data and turns a finished capture into a `PythonSampleResult`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 use std::time::Duration;
 
 use xprobe_protocol::{
@@ -24,21 +25,22 @@ pub struct Code {
 }
 
 /// One stack, innermost frame first.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Stack {
     pub frames: Vec<u32>,
     pub truncated: bool,
 }
 
 /// One stack read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PythonSample {
     /// `CLOCK_MONOTONIC` time just before the read.
     pub timestamp_ns: u64,
     pub tid: Option<u32>,
     /// Taken as the GIL holder rather than in an all-thread sweep.
     pub gil: bool,
-    pub stack: Stack,
+    /// Index into [`PythonCapture::stacks`].
+    pub stack: u32,
     /// Where a blocked thread waits in native code (sweep samples only).
     pub native: Option<NativeLeaf>,
 }
@@ -77,8 +79,6 @@ pub struct SamplerCounters {
     pub thread_sweeps: u64,
     /// Stacks that changed while they were read.
     pub inconsistent: u64,
-    /// Samples not kept because `max_samples` was reached.
-    pub over_capacity: u64,
     /// Ticks that started after their deadline had passed.
     pub late_ticks: u64,
     /// Swept threads whose native state could not be read or parsed.
@@ -95,14 +95,63 @@ pub enum TidSource {
     Unmapped,
 }
 
+/// Stack read times in log-linear buckets, 16 per power of two, so memory
+/// stays fixed and a percentile is within about 6% of the exact value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadTimes {
+    counts: BTreeMap<u32, u64>,
+    total: u64,
+    max: u64,
+}
+
+impl ReadTimes {
+    pub fn record(&mut self, ns: u64) {
+        *self.counts.entry(Self::bucket(ns)).or_default() += 1;
+        self.total += 1;
+        self.max = self.max.max(ns);
+    }
+
+    fn bucket(ns: u64) -> u32 {
+        if ns < 16 {
+            return u32::try_from(ns).expect("below 16");
+        }
+        let exponent = ns.ilog2();
+        let step = u32::try_from((ns >> (exponent - 4)) & 15).expect("four bits");
+        exponent * 16 + step
+    }
+
+    /// The largest value in `bucket`.
+    fn upper(bucket: u32) -> u64 {
+        if bucket < 16 {
+            return u64::from(bucket);
+        }
+        let (exponent, step) = (bucket / 16, u64::from(bucket % 16));
+        ((17 + step) << (exponent - 4)) - 1
+    }
+
+    fn percentile(&self, percentile: u64) -> u64 {
+        let rank = (percentile * self.total).div_ceil(100).max(1);
+        let mut seen = 0;
+        for (bucket, count) in &self.counts {
+            seen += count;
+            if seen >= rank {
+                return Self::upper(*bucket).min(self.max);
+            }
+        }
+        self.max
+    }
+}
+
 /// A finished sampling run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PythonCapture {
     pub samples: Vec<PythonSample>,
+    /// Distinct stacks, which samples index.
+    pub stacks: Vec<Stack>,
     pub codes: Vec<Code>,
     pub counters: SamplerCounters,
-    /// Wall time of each kept stack read, in nanoseconds.
-    pub read_ns: Vec<u64>,
+    /// Wall time of the kept stack reads.
+    pub read_times: ReadTimes,
     pub elapsed: Duration,
     pub tid_source: TidSource,
     /// Every TID seen in the interpreter's thread list.
@@ -126,8 +175,11 @@ pub struct SamplingRequest {
     pub python_binary: String,
     pub duration: Duration,
     pub gil_hz: u32,
+    /// The sweep rate, or its cap when `sweep_reads_per_second` adapts it.
     pub threads_hz: u32,
-    pub sample_capacity: u64,
+    /// Stack reads per second that sweeps of every thread may spend; the
+    /// sweep rate drops as the thread count grows.
+    pub sweep_reads_per_second: Option<u32>,
     pub stack_depth: u32,
 }
 
@@ -158,21 +210,57 @@ fn ratio(numerator: u64, denominator: u64) -> f64 {
     }
 }
 
+/// Time one sample stands for: a GIL tick's or a sweep's share of the run.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "nanosecond and tick counts stay far below 2^52"
+)]
+fn sample_ns(elapsed: Duration, ticks: u64) -> f64 {
+    if ticks == 0 {
+        0.0
+    } else {
+        elapsed.as_nanos() as f64 / ticks as f64
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "estimates are rounded nonnegative nanoseconds"
+)]
+fn estimate(samples: u64, sample_ns: f64) -> u64 {
+    (samples as f64 * sample_ns).round() as u64
+}
+
+/// How a list's proportions and time estimates are computed.
+#[derive(Clone, Copy)]
+struct Scale {
+    total: u64,
+    sample_ns: f64,
+}
+
 fn groups<'a>(
     samples: impl Iterator<Item = &'a PythonSample>,
-    codes: &[Code],
-    total: u64,
+    capture: &PythonCapture,
+    scale: Scale,
 ) -> Vec<PythonStackGroup> {
     let mut counts = BTreeMap::<&[u32], u64>::new();
     for sample in samples {
-        *counts.entry(sample.stack.frames.as_slice()).or_default() += 1;
+        *counts
+            .entry(capture.stacks[sample.stack as usize].frames.as_slice())
+            .or_default() += 1;
     }
     let mut groups = counts
         .into_iter()
         .map(|(frames, samples)| PythonStackGroup {
-            frames: frames.iter().map(|index| frame(codes, *index)).collect(),
+            frames: frames
+                .iter()
+                .map(|index| frame(&capture.codes, *index))
+                .collect(),
             samples,
-            proportion: ratio(samples, total),
+            proportion: ratio(samples, scale.total),
+            estimated_ns: estimate(samples, scale.sample_ns),
         })
         .collect::<Vec<_>>();
     groups.sort_by(|left, right| {
@@ -187,17 +275,18 @@ fn groups<'a>(
 
 fn hotspots<'a>(
     samples: impl Iterator<Item = &'a PythonSample>,
-    codes: &[Code],
-    total: u64,
+    capture: &PythonCapture,
+    scale: Scale,
 ) -> Vec<PythonHotspot> {
     let mut inclusive = BTreeMap::<u32, u64>::new();
     let mut exclusive = BTreeMap::<u32, u64>::new();
     for sample in samples {
+        let frames = &capture.stacks[sample.stack as usize].frames;
         // A recursive function counts once per sample.
-        for index in sample.stack.frames.iter().collect::<BTreeSet<_>>() {
+        for index in frames.iter().collect::<BTreeSet<_>>() {
             *inclusive.entry(*index).or_default() += 1;
         }
-        if let Some(leaf) = sample.stack.frames.first() {
+        if let Some(leaf) = frames.first() {
             *exclusive.entry(*leaf).or_default() += 1;
         }
     }
@@ -206,11 +295,13 @@ fn hotspots<'a>(
         .map(|(index, inclusive_samples)| {
             let exclusive_samples = exclusive.get(&index).copied().unwrap_or(0);
             PythonHotspot {
-                frame: frame(codes, index),
+                frame: frame(&capture.codes, index),
                 inclusive_samples,
                 exclusive_samples,
-                inclusive_proportion: ratio(inclusive_samples, total),
-                exclusive_proportion: ratio(exclusive_samples, total),
+                inclusive_proportion: ratio(inclusive_samples, scale.total),
+                exclusive_proportion: ratio(exclusive_samples, scale.total),
+                inclusive_estimated_ns: estimate(inclusive_samples, scale.sample_ns),
+                exclusive_estimated_ns: estimate(exclusive_samples, scale.sample_ns),
             }
         })
         .collect::<Vec<_>>();
@@ -225,15 +316,11 @@ fn hotspots<'a>(
     hotspots
 }
 
-fn latency(read_ns: &[u64]) -> Option<ReadLatency> {
-    let mut sorted = read_ns.to_vec();
-    sorted.sort_unstable();
-    let rank =
-        |percentile: usize| sorted[(percentile * sorted.len()).div_ceil(100).saturating_sub(1)];
-    (!sorted.is_empty()).then(|| ReadLatency {
-        p50_ns: rank(50),
-        p99_ns: rank(99),
-        max_ns: sorted[sorted.len() - 1],
+fn latency(times: &ReadTimes) -> Option<ReadLatency> {
+    (times.total != 0).then(|| ReadLatency {
+        p50_ns: times.percentile(50),
+        p99_ns: times.percentile(99),
+        max_ns: times.max,
     })
 }
 
@@ -245,8 +332,7 @@ fn warning(code: &str, message: String) -> Warning {
     }
 }
 
-/// Warnings for discarded reads, missed rates, unmapped TIDs, and samples
-/// over capacity.
+/// Warnings for discarded reads, missed rates, and unmapped TIDs.
 fn quality_warnings(
     request: &SamplingRequest,
     capture: &PythonCapture,
@@ -265,9 +351,15 @@ fn quality_warnings(
             ),
         ));
     }
+    // An adaptive sweep rate drops below its cap by design.
+    let fixed_threads_hz = if request.sweep_reads_per_second.is_some() {
+        0
+    } else {
+        request.threads_hz
+    };
     for (what, requested, achieved) in [
         ("GIL", request.gil_hz, gil_hz_achieved),
-        ("thread", request.threads_hz, threads_hz_achieved),
+        ("thread", fixed_threads_hz, threads_hz_achieved),
     ] {
         if requested != 0 && achieved < f64::from(requested) * RATE_WARNING_SHARE {
             warnings.push(warning(
@@ -280,15 +372,6 @@ fn quality_warnings(
         warnings.push(warning(
             "PYTHON_TIDS_UNMAPPED",
             "thread states could not be mapped to Linux TIDs; samples carry no TID".to_owned(),
-        ));
-    }
-    if counters.over_capacity != 0 {
-        warnings.push(warning(
-            "PYTHON_SAMPLES_OVER_CAPACITY",
-            format!(
-                "{} samples were not kept after the capacity of {} was reached",
-                counters.over_capacity, request.sample_capacity
-            ),
         ));
     }
     warnings
@@ -325,8 +408,16 @@ pub fn analyze(
     let truncated_stacks = capture
         .samples
         .iter()
-        .filter(|sample| sample.stack.truncated)
+        .filter(|sample| capture.stacks[sample.stack as usize].truncated)
         .count() as u64;
+    let gil_scale = Scale {
+        total: counters.gil_ticks,
+        sample_ns: sample_ns(capture.elapsed, counters.gil_ticks),
+    };
+    let thread_scale = Scale {
+        total: thread_samples,
+        sample_ns: sample_ns(capture.elapsed, counters.thread_sweeps),
+    };
     PythonSampleResult {
         schema_version: SchemaVersion3::current(),
         ok: true,
@@ -336,11 +427,12 @@ pub fn analyze(
         inventory: PythonSampleInventory {
             name: request.name.clone(),
             duration_ms: u64::try_from(request.duration.as_millis()).unwrap_or(u64::MAX),
-            gil_stack_groups: groups(gil(), &capture.codes, counters.gil_ticks),
-            gil_hotspots: hotspots(gil(), &capture.codes, counters.gil_ticks),
+            gil_stack_groups: groups(gil(), capture, gil_scale),
+            gil_hotspots: hotspots(gil(), capture, gil_scale),
             gil_released_proportion: ratio(counters.gil_idle, counters.gil_ticks),
-            thread_stack_groups: groups(threads(), &capture.codes, thread_samples),
-            native_waits: native_waits(threads(), native, thread_samples),
+            gil_released_estimated_ns: estimate(counters.gil_idle, gil_scale.sample_ns),
+            thread_stack_groups: groups(threads(), capture, thread_scale),
+            native_waits: native_waits(threads(), native, thread_scale),
         },
         collection: PythonSampleCollection {
             wall_clock: None,
@@ -356,6 +448,7 @@ pub fn analyze(
             gil_hz_achieved,
             threads_hz_requested: request.threads_hz,
             threads_hz_achieved,
+            sweep_reads_per_second: request.sweep_reads_per_second,
             gil_ticks: counters.gil_ticks,
             gil_samples,
             gil_released_ticks: counters.gil_idle,
@@ -365,11 +458,9 @@ pub fn analyze(
             inconsistent_reads: counters.inconsistent,
             native_unreadable: counters.native_unreadable,
             late_ticks: counters.late_ticks,
-            sample_capacity: request.sample_capacity,
-            over_capacity: counters.over_capacity,
             stack_depth: request.stack_depth,
             truncated_stacks,
-            read_latency: latency(&capture.read_ns),
+            read_latency: latency(&capture.read_times),
         },
         artifact: None,
         warnings,
@@ -402,7 +493,7 @@ fn native_leaf(leaf: NativeLeaf, native: &BTreeMap<u64, CpuStackFrame>) -> Pytho
 fn native_waits<'a>(
     samples: impl Iterator<Item = &'a PythonSample>,
     native: &BTreeMap<u64, CpuStackFrame>,
-    total: u64,
+    scale: Scale,
 ) -> Vec<PythonNativeWait> {
     let mut counts = BTreeMap::<PythonNativeLeaf, u64>::new();
     for leaf in samples.filter_map(|sample| sample.native) {
@@ -413,7 +504,8 @@ fn native_waits<'a>(
         .map(|(leaf, samples)| PythonNativeWait {
             leaf,
             samples,
-            proportion: ratio(samples, total),
+            proportion: ratio(samples, scale.total),
+            estimated_ns: estimate(samples, scale.sample_ns),
         })
         .collect::<Vec<_>>();
     waits.sort_by(|left, right| {
@@ -426,31 +518,36 @@ fn native_waits<'a>(
     waits
 }
 
-/// Every sample as an artifact record.
-#[must_use]
-pub fn records(
+/// Write every sample as one JSON line to `writer`, returning how many.
+///
+/// # Errors
+///
+/// Returns the writer's I/O error.
+pub fn write_records(
     capture: &PythonCapture,
     pid: u32,
     native: &BTreeMap<u64, CpuStackFrame>,
-) -> Vec<PythonSampleRecord> {
-    capture
-        .samples
-        .iter()
-        .map(|sample| PythonSampleRecord {
+    writer: &mut impl Write,
+) -> io::Result<u64> {
+    for sample in &capture.samples {
+        let stack = &capture.stacks[sample.stack as usize];
+        let record = PythonSampleRecord {
             timestamp_ns: sample.timestamp_ns,
             pid,
             tid: sample.tid,
             gil: sample.gil,
-            truncated: sample.stack.truncated,
-            frames: sample
-                .stack
+            truncated: stack.truncated,
+            frames: stack
                 .frames
                 .iter()
                 .map(|index| frame(&capture.codes, *index))
                 .collect(),
             native: sample.native.map(|leaf| native_leaf(leaf, native)),
-        })
-        .collect()
+        };
+        serde_json::to_writer(&mut *writer, &record).map_err(io::Error::other)?;
+        writer.write_all(b"\n")?;
+    }
+    Ok(capture.samples.len() as u64)
 }
 
 #[cfg(test)]
@@ -461,21 +558,39 @@ mod tests {
     use xprobe_protocol::TargetIdentity;
 
     use super::{
-        Code, NativeLeaf, PythonCapture, PythonSample, SamplerCounters, SamplingRequest, Stack,
-        TidSource, analyze, parse_task_syscall, records,
+        Code, NativeLeaf, PythonCapture, PythonSample, ReadTimes, SamplerCounters, SamplingRequest,
+        Stack, TidSource, analyze, parse_task_syscall, write_records,
     };
 
-    fn sample(gil: bool, frames: &[u32]) -> PythonSample {
+    fn sample(gil: bool, stack: u32) -> PythonSample {
         PythonSample {
             timestamp_ns: 1,
             tid: Some(7),
             gil,
-            stack: Stack {
-                frames: frames.to_vec(),
-                truncated: false,
-            },
+            stack,
             native: None,
         }
+    }
+
+    fn stack(frames: &[u32]) -> Stack {
+        Stack {
+            frames: frames.to_vec(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn read_time_percentiles_stay_within_a_bucket() {
+        let mut times = ReadTimes::default();
+        for ns in 1..=10_000 {
+            times.record(ns);
+        }
+        // Exact p50 is 5000 and p99 9900; buckets are within 1/16.
+        let p50 = times.percentile(50);
+        let p99 = times.percentile(99);
+        assert!((5000..=5000 + 5000 / 16).contains(&p50), "{p50}");
+        assert!((9900..=10_000).contains(&p99), "{p99}");
+        assert_eq!(times.max, 10_000);
     }
 
     #[test]
@@ -508,12 +623,13 @@ mod tests {
             // Three GIL samples in `step` under `main`, one in `load`; the
             // fifth GIL tick found the GIL released.
             samples: vec![
-                sample(true, &[0, 2]),
-                sample(true, &[0, 2]),
-                sample(true, &[0, 2]),
-                sample(true, &[1, 2]),
-                sample(false, &[1, 2]),
+                sample(true, 0),
+                sample(true, 0),
+                sample(true, 0),
+                sample(true, 1),
+                sample(false, 1),
             ],
+            stacks: vec![stack(&[0, 2]), stack(&[1, 2])],
             codes: vec![code("step"), code("load"), code("main")],
             counters: SamplerCounters {
                 gil_ticks: 5,
@@ -521,7 +637,13 @@ mod tests {
                 thread_sweeps: 1,
                 ..SamplerCounters::default()
             },
-            read_ns: vec![10, 20, 30, 40, 1000],
+            read_times: [10, 20, 30, 40, 1000].into_iter().fold(
+                ReadTimes::default(),
+                |mut times, ns| {
+                    times.record(ns);
+                    times
+                },
+            ),
             elapsed: Duration::from_millis(2),
             tid_source: TidSource::Native,
             threads: BTreeSet::from([7]),
@@ -538,7 +660,7 @@ mod tests {
             duration: Duration::from_millis(2),
             gil_hz: 2500,
             threads_hz: 500,
-            sample_capacity: 100,
+            sweep_reads_per_second: None,
             stack_depth: 128,
         };
         let result = analyze(&request, &capture, &std::collections::BTreeMap::new());
@@ -546,6 +668,11 @@ mod tests {
         assert_eq!(inventory.gil_stack_groups[0].samples, 3);
         assert!((inventory.gil_stack_groups[0].proportion - 0.6).abs() < 1e-9);
         assert!((inventory.gil_released_proportion - 0.2).abs() < 1e-9);
+        // Five GIL ticks over 2 ms: 0.4 ms each.
+        assert_eq!(inventory.gil_stack_groups[0].estimated_ns, 1_200_000);
+        assert_eq!(inventory.gil_released_estimated_ns, 400_000);
+        // One sweep over 2 ms: each thread sample stands for 2 ms.
+        assert_eq!(inventory.thread_stack_groups[0].estimated_ns, 2_000_000);
         let step = &inventory.gil_hotspots[0];
         assert_eq!(step.frame.function, "step");
         assert_eq!((step.exclusive_samples, step.inclusive_samples), (3, 3));
@@ -555,6 +682,7 @@ mod tests {
             .find(|hotspot| hotspot.frame.function == "main")
             .unwrap();
         assert_eq!((main.exclusive_samples, main.inclusive_samples), (0, 4));
+        assert_eq!(main.inclusive_estimated_ns, 1_600_000);
         assert_eq!(inventory.thread_stack_groups[0].frames[0].function, "load");
         let collection = &result.collection;
         assert_eq!((collection.gil_samples, collection.thread_samples), (4, 1));
@@ -566,9 +694,15 @@ mod tests {
         );
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
 
-        let lines = records(&capture, 1, &std::collections::BTreeMap::new());
-        assert_eq!(lines.len(), 5);
-        assert_eq!(lines[0].frames[0].function, "step");
-        assert_eq!(lines[0].frames[1].function, "main");
+        let mut text = Vec::new();
+        let written =
+            write_records(&capture, 1, &std::collections::BTreeMap::new(), &mut text).unwrap();
+        assert_eq!(written, 5);
+        let lines = String::from_utf8(text).unwrap();
+        let first: xprobe_protocol::PythonSampleRecord =
+            serde_json::from_str(lines.lines().next().unwrap()).unwrap();
+        assert_eq!(lines.lines().count(), 5);
+        assert_eq!(first.frames[0].function, "step");
+        assert_eq!(first.frames[1].function, "main");
     }
 }
