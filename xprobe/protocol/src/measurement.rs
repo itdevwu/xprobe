@@ -325,6 +325,9 @@ pub struct AggregateInventoryResult {
     pub status: SessionStatus,
     pub inventory: AggregateInventory,
     pub collection: AggregateCollectionSummary,
+    /// An aggregate that returns has every activity counted; issues are
+    /// limits on reading the groups.
+    pub quality: ResultQuality,
     #[serde(default)]
     pub warnings: Vec<Warning>,
 }

@@ -226,6 +226,7 @@ fn aggregate_inventory_contract_round_trips() {
             "occupied_slots": 1,
             "table_utilization": 0.000_244_140_625
         },
+        "quality": {"verdict": "good", "issues": []},
         "warnings": []
     }));
 }
