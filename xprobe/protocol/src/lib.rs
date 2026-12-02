@@ -30,7 +30,7 @@ pub use cpu_sampling::{
     CpuSamplingRequirements, CpuSamplingSpec, CpuSamplingValidationResult, CpuStackFrame,
     CpuStackGroup, CpuStackRecord, CpuSymbolizationSummary, PythonSymbolizationStatus,
 };
-pub use discover::{CudaProcessCandidate, DiscoveryResult};
+pub use discover::{CudaProcessCandidate, DiscoveryResult, ProcfsCudaHint};
 pub use error::{ErrorCode, ErrorResponse, XprobeError};
 pub use event::{
     ActivityBoundary, ArgumentValue, CUDA_LAUNCH_APIS, CUDA_RECORD_NAME_MAX_BYTES, ClockDomain,

@@ -54,7 +54,7 @@ Asks NVML for active CUDA compute processes under the process tree rooted at `--
 NVML lists processes from every container that shares a GPU:
 
 - PIDs this PID namespace cannot see, or that exited during inspection, are reported in `nvml_pids` with `NVML_PROCESS_UNAVAILABLE` instead of failing the command.
-- When none are visible, `NVML_PID_NAMESPACE_MISMATCH` notes that NVML returned host PIDs. Inside a container, locate CUDA processes via `ps` or `/proc/*/maps` (`libcuda`) / `/proc/*/fd` (`/dev/nvidia*`), then pass the namespace-local PID to `validate` and `measure` directly.
+- When none are visible, `NVML_PID_NAMESPACE_MISMATCH` notes that NVML returned host PIDs, and `procfs_hints` lists the processes at or below the root that map `libcuda` (`libcuda_mapped`) or hold `/dev/nvidia*` files open (`nvidia_device_fds`). Each loaded CUDA or opened a device, which does not show a CUDA context; pass the namespace-local PID to `validate` and `measure`.
 - A failed NVML query or a missing root PID is an error.
 
 ## Selectors

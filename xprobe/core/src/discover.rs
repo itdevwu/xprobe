@@ -1,12 +1,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    fmt, io,
+    fmt, fs, io,
+    path::Path,
     process::Command,
 };
 
 use xprobe_protocol::{
-    CudaProcessCandidate, DiscoveryResult, ErrorCode, ProcessReport, SchemaVersion, Warning,
+    CudaProcessCandidate, DiscoveryResult, ErrorCode, ProcessReport, ProcfsCudaHint, SchemaVersion,
+    Warning,
 };
 
 use crate::inspect::{self, InspectError};
@@ -18,6 +20,7 @@ pub enum DiscoverError {
     NvmlCommand(io::Error),
     NvmlFailed { status: Option<i32>, stderr: String },
     InvalidNvmlOutput(String),
+    Procfs(String),
 }
 
 impl DiscoverError {
@@ -27,7 +30,7 @@ impl DiscoverError {
             Self::Inspect(error) => error.code(),
             Self::InvalidLimit => ErrorCode::SessionLimitExceeded,
             Self::NvmlCommand(_) | Self::NvmlFailed { .. } => ErrorCode::CuptiNotAvailable,
-            Self::InvalidNvmlOutput(_) => ErrorCode::Internal,
+            Self::InvalidNvmlOutput(_) | Self::Procfs(_) => ErrorCode::Internal,
         }
     }
 
@@ -36,7 +39,7 @@ impl DiscoverError {
         match self {
             Self::Inspect(error) => error.recoverable(),
             Self::InvalidLimit | Self::NvmlCommand(_) | Self::NvmlFailed { .. } => true,
-            Self::InvalidNvmlOutput(_) => false,
+            Self::InvalidNvmlOutput(_) | Self::Procfs(_) => false,
         }
     }
 }
@@ -51,6 +54,7 @@ impl fmt::Display for DiscoverError {
                 formatter,
                 "nvidia-smi compute-process query failed with status {status:?}: {stderr}"
             ),
+            Self::Procfs(error) => write!(formatter, "failed to list /proc: {error}"),
             Self::InvalidNvmlOutput(line) => {
                 write!(
                     formatter,
@@ -66,7 +70,10 @@ impl Error for DiscoverError {
         match self {
             Self::Inspect(error) => Some(error),
             Self::NvmlCommand(error) => Some(error),
-            Self::InvalidLimit | Self::NvmlFailed { .. } | Self::InvalidNvmlOutput(_) => None,
+            Self::InvalidLimit
+            | Self::NvmlFailed { .. }
+            | Self::InvalidNvmlOutput(_)
+            | Self::Procfs(_) => None,
         }
     }
 }
@@ -136,6 +143,14 @@ pub fn run(report: &ProcessReport, limit: usize) -> Result<DiscoveryResult, Disc
     candidates.sort_by_key(|candidate| candidate.target.pid);
     let total_candidates = candidates.len();
     candidates.truncate(limit);
+    // NVML names processes by host PID; inside a container procfs is all
+    // this namespace can see.
+    let mut procfs_hints = if candidates.is_empty() && !unavailable.is_empty() {
+        procfs_hints(report.target.pid)?
+    } else {
+        Vec::new()
+    };
+    procfs_hints.truncate(limit);
     inspect::verify_target(&report.target)?;
     Ok(DiscoveryResult {
         schema_version: SchemaVersion::current(),
@@ -145,8 +160,73 @@ pub fn run(report: &ProcessReport, limit: usize) -> Result<DiscoveryResult, Disc
         total_candidates: total_candidates as u64,
         truncated: total_candidates > candidates.len(),
         candidates,
+        procfs_hints,
         warnings: discovery_warnings(&unavailable, total_candidates),
     })
+}
+
+/// Processes at or below `root` that map `libcuda` or hold an NVIDIA device
+/// file, by PID. A process that exits during the scan is skipped.
+fn procfs_hints(root: u32) -> Result<Vec<ProcfsCudaHint>, DiscoverError> {
+    let mut pids = fs::read_dir("/proc")
+        .map_err(|source| DiscoverError::Procfs(source.to_string()))?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .collect::<Vec<_>>();
+    pids.sort_unstable();
+    let mut hints = Vec::new();
+    for pid in pids {
+        if ancestry(pid, root, inspect::read_parent_pid)? != Ancestry::Descendant {
+            continue;
+        }
+        let Some((libcuda_mapped, nvidia_device_fds)) = cuda_evidence(pid) else {
+            continue;
+        };
+        if !libcuda_mapped && nvidia_device_fds.unwrap_or(0) == 0 {
+            continue;
+        }
+        let hint = inspect::run(pid).and_then(|process| {
+            Ok(ProcfsCudaHint {
+                parent_pid: inspect::read_parent_pid(pid)?,
+                target: process.target,
+                executable: process.executable,
+                command_line: process.command_line,
+                libcuda_mapped,
+                nvidia_device_fds,
+            })
+        });
+        match hint {
+            Ok(hint) => hints.push(hint),
+            Err(InspectError::TargetExited { .. } | InspectError::TargetNotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(hints)
+}
+
+/// Whether a `/proc/<pid>/maps` text maps a `libcuda.so`.
+fn maps_libcuda(maps: &str) -> bool {
+    maps.lines().any(|line| {
+        line.split_whitespace()
+            .last()
+            .and_then(|path| Path::new(path).file_name()?.to_str())
+            .is_some_and(|name| name.starts_with("libcuda.so"))
+    })
+}
+
+/// Whether `pid` maps `libcuda.so`, and how many `/dev/nvidia*` files it
+/// holds open (`None` when its fd directory is not readable). `None`
+/// overall when its maps cannot be read, as when it exited.
+fn cuda_evidence(pid: u32) -> Option<(bool, Option<u32>)> {
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    let libcuda_mapped = maps_libcuda(&maps);
+    let fds = fs::read_dir(format!("/proc/{pid}/fd")).ok().map(|entries| {
+        let count = entries
+            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+            .filter(|target| target.starts_with("/dev/nvidia"))
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    });
+    Some((libcuda_mapped, fds))
 }
 
 /// Relationship between an NVML compute PID and the requested root.
@@ -207,9 +287,9 @@ fn discovery_warnings(unavailable: &[u32], candidates: usize) -> Vec<Warning> {
         warnings.push(Warning {
             code: "NVML_PID_NAMESPACE_MISMATCH".to_owned(),
             message: "NVML reports CUDA processes by host PID, and none are visible here; \
-                      inside a container, find the worker with ps or the application's own \
-                      records and pass its namespace-local PID to validate and measure, or \
-                      run discover in the host PID namespace"
+                      procfs_hints lists processes under the root that loaded libcuda or hold \
+                      an NVIDIA device file; pass a namespace-local PID to validate and \
+                      measure, or run discover in the host PID namespace"
                 .to_owned(),
             details: [("nvml_pids".to_owned(), serde_json::json!(unavailable))]
                 .into_iter()
@@ -260,7 +340,60 @@ mod tests {
 
     use crate::inspect::InspectError;
 
-    use super::{Ancestry, DiscoverError, ancestry, parse_compute_processes, unavailable_warning};
+    use super::{
+        Ancestry, DiscoverError, ancestry, maps_libcuda, parse_compute_processes,
+        unavailable_warning,
+    };
+
+    #[test]
+    fn procfs_hints_find_a_descendant_that_maps_libcuda() {
+        let directory =
+            std::env::temp_dir().join(format!("xprobe-discover-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let library = directory.join("libcuda.so.1");
+        std::fs::write(&library, [0_u8; 4096]).unwrap();
+        // A child that maps a file named like the CUDA driver library.
+        let mut child = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import mmap,sys,time\n\
+                 f=open(sys.argv[1],'rb'); m=mmap.mmap(f.fileno(),0,prot=mmap.PROT_READ)\n\
+                 print('ready',flush=True); time.sleep(30)",
+            ])
+            .arg(&library)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.as_mut().unwrap()),
+            &mut ready,
+        )
+        .unwrap();
+        let hints = super::procfs_hints(std::process::id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let hint = hints
+            .unwrap()
+            .into_iter()
+            .find(|hint| hint.target.pid == child.id())
+            .expect("the child maps libcuda");
+        assert!(hint.libcuda_mapped);
+        assert_eq!(hint.parent_pid, std::process::id());
+        assert_eq!(hint.nvidia_device_fds, Some(0));
+    }
+
+    #[test]
+    fn finds_libcuda_by_file_name_only() {
+        assert!(maps_libcuda(
+            "7f00-7f10 r-xp 00000000 08:01 42 /usr/lib/x86_64-linux-gnu/libcuda.so.580.95.05\n"
+        ));
+        assert!(!maps_libcuda(
+            "7f00-7f10 r-xp 00000000 08:01 42 /opt/libcudart.so.12\n\
+             7f10-7f20 r-xp 00000000 08:01 43 /srv/libcuda.so-notes/app\n"
+        ));
+    }
 
     fn tree(edges: &[(u32, u32)]) -> impl Fn(u32) -> Result<u32, InspectError> {
         let parents = edges.iter().copied().collect::<BTreeMap<_, _>>();
