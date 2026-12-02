@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, error::Error, fmt};
+use std::{collections::BTreeMap, error::Error, fmt, path::Path};
 
 use regex::Regex;
 use xprobe_protocol::{
@@ -205,6 +205,9 @@ pub fn run(
         &mut warnings,
     );
     check_cupti_compatibility(report, &requirements, &mut issues);
+    if requirements.agent_activation == AgentActivation::AlreadyLoaded {
+        warnings.extend(loaded_agent(report));
+    }
     check_policy(&start, &end, match_policy, &mut issues, &mut warnings);
     let policy_recommendation = recommend_policy(&start, &end);
     check_selector_breadth(&start, "start", &mut warnings);
@@ -1125,6 +1128,29 @@ fn issue(code: ErrorCode, message: String) -> ValidationIssue {
     ValidationIssue { code, message }
 }
 
+/// What an Agent loaded by an earlier measure leaves in the target.
+fn loaded_agent(report: &ProcessReport) -> Option<Warning> {
+    let mapped = report.loaded_libraries.iter().find(|path| {
+        Path::new(path.strip_suffix(" (deleted)").unwrap_or(path))
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("libxprobe-cupti.so"))
+    })?;
+    let path = mapped.strip_suffix(" (deleted)").unwrap_or(mapped);
+    let mut warning = warning(
+        "CUPTI_AGENT_ALREADY_LOADED",
+        "an earlier measure loaded the CUPTI Agent; it stays mapped until the target exits, with CUPTI callbacks and activity off between captures, and keeps its last capture's record buffers (200 bytes per --max-events record, twice for triggers) until the next capture",
+    );
+    warning
+        .details
+        .insert("agent_path".to_owned(), serde_json::Value::from(path));
+    warning.details.insert(
+        "file_deleted".to_owned(),
+        serde_json::Value::from(mapped.ends_with(" (deleted)")),
+    );
+    Some(warning)
+}
+
 fn warning(code: &str, message: &str) -> Warning {
     Warning {
         code: code.to_owned(),
@@ -1388,6 +1414,9 @@ mod tests {
         report.cuda.xprobe_cupti_loaded = true;
         report.capabilities.cuda_callback = true;
         report.capabilities.cuda_activity = true;
+        report
+            .loaded_libraries
+            .push("/opt/venv/lib/xprobe/cuda12/libxprobe-cupti.so (deleted)".to_owned());
         let result = run(
             &report,
             "cuda:kernel_start:name~test.*",
@@ -1396,6 +1425,16 @@ mod tests {
         )
         .unwrap();
         assert!(result.valid);
+        let loaded = result
+            .warnings
+            .iter()
+            .find(|warning| warning.code == "CUPTI_AGENT_ALREADY_LOADED")
+            .unwrap();
+        assert_eq!(
+            loaded.details["agent_path"],
+            "/opt/venv/lib/xprobe/cuda12/libxprobe-cupti.so"
+        );
+        assert_eq!(loaded.details["file_deleted"], true);
         assert_eq!(
             result.requirements.agent_activation,
             AgentActivation::AlreadyLoaded

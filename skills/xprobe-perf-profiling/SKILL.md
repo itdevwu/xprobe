@@ -34,7 +34,7 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
 
 ## Runtime limits & validity checks
 
-- **CUPTI injection & install path**: live CUDA capture injects `libxprobe-cupti.so` via ptrace, disables callbacks on stop, and leaves the `.so` mapped (never calls `dlclose`). Do not delete or move the xprobe install directory or venv while an injected process is running, or later attaches fail until the target restarts. Check state with `xprobe validate` or `grep libxprobe-cupti /proc/$PID/maps`.
+- **CUPTI injection**: live CUDA capture injects `libxprobe-cupti.so` via ptrace, disables callbacks on stop, and leaves the `.so` mapped with its last capture's buffers (200 bytes per `--max-events` record). Later captures reuse it even if its file was deleted; `validate` reports it as `CUPTI_AGENT_ALREADY_LOADED`.
 - **One CUDA session per PID**: running two CUDA `measure` commands on the same PID fails with `CUPTI_AGENT_BUSY`; combine edges in a graph instead. `--python-sample` can run concurrently with CUDA `measure`.
 - **Containers & NVTX**: run `xprobe` inside the target's PID and mount namespaces. NVTX ranges require `NVTX_INJECTION64_PATH` before the target's first NVTX call.
 - **Duration & sample bounds**: live `measure` requires `--samples` or `--duration-ms`. Inventory modes (`--aggregate`, `--cpu-sample`, `--python-sample`, `--syscall-aggregate`, `--triage`) accept `--duration-ms` only.

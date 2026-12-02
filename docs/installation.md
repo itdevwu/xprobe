@@ -76,7 +76,7 @@ Re-run the new release's installer with the same `--prefix` to upgrade, or unins
 sh install.sh --prefix "$HOME/.local" --uninstall
 ```
 
-Uninstall removes only xprobe-owned files under `bin/xprobe`, `lib/xprobe`, `include/xprobe`, and `share/xprobe`. If a running CUDA process currently has `libxprobe-cupti.so` injected from that prefix, wait until it restarts before deleting the directory so later attaches keep working.
+Uninstall removes only xprobe-owned files under `bin/xprobe`, `lib/xprobe`, `include/xprobe`, and `share/xprobe`. A running CUDA process that has `libxprobe-cupti.so` injected from that prefix keeps its mapped copy, and later measures reuse it.
 
 ## AI Agent Skill
 

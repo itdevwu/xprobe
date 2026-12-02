@@ -163,6 +163,44 @@ run_aggregate_limit "$1/aggregate-limit"
 run_busy_pair "$1"
 run_api_measure "$1/after-busy"
 
+# A target keeps working after the Agent file it loaded is deleted, as when a
+# temporary environment is removed.
+run_deleted_agent() {
+  local dir="${build_dir}/deleted"
+  mkdir -p "${dir}"
+  rm -f "${dir}"/ready "${dir}"/go "${dir}"/stop
+  # Copy the Agent the first target loaded, built here or picked by xprobe.
+  local source
+  source=$(awk '$NF ~ /libxprobe-cupti\.so$/ {print $NF; exit}' "/proc/${target_pid}/maps")
+  cp "${source}" "${dir}/libxprobe-cupti.so"
+  "${fixture}" "${dir}/ready" "${dir}/go" "${dir}/stop" &
+  local pid=$!
+  for _ in $(seq 1 500); do
+    [[ -e "${dir}/ready" ]] && break
+    sleep 0.01
+  done
+  touch "${dir}/go"
+  for name in before after; do
+    "${xprobe_bin}" measure \
+      --pid "${pid}" \
+      --agent "${dir}/libxprobe-cupti.so" \
+      --from 'cuda:runtime_api:cudaLaunchKernel:entry' \
+      --to 'cuda:runtime_api:cudaLaunchKernel:exit' \
+      --match exact \
+      --samples 3 \
+      --max-events 32 \
+      --timeout-ms 10000 \
+      --json --non-interactive --no-color \
+      >"$1/deleted-${name}.json" 2>"$1/deleted-${name}.stderr" || true
+    rm -f "${dir}/libxprobe-cupti.so"
+  done
+  grep -q 'libxprobe-cupti.so (deleted)' "/proc/${pid}/maps" \
+    || { echo "the deleted Agent is not mapped" >&2; kill "${pid}"; return 1; }
+  touch "${dir}/stop"
+  wait "${pid}"
+}
+run_deleted_agent "$1"
+
 if [[ ${auto_agent} == 1 ]]; then
   mapped_agents=$(awk '$0 ~ /lib\/xprobe\/cuda(12|13)\/libxprobe-cupti.so/ {print $NF}' "/proc/${target_pid}/maps" | sort -u | wc -l)
 else

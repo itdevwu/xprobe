@@ -109,6 +109,10 @@ def main() -> None:
         busy = json.loads((output / "busy.json").read_text())
         assert busy["ok"] is False
         assert busy["error"]["code"] == "CUPTI_AGENT_BUSY"
+        for name in ("deleted-before", "deleted-after"):
+            deleted = json.loads((output / f"{name}.json").read_text())
+            assert deleted["ok"] is True, deleted
+            assert deleted["measurement"]["samples"]["matched"] == 3, deleted
         after_busy = json.loads((output / "after-busy.json").read_text())
         assert after_busy["ok"] is True
         assert after_busy["measurement"]["samples"]["matched"] == 3
