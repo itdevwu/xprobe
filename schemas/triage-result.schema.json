@@ -27,8 +27,14 @@
         "$ref": "#/$defs/CudaDevice"
       }
     },
+    "elapsed_ms": {
+      "description": "The whole command, including attach, setup, and analysis.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
     "findings": {
-      "description": "Ranked by estimated window share; findings without an estimate last.",
+      "description": "Rule-based leads ranked by estimated window share, findings without an\nestimate last. Check each against the inventories before acting on it.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/TriageFinding"
@@ -107,6 +113,7 @@
       }
     },
     "window_ms": {
+      "description": "The window thread and cgroup counters span: `--duration-ms`. Each\nsource in `sources` runs a window of the same length after its own\nsetup, alongside.",
       "type": "integer",
       "format": "uint64",
       "minimum": 0
@@ -120,6 +127,7 @@
     "status",
     "target",
     "window_ms",
+    "elapsed_ms",
     "findings",
     "threads",
     "cpu_hotspots",

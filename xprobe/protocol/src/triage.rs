@@ -94,8 +94,14 @@ pub struct TriageResult {
     pub session_id: String,
     pub status: crate::SessionStatus,
     pub target: crate::TargetIdentity,
+    /// The window thread and cgroup counters span: `--duration-ms`. Each
+    /// source in `sources` runs a window of the same length after its own
+    /// setup, alongside.
     pub window_ms: u64,
-    /// Ranked by estimated window share; findings without an estimate last.
+    /// The whole command, including attach, setup, and analysis.
+    pub elapsed_ms: u64,
+    /// Rule-based leads ranked by estimated window share, findings without an
+    /// estimate last. Check each against the inventories before acting on it.
     pub findings: Vec<TriageFinding>,
     pub threads: ThreadTimeBreakdown,
     pub cgroup: Option<CgroupCpuThrottling>,

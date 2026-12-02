@@ -129,14 +129,32 @@ fn triage(request: &TriageRequest) -> Result<TriageResult, CommandFailure> {
             .map_err(|error| inspect_failure(&error))?,
         None => None,
     };
-    let cgroup_before = match &cgroup {
-        Some(cgroup) => Some(cgroup.counters().map_err(|error| inspect_failure(&error))?),
-        None => None,
-    };
-    let threads_before =
-        thread_time::snapshot(request.pid).map_err(|error| inspect_failure(&error))?;
     let started = Instant::now();
     let window = Duration::from_millis(request.duration_ms);
+    // Thread and cgroup counters span exactly the window; the other sources
+    // each run it after their own setup, alongside.
+    let counters = || -> Result<_, CommandFailure> {
+        let cgroup_before = match &cgroup {
+            Some(cgroup) => Some(cgroup.counters().map_err(|error| inspect_failure(&error))?),
+            None => None,
+        };
+        let threads_before =
+            thread_time::snapshot(request.pid).map_err(|error| inspect_failure(&error))?;
+        let opened = Instant::now();
+        thread::sleep(window);
+        let threads_after =
+            thread_time::snapshot(request.pid).map_err(|error| inspect_failure(&error))?;
+        let cgroup_after = match &cgroup {
+            Some(cgroup) => Some(cgroup.counters().map_err(|error| inspect_failure(&error))?),
+            None => None,
+        };
+        Ok((
+            opened.elapsed(),
+            threads_before,
+            threads_after,
+            cgroup_before.zip(cgroup_after),
+        ))
+    };
 
     let python_runtime = python_layout::locate(&report);
     let python_artifact = artifacts.join("python-samples.jsonl");
@@ -149,7 +167,8 @@ fn triage(request: &TriageRequest) -> Result<TriageResult, CommandFailure> {
         threads_hz: None,
         events_out: Some(&python_artifact),
     };
-    let (cpu, syscalls, gpu_activity, gpu_rounds, python) = thread::scope(|scope| {
+    let (counted, cpu, syscalls, gpu_activity, gpu_rounds, python) = thread::scope(|scope| {
+        let counted = scope.spawn(counters);
         let cpu = scope.spawn(|| {
             cpu_inventory(
                 &cpu_spec(&report, request),
@@ -168,6 +187,7 @@ fn triage(request: &TriageRequest) -> Result<TriageResult, CommandFailure> {
             .is_ok()
             .then(|| scope.spawn(|| python_sample(&python_request)));
         (
+            counted.join(),
             cpu.join(),
             syscalls.join(),
             gpu_activity.map(thread::ScopedJoinHandle::join),
@@ -176,12 +196,6 @@ fn triage(request: &TriageRequest) -> Result<TriageResult, CommandFailure> {
         )
     });
     let elapsed = started.elapsed();
-    let threads_after =
-        thread_time::snapshot(request.pid).map_err(|error| inspect_failure(&error))?;
-    let cgroup_after = match &cgroup {
-        Some(cgroup) => Some(cgroup.counters().map_err(|error| inspect_failure(&error))?),
-        None => None,
-    };
     inspect::verify_target(&target).map_err(|error| inspect_failure(&error))?;
 
     let panicked = |source: &str| {
@@ -191,6 +205,8 @@ fn triage(request: &TriageRequest) -> Result<TriageResult, CommandFailure> {
             false,
         )
     };
+    let (counted_window, threads_before, threads_after, cgroup_counters) =
+        counted.map_err(|_| panicked("thread time"))??;
     let cpu = classify(cpu.map_err(|_| panicked("CPU sampling"))?)?;
     let syscalls = classify(syscalls.map_err(|_| panicked("syscall aggregate"))?)?;
     let gpu_activity = match gpu_activity {
@@ -207,11 +223,11 @@ fn triage(request: &TriageRequest) -> Result<TriageResult, CommandFailure> {
         (None, Ok(_)) => unreachable!("a located CPython runtime is sampled"),
     };
 
-    let window_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    let window_ns = u64::try_from(counted_window.as_nanos()).unwrap_or(u64::MAX);
     let threads = thread_time::breakdown(&threads_before, &threads_after, window_ns, TOP);
     let cgroup_throttling = cgroup
         .as_ref()
-        .zip(cgroup_before.zip(cgroup_after))
+        .zip(cgroup_counters)
         .map(|(cgroup, (before, after))| cgroup_cpu::throttling(cgroup, quota, before, after));
 
     let mut sources = vec![
@@ -383,7 +399,8 @@ fn triage(request: &TriageRequest) -> Result<TriageResult, CommandFailure> {
         session_id: format!("xp_triage_{}", std::process::id()),
         status: SessionStatus::Completed,
         target,
-        window_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        window_ms: u64::try_from(counted_window.as_millis()).unwrap_or(u64::MAX),
+        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         findings: found,
         threads,
         cgroup: cgroup_throttling,
