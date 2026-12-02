@@ -203,6 +203,15 @@ fn procfs_hints(root: u32) -> Result<Vec<ProcfsCudaHint>, DiscoverError> {
     Ok(hints)
 }
 
+/// Whether an open file is an NVIDIA device: `/dev/nvidia0`,
+/// `/dev/nvidiactl`, `/dev/nvidia-uvm`, and the like. The prefix is a name
+/// prefix, not a path component.
+fn nvidia_device(target: &Path) -> bool {
+    target
+        .to_str()
+        .is_some_and(|path| path.starts_with("/dev/nvidia"))
+}
+
 /// Whether a `/proc/<pid>/maps` text maps a `libcuda.so`.
 fn maps_libcuda(maps: &str) -> bool {
     maps.lines().any(|line| {
@@ -222,7 +231,7 @@ fn cuda_evidence(pid: u32) -> Option<(bool, Option<u32>)> {
     let fds = fs::read_dir(format!("/proc/{pid}/fd")).ok().map(|entries| {
         let count = entries
             .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
-            .filter(|target| target.starts_with("/dev/nvidia"))
+            .filter(|target| nvidia_device(target))
             .count();
         u32::try_from(count).unwrap_or(u32::MAX)
     });
@@ -341,9 +350,23 @@ mod tests {
     use crate::inspect::InspectError;
 
     use super::{
-        Ancestry, DiscoverError, ancestry, maps_libcuda, parse_compute_processes,
+        Ancestry, DiscoverError, ancestry, maps_libcuda, nvidia_device, parse_compute_processes,
         unavailable_warning,
     };
+
+    #[test]
+    fn nvidia_devices_match_by_name_prefix() {
+        for device in [
+            "/dev/nvidia0",
+            "/dev/nvidiactl",
+            "/dev/nvidia-uvm",
+            "/dev/nvidia-caps/nvidia-cap1",
+        ] {
+            assert!(nvidia_device(std::path::Path::new(device)), "{device}");
+        }
+        assert!(!nvidia_device(std::path::Path::new("/dev/null")));
+        assert!(!nvidia_device(std::path::Path::new("/tmp/dev/nvidia0")));
+    }
 
     #[test]
     fn procfs_hints_find_a_descendant_that_maps_libcuda() {
