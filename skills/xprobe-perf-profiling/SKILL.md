@@ -5,7 +5,7 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
 
 # Profile Linux & ML workloads with xprobe
 
-`xprobe` profiles live Linux CPU, Python, syscall, and CUDA processes (or re-analyzes saved traces). When stdout is piped, every command writes one JSON document to stdout alongside raw JSONL artifacts. Run `xprobe <command> --help` for full flags.
+`xprobe` profiles live Linux CPU, Python, syscall, and CUDA processes (or re-analyzes saved traces). If `xprobe` is not installed yet, install it with `pip install xprobe` (Linux x86_64, glibc ≥ 2.34). When stdout is piped, every command writes one JSON document to stdout alongside raw JSONL artifacts. Run `xprobe <command> --help` for full flags.
 
 ## Pick a mode
 
@@ -13,7 +13,7 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
 | --- | --- | --- |
 | Check host/container permissions | `xprobe doctor` | Read-only; run first when eBPF, perf, ptrace, or CUPTI access is unknown |
 | List CUDA PIDs under a root | `xprobe discover --pid "$ROOT"` | Uses NVML; inside containers (`NVML_PID_NAMESPACE_MISMATCH`) see `procfs_hints`: processes that loaded `libcuda` or opened `/dev/nvidia*` |
-| Check selectors or injection state | `xprobe validate --pid "$PID" --from A --to B --match exact` | Read-only; reports `requirements.agent_activation` (`already_loaded` vs `injection_required`) |
+| Check selectors or CUPTI Agent status | `xprobe validate --pid "$PID" --from A --to B --match exact` | Read-only; reports `requirements.agent_activation` (`already_loaded` vs `injection_required`) |
 | Python stacks, GIL & native waits | `xprobe measure --pid "$PID" --python-sample --duration-ms 2000` | CPython 3.9–3.14; ptrace only (no eBPF/perf/injection); sweeps of every thread slow down on processes with many threads |
 | Native CPU callchain hotspots | `xprobe measure --pid "$PID" --cpu-sample --duration-ms 2000 --events-out cpu.jsonl` | Needs perf events; 999 Hz; every sample timestamped in the JSONL |
 | Syscall count & duration totals | `xprobe measure --pid "$PID" --syscall-aggregate --duration-ms 2000` | Needs eBPF |
@@ -29,16 +29,16 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
 ## Analyze outputs & build scripts
 
 - **Standard GPU analysis**: run `scripts/analyze_trace.py trace.jsonl` for per-GPU busy/idle/compute/comm budgets, top idle and stream gaps, vertical slices (`--slice-gap`, `--slice-outlier`, `--around`, `--python-samples`, `--cpu-samples`), and multi-rank comparison (`scripts/analyze_trace.py rank0.jsonl rank1.jsonl ...`).
-- **One-off scripts & RSI loops**: read [data-format.md](references/data-format.md) for stdout keys, artifact paths, JSONL shapes, `analyze_trace.py` output fields, Python time-conversion formulas, API-to-Python-caller joins, cross-process alignment, and quality codes.
+- **One-off scripts & RSI loops**: read [data-format.md](references/data-format.md) for stdout keys, artifact paths, JSONL shapes, CPU/Python sample formats, `analyze_trace.py` output fields, API-to-Python-caller joins, cross-process alignment, and quality codes.
 - **Selectors, policies, tuning & graphs**: read [selectors.md](references/selectors.md) and `examples/` (`request-path-graph.json`, `kernel-duration.json`).
 
 ## Runtime limits & validity checks
 
-- **CUPTI injection**: live CUDA capture injects `libxprobe-cupti.so` via ptrace, disables callbacks on stop, and leaves the `.so` mapped with its last capture's buffers (200 bytes per `--max-events` record). Later captures reuse it even if its file was deleted; `validate` reports it as `CUPTI_AGENT_ALREADY_LOADED`.
+- **Scope & CUDA collector**: profile only the user-specified target PID; never alter system services, kernel settings, or host permissions (report `xprobe doctor` output instead). Check `xprobe validate` first (`requirements.agent_activation`); live CUDA `measure` loads `libxprobe-cupti.so` into the target process, disables CUPTI callbacks on stop, and leaves the mapped library and its last capture's buffers (200 bytes per `--max-events` record) ready for reuse (`CUPTI_AGENT_ALREADY_LOADED`), even if its file on disk was removed.
 - **One CUDA session per PID**: running two CUDA `measure` commands on the same PID fails with `CUPTI_AGENT_BUSY`; combine edges in a graph instead. `--python-sample` can run concurrently with CUDA `measure`.
-- **Containers & NVTX**: run `xprobe` inside the target's PID and mount namespaces. NVTX ranges require `NVTX_INJECTION64_PATH` before the target's first NVTX call.
+- **Containers & NVTX**: run `xprobe` in the target's PID and mount namespaces. NVTX ranges are available only when the target was launched with `NVTX_INJECTION64_PATH`.
 - **Duration & sample bounds**: live `measure` requires `--samples` or `--duration-ms`. Inventory modes (`--aggregate`, `--cpu-sample`, `--python-sample`, `--syscall-aggregate`, `--triage`) accept `--duration-ms` only.
-- **Cross-process & clocks**: run concurrent `measure --pid` captures across processes or ranks. On one host, `host_monotonic`, `cupti_normalized_to_host_monotonic`, and `--python-sample` share `CLOCK_MONOTONIC`. Never mix PIDs in `measure --input` or subtract raw `cupti` timestamps from host timestamps.
+- **Cross-process & clocks**: run concurrent `measure --pid` captures across processes or ranks. On one host, `host_monotonic`, `cupti_normalized_to_host_monotonic`, `--python-sample`, and `--cpu-sample` share `CLOCK_MONOTONIC`. Never mix PIDs in `measure --input` or subtract raw `cupti` timestamps from host timestamps.
 - **Check completeness before trusting numbers**: `status == "completed"` can still hide truncation or drops. Verify:
   - `warnings` is empty (or explicitly understood)
   - `--cpu-sample`: `collection.lost_samples == 0` and `collection.completeness == "complete"`
