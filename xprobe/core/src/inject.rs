@@ -207,42 +207,42 @@ pub fn activate(
         remote.copy_c_string(malloc, socket_path.as_os_str().as_encoded_bytes())?;
     let mut allocations = vec![socket_address];
 
-    // A loaded Agent is found by the name it was loaded under, so its file
-    // may have been deleted since; a new one is loaded from `agent_path`.
-    let (open_path, flags, injected) = if report.cuda.xprobe_cupti_loaded {
-        (loaded_agent_path(report)?, RTLD_NOW | RTLD_NOLOAD, false)
-    } else {
-        let agent_path = fs::canonicalize(agent_path)
-            .map_err(|_| InjectError::InvalidAgent(agent_path.to_owned()))?;
-        if !agent_path.is_file() {
-            return Err(InjectError::InvalidAgent(agent_path));
-        }
-        (agent_path, RTLD_NOW | RTLD_LOCAL, true)
-    };
-    let dlopen = resolve_runtime_symbol(report, "dlopen")?;
-    let dlsym = resolve_runtime_symbol(report, "dlsym")?;
-    let path_address = remote.copy_c_string(malloc, open_path.as_os_str().as_encoded_bytes())?;
-    allocations.push(path_address);
-    let handle = remote.call(dlopen, &[path_address, flags])?;
-    if handle == 0 {
-        return Err(if injected {
-            InjectError::RemoteCallFailed {
-                function: "dlopen",
-                result: handle,
+    let (start_address, injected) = match loaded_agent(report)? {
+        // The mapped file is still there: read the start function from it.
+        Some((path, false)) => (
+            resolve::run(
+                report,
+                &format!("uprobe:{}:{AGENT_START_SYMBOL}:entry", path.display()),
+            )
+            .map_err(InjectError::Resolve)?
+            .runtime_address,
+            false,
+        ),
+        // The file was deleted: ask the target's loader for the Agent by the
+        // name it was loaded under.
+        Some((path, true)) => (
+            remote_start_address(report, &mut remote, malloc, &mut allocations, &path, true)?,
+            false,
+        ),
+        None => {
+            let agent_path = fs::canonicalize(agent_path)
+                .map_err(|_| InjectError::InvalidAgent(agent_path.to_owned()))?;
+            if !agent_path.is_file() {
+                return Err(InjectError::InvalidAgent(agent_path));
             }
-        } else {
-            InjectError::LoadedAgentUnreachable(open_path)
-        });
-    }
-    let symbol_address = remote.copy_c_string(malloc, AGENT_START_SYMBOL.as_bytes())?;
-    allocations.push(symbol_address);
-    let start_address = remote.call(dlsym, &[handle, symbol_address])?;
-    if start_address == 0 {
-        return Err(InjectError::RemoteCallFailed {
-            function: "dlsym",
-            result: start_address,
-        });
-    }
+            (
+                remote_start_address(
+                    report,
+                    &mut remote,
+                    malloc,
+                    &mut allocations,
+                    &agent_path,
+                    false,
+                )?,
+                true,
+            )
+        }
+    };
 
     let status = remote.call(start_address, &[socket_address, record_capacity])?;
     for address in allocations {
@@ -263,6 +263,49 @@ pub fn activate(
         socket_path: socket_path.to_owned(),
         injected,
     })
+}
+
+/// Load the Agent at `path` in the target with `dlopen` (or, when `loaded`,
+/// find the already loaded one with `RTLD_NOLOAD`) and return its start
+/// function from `dlsym`.
+fn remote_start_address(
+    report: &ProcessReport,
+    remote: &mut RemoteProcess,
+    malloc: u64,
+    allocations: &mut Vec<u64>,
+    path: &Path,
+    loaded: bool,
+) -> Result<u64, InjectError> {
+    let dlopen = resolve_runtime_symbol(report, "dlopen")?;
+    let dlsym = resolve_runtime_symbol(report, "dlsym")?;
+    let path_address = remote.copy_c_string(malloc, path.as_os_str().as_encoded_bytes())?;
+    allocations.push(path_address);
+    let flags = if loaded {
+        RTLD_NOW | RTLD_NOLOAD
+    } else {
+        RTLD_NOW | RTLD_LOCAL
+    };
+    let handle = remote.call(dlopen, &[path_address, flags])?;
+    if handle == 0 {
+        return Err(if loaded {
+            InjectError::LoadedAgentUnreachable(path.to_owned())
+        } else {
+            InjectError::RemoteCallFailed {
+                function: "dlopen",
+                result: handle,
+            }
+        });
+    }
+    let symbol_address = remote.copy_c_string(malloc, AGENT_START_SYMBOL.as_bytes())?;
+    allocations.push(symbol_address);
+    let start_address = remote.call(dlsym, &[handle, symbol_address])?;
+    if start_address == 0 {
+        return Err(InjectError::RemoteCallFailed {
+            function: "dlsym",
+            result: start_address,
+        });
+    }
+    Ok(start_address)
 }
 
 fn verify_mount_namespace(report: &ProcessReport) -> Result<(), InjectError> {
@@ -296,19 +339,26 @@ fn resolve_runtime_symbol(
 }
 
 /// The path the target loaded the Agent from, as its maps name it without a
-/// ` (deleted)` suffix.
-fn loaded_agent_path(report: &ProcessReport) -> Result<PathBuf, InjectError> {
+/// ` (deleted)` suffix, and whether the file was deleted. `None` when the
+/// target has not loaded the Agent.
+fn loaded_agent(report: &ProcessReport) -> Result<Option<(PathBuf, bool)>, InjectError> {
+    if !report.cuda.xprobe_cupti_loaded {
+        return Ok(None);
+    }
     report
         .loaded_libraries
         .iter()
-        .map(|path| path.strip_suffix(" (deleted)").unwrap_or(path))
-        .find(|path| {
+        .map(|path| match path.strip_suffix(" (deleted)") {
+            Some(path) => (path, true),
+            None => (path.as_str(), false),
+        })
+        .find(|(path, _)| {
             Path::new(path)
                 .file_name()
                 .and_then(|value| value.to_str())
                 .is_some_and(|name| name.starts_with("libxprobe-cupti.so"))
         })
-        .map(PathBuf::from)
+        .map(|(path, deleted)| Some((PathBuf::from(path), deleted)))
         .ok_or(InjectError::MissingRuntimeSymbol(AGENT_START_SYMBOL))
 }
 
