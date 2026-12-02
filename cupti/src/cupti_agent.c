@@ -1505,6 +1505,8 @@ static void enqueue_memcpy_record(const struct xprobe_memcpy_activity *memcpy_re
     record.runtime_correlation_id = memcpy_record->runtime_correlation_id;
     set_transfer_bytes(&record, memcpy_record->bytes);
     record.grid_z = memcpy_record->copy_kind;
+    record.block_x = memcpy_record->src_kind;
+    record.block_y = memcpy_record->dst_kind;
     enqueue_record(&record);
 }
 
@@ -1942,9 +1944,9 @@ static void initialize_output_header(struct xprobe_cupti_output_header *header,
     if (device_count != 0U) {
         header->feature_flags |= XPROBE_CUPTI_FEATURE_DEVICE_TABLE;
     }
+    header->feature_flags |= XPROBE_CUPTI_FEATURE_MEMORY_KINDS;
     if (capture_mode == XPROBE_CUPTI_CAPTURE_AGGREGATE) {
-        header->feature_flags |= XPROBE_CUPTI_FEATURE_AGGREGATE_RECORDS |
-                                XPROBE_CUPTI_FEATURE_MEMORY_KINDS;
+        header->feature_flags |= XPROBE_CUPTI_FEATURE_AGGREGATE_RECORDS;
     } else if (activity_timestamps_are_host_monotonic(checked, checked_count) != 0) {
         header->feature_flags |= XPROBE_CUPTI_FEATURE_HOST_MONOTONIC_TIMESTAMPS;
     }

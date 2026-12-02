@@ -41,7 +41,7 @@ Online attach cannot retrofit an already initialized NVTX dispatch table. Set `N
 ### Aggregate mode
 
 An aggregate `ARM` allocates a fixed `--max-groups` hash table instead of per-event records:
-- Kernels group by `(name, device_id)`; memcpy by `(direction, src_memory, dst_memory, device_id)`; memset by `device_id`.
+- Kernels group by `(name, device_id)`; memcpy by `(direction, src_memory, dst_memory, device_id)`; memset by `device_id`. Exact copy records carry the same source and destination memory kinds (`XPROBE_CUPTI_FEATURE_MEMORY_KINDS`), which the CLI writes as `attributes.src_memory` and `attributes.dst_memory`.
 - Activity callbacks update count, min/max/total duration, and bytes in place.
 - The CLI reads the table once at `STOP`; table saturation fails explicitly instead of silently sampling.
 

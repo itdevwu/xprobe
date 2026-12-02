@@ -39,6 +39,8 @@ def decode_record(raw: bytes) -> dict[str, int | str]:
         "bytes": fields[10] | (fields[11] << 32),
         "copy_kind": fields[12],
         "memset_value": fields[13],
+        "src_memory_kind": fields[13],
+        "dst_memory_kind": fields[14],
         "runtime_correlation_id": fields[16],
         "name": fields[17].split(b"\0", 1)[0].decode("utf-8"),
     }
@@ -72,7 +74,7 @@ def read_capture(path: pathlib.Path) -> tuple[dict[str, int], list[dict[str, int
     assert header["record_size"] == RECORD.size
     # Transfer records (2) and the device table (128) are always present;
     # host-monotonic time (1) and peer copies (32) depend on the capture.
-    assert header["feature_flags"] & ~(1 | 32) == 2 | 128, header
+    assert header["feature_flags"] & ~(1 | 32) == 2 | 16 | 128, header
     count, entry_size = struct.unpack_from("<2I", data, HEADER.size)
     assert entry_size == 48 and 0 < count <= 64, (count, entry_size)
     header["device_uuids"] = [
@@ -382,8 +384,20 @@ def main() -> None:
         for record in records
         if record["kind"] in {7, 8}
     )
+    # The fixture copies between pageable std::vector buffers and the device.
+    assert collections.Counter(
+        (record["copy_kind"], record["src_memory_kind"], record["dst_memory_kind"])
+        for record in records
+        if record["kind"] in {5, 6}
+    ) == {(1, 1, 3): 4, (2, 3, 1): 2}
 
     assert len(events) == len(records)
+    copies = [event for event in events if event["event_type"].startswith("gpu_memcpy")]
+    assert copies and all(
+        {event["attributes"]["src_memory"], event["attributes"]["dst_memory"]}
+        == {"pageable", "device"}
+        for event in copies
+    )
     assert {event["event_type"] for event in events} == EXPECTED_EVENT_TYPES
     assert all(event["session_id"] == "xp_cupti_live" for event in events)
     assert [event["sequence"] for event in events] == list(range(len(events)))

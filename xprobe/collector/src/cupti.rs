@@ -50,7 +50,9 @@ const DEVICE_ENTRY_SIZE: usize = 48;
 const DEVICE_MIG: u32 = 1;
 /// `callback_domain` of an activity start whose time CUPTI did not report.
 const START_UNKNOWN: u32 = 1;
-use xprobe_protocol::{START_UNKNOWN_ATTRIBUTE, start_unknown};
+use xprobe_protocol::{
+    DST_MEMORY_ATTRIBUTE, SRC_MEMORY_ATTRIBUTE, START_UNKNOWN_ATTRIBUTE, start_unknown,
+};
 
 /// Give each activity that was running at STOP with an unknown start the
 /// latest end on its stream in `events` or `earlier`, the earliest it can
@@ -323,6 +325,10 @@ pub enum CuptiDecodeError {
         index: usize,
         message: &'static str,
     },
+    InvalidMemcpyRecord {
+        index: usize,
+        message: &'static str,
+    },
     InvalidCaptureState(u32),
     InvalidStopReason(u32),
     InvalidCounters {
@@ -394,6 +400,12 @@ impl fmt::Display for CuptiDecodeError {
             }
             Self::InvalidNvtxRecord { index, message } => {
                 write!(formatter, "CUPTI NVTX record {index} is invalid: {message}")
+            }
+            Self::InvalidMemcpyRecord { index, message } => {
+                write!(
+                    formatter,
+                    "CUPTI memcpy record {index} is invalid: {message}"
+                )
             }
             Self::InvalidAggregateRecord { index, message } => {
                 write!(
@@ -1062,6 +1074,9 @@ fn decode_record(
     if matches!(kind, 7 | 8) {
         attributes.insert("memset_value".to_owned(), Value::from(read_u32(record, 56)));
     }
+    if matches!(kind, 5 | 6) && feature_flags & FEATURE_MEMORY_KINDS != 0 {
+        insert_memory_kinds(&mut attributes, record, index)?;
+    }
     // An activity still running at STOP whose start CUPTI did not report;
     // `place_unknown_starts` gives it a conservative time.
     let start_unknown = unknown_start;
@@ -1108,6 +1123,25 @@ fn decode_record(
         nvtx,
         attributes,
     })
+}
+
+/// A copy's source and destination memory, from its record's block fields.
+fn insert_memory_kinds(
+    attributes: &mut BTreeMap<String, Value>,
+    record: &[u8],
+    index: usize,
+) -> Result<(), CuptiDecodeError> {
+    for (attribute, offset) in [(SRC_MEMORY_ATTRIBUTE, 56), (DST_MEMORY_ATTRIBUTE, 60)] {
+        let memory = decode_memory_kind(read_u32(record, offset)).map_err(|()| {
+            CuptiDecodeError::InvalidMemcpyRecord {
+                index,
+                message: "memory kind is unsupported",
+            }
+        })?;
+        let value = serde_json::to_value(memory).expect("a memory kind serializes");
+        attributes.insert(attribute.to_owned(), value);
+    }
+    Ok(())
 }
 
 fn decode_record_kind(
@@ -1543,6 +1577,23 @@ mod tests {
         assert_eq!(memcpy_payload.memcpy_kind, Some(MemcpyKind::HostToDevice));
         assert_eq!(memcpy_payload.start_ns, Some(10_500));
         assert_eq!(memcpy_payload.grid, None);
+        assert!(!memcpy_event.attributes.contains_key("src_memory"));
+
+        // With memory kinds, a pageable-to-device copy names both sides.
+        let mut kinds = transfer_capture(&[transfer_record(5, 10_500, 43, bytes, 1)]);
+        let flags =
+            u32::from_le_bytes(kinds[20..24].try_into().unwrap()) | super::FEATURE_MEMORY_KINDS;
+        kinds[20..24].copy_from_slice(&flags.to_le_bytes());
+        kinds[HEADER_SIZE + 56..HEADER_SIZE + 60].copy_from_slice(&1_u32.to_le_bytes());
+        kinds[HEADER_SIZE + 60..HEADER_SIZE + 64].copy_from_slice(&3_u32.to_le_bytes());
+        let attributes = &decode_capture(&kinds, "xp_test").unwrap().events[0].attributes;
+        assert_eq!(attributes["src_memory"], "pageable");
+        assert_eq!(attributes["dst_memory"], "device");
+        kinds[HEADER_SIZE + 56..HEADER_SIZE + 60].copy_from_slice(&99_u32.to_le_bytes());
+        assert!(matches!(
+            decode_capture(&kinds, "xp_test"),
+            Err(CuptiDecodeError::InvalidMemcpyRecord { .. })
+        ));
 
         let memset_event = &decoded.events[1];
         assert_eq!(memset_event.event_type, EventType::GpuMemsetEnd);
