@@ -238,11 +238,15 @@ pub(crate) const fn schema_version(version: SchemaVersion) -> &'static str {
 
 pub(crate) fn print_triage_result(result: &TriageResult) {
     println!(
-        "Triage of PID {} over {} ms",
-        result.target.pid, result.window_ms
+        "Triage of PID {}: {} ms window, {} ms in total",
+        result.target.pid, result.window_ms, result.elapsed_ms
     );
     if result.findings.is_empty() {
-        println!("No finding crossed its threshold.");
+        println!("No rule matched.");
+    } else {
+        println!(
+            "Rule-based leads; check each against the data below and the per-source artifacts before acting on it."
+        );
     }
     for finding in &result.findings {
         let impact = finding.impact_share.map_or_else(

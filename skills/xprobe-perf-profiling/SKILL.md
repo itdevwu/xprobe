@@ -24,7 +24,7 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
 | Up to 8 edges in one capture | `xprobe measure --spec graph.json` | Shares one capture and 8 CUPTI filters |
 | Wait for rare GPU bubble / gap / spike | `xprobe measure --pid "$PID" --trigger-idle-ms 10 --pre-ms 50 --post-ms 50 --events-out spikes` | In-Agent ring; writes `window-N.events.jsonl` |
 | Re-correlate saved Event JSONL offline | `xprobe measure --input trace.jsonl --from A --to B --match exact` | No live attach needed |
-| Same-window cgroup / thread / NVML snapshot | `xprobe measure --pid "$PID" --triage --duration-ms 2000` | Actual `window_ms` exceeds `--duration-ms` (includes attach); read raw inventories instead of static `findings` |
+| Same-window cgroup / thread / NVML snapshot | `xprobe measure --pid "$PID" --triage --duration-ms 2000` | Read the raw inventories; `findings` are rule-based leads to check |
 
 ## Analyze outputs & build scripts
 

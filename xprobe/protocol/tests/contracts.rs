@@ -737,6 +737,7 @@ fn triage_result_contract_round_trips() {
         "status": "completed",
         "target": {"pid": 42, "process_start_time": 9},
         "window_ms": 2100,
+        "elapsed_ms": 2600,
         "findings": [
             {
                 "rank": 1,

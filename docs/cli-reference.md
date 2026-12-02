@@ -235,7 +235,7 @@ Each inventory is a live mode that runs for `--duration-ms` and reports totals i
 - NVML device health
 - the CUDA kernel aggregate, which may inject CUPTI
 
-Full inventories go to one artifact per source, and the top 5 entries of each are kept inline. Optional rule-based `findings` and `not_covered` notes are attached. Because triage includes attach and multi-collector setup around `--duration-ms`, read the actual `window_ms` (and `threads.window_ns`) rather than assuming the requested duration. A source that is unavailable or saturated is marked `unavailable` with `TRIAGE_SOURCE_UNAVAILABLE` instead of failing the run. Schema `3.0`.
+Full inventories go to one artifact per source, and the top 5 entries of each are kept inline. Thread and cgroup counters span exactly `--duration-ms` (`window_ms`); every other source runs a window of the same length after its own setup, alongside, and `elapsed_ms` is the whole command. Rule-based `findings` are leads to check against the inventories, and `not_covered` lists what the triage cannot answer. A source that is unavailable or saturated is marked `unavailable` with `TRIAGE_SOURCE_UNAVAILABLE` instead of failing the run. Schema `3.0`.
 
 ### Triggered capture
 

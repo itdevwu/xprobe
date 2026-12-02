@@ -13,7 +13,7 @@ Every `xprobe` command prints one JSON document to stdout when stdout is not a t
 | `--aggregate` | none (inline only) | `inventory.groups[]`, `quality`, `collection.{completeness, cuda_devices, dropped_activities, table_utilization}` |
 | `--cpu-sample` | `artifact.path` (CPU sample JSONL) | `inventory.{hotspots, stack_groups}`, `symbolization.python_status`, `collection` |
 | `--syscall-aggregate` | none (inline only) | `inventory.groups[]`, `collection` |
-| `--triage` | per-source paths in `sources[]` (`artifact.path`) | `window_ms`, `sources[]`, `not_covered`, `threads`, `cgroup`, `cpu_hotspots`, `python_hotspots`, `gil_released_proportion`, `syscalls`, `gpu_activity`, `gpu_devices`, `cuda_devices`, `findings` |
+| `--triage` | per-source paths in `sources[]` (`artifact.path`) | `window_ms`, `elapsed_ms`, `sources[]`, `not_covered`, `threads`, `cgroup`, `cpu_hotspots`, `python_hotspots`, `gil_released_proportion`, `syscalls`, `gpu_activity`, `gpu_devices`, `cuda_devices`, `findings` |
 
 Errors exit non-zero and print JSON (`ok: false`, `error.{code, message, details, hints}`), preserving any written artifact path in `details`.
 
@@ -97,7 +97,7 @@ One line per sample at `result["artifact"]["path"]`:
 - **CPU `--cpu-sample`**: `inventory.hotspots[]` (`frame.{symbol, module_path, language, file_offset, build_id}`, `exclusive_proportion`, `inclusive_proportion`, `entry_selector_hint`, `return_selector_hint`), `inventory.stack_groups[]`, `symbolization.python_status` (`inactive`/`unsupported` means native frames only — use `--python-sample` for CPython 3.9–3.14), `collection.{completeness, lost_samples, truncated_stacks, threads_attached, threads_observed, groups, cpu_time_ns, elapsed_ns}`. Groups and hotspots give `estimated_ns` / `inclusive_estimated_ns` / `exclusive_estimated_ns` as on-CPU time.
 - **Syscall `--syscall-aggregate`**: `inventory.groups[]` (`syscall_name`, `syscall_number`, `count`, `errors`, `duration_ns.{min, mean, max, total}`, `entry_selector_hint`, `exit_selector_hint`). Blocked time includes idle waiting.
 - **Trigger `--trigger-*`**: `trigger.{kind, threshold_ns}`, `observed.{spans, over_threshold, longest}`, `windows[]` (`fired`, `start_ns`, `end_ns`, `truncated`, `longest`, `artifact`), `collection.{overwritten_records, dropped_records, lost_windows, revoked_windows}`. On timeout with no windows, fails with `TRIGGER_NOT_OBSERVED` and `details.longest_ns`.
-- **Triage `--triage`**: `window_ms` is the actual wall span (often longer than `--duration-ms` because of attach/setup), `threads` (`window_ns`, `top_threads[]`), `cgroup`, `cpu_hotspots[]`, `python_hotspots[]`, `gil_released_proportion`, `syscalls[]`, `gpu_activity[]`, `gpu_devices[]`, `cuda_devices[]`, `sources[]` (with per-source `status` and `artifact.path`), `not_covered[]`, and `findings[]` (static heuristic hints — verify against raw inventories).
+- **Triage `--triage`**: `window_ms` is the `--duration-ms` window thread and cgroup counters span (each other source runs one of the same length after its own setup), `elapsed_ms` the whole command, `threads` (`window_ns`, `top_threads[]`), `cgroup`, `cpu_hotspots[]`, `python_hotspots[]`, `gil_released_proportion`, `syscalls[]`, `gpu_activity[]`, `gpu_devices[]`, `cuda_devices[]`, `sources[]` (with per-source `status` and `artifact.path`), `not_covered[]`, and `findings[]` (static heuristic hints — verify against raw inventories).
 
 ### Reading quality and collection diagnostics
 
