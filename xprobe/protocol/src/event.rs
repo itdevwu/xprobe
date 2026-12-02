@@ -244,6 +244,11 @@ pub const CUDA_RECORD_NAME_MAX_BYTES: usize = 127;
 /// lower bound: the end of the previous activity on its stream.
 pub const START_UNKNOWN_ATTRIBUTE: &str = "start_unknown";
 
+/// Attributes of a copy's source and destination memory: a [`MemoryKind`]
+/// such as `pageable` or `pinned`.
+pub const SRC_MEMORY_ATTRIBUTE: &str = "src_memory";
+pub const DST_MEMORY_ATTRIBUTE: &str = "dst_memory";
+
 /// Whether an activity start's time is only a lower bound; see
 /// [`START_UNKNOWN_ATTRIBUTE`].
 #[must_use]

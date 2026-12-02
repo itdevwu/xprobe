@@ -34,9 +34,9 @@ pub use discover::{CudaProcessCandidate, DiscoveryResult};
 pub use error::{ErrorCode, ErrorResponse, XprobeError};
 pub use event::{
     ActivityBoundary, ArgumentValue, CUDA_LAUNCH_APIS, CUDA_RECORD_NAME_MAX_BYTES, ClockDomain,
-    CudaEvent, Dim3, Event, EventSource, EventType, HostEvent, HostProbeKind, MemcpyKind,
-    MemoryKind, NvtxEvent, NvtxRangeKind, START_UNKNOWN_ATTRIBUTE, activity_boundary,
-    is_cuda_launch_api, start_unknown,
+    CudaEvent, DST_MEMORY_ATTRIBUTE, Dim3, Event, EventSource, EventType, HostEvent, HostProbeKind,
+    MemcpyKind, MemoryKind, NvtxEvent, NvtxRangeKind, SRC_MEMORY_ATTRIBUTE,
+    START_UNKNOWN_ATTRIBUTE, activity_boundary, is_cuda_launch_api, start_unknown,
 };
 pub use export::{ExportFormat, TraceExportResult};
 pub use graph::{

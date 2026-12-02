@@ -114,6 +114,9 @@ DATA_FORMAT_VALUES = {
     "entry",
     "exit",
     "host_monotonic",
+    "pinned",
+    "device",
+    "managed",
     "cupti_normalized_to_host_monotonic",
     "cupti",
     "pageable",
@@ -152,7 +155,13 @@ DATA_FORMAT_VALUES = {
     "p95",
 }
 
-EVENT_ATTRIBUTES = {"start_unknown", "cuda_api_name", "cuda_api_domain"}
+EVENT_ATTRIBUTES = {
+    "start_unknown",
+    "cuda_api_name",
+    "cuda_api_domain",
+    "src_memory",
+    "dst_memory",
+}
 
 ALL_RESULT_SCHEMAS = [
     "measurement-result",
