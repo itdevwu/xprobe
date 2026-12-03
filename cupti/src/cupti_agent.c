@@ -75,6 +75,7 @@ int xprobe_cupti_agent_flush(void)
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <time.h>
@@ -83,6 +84,8 @@ int xprobe_cupti_agent_flush(void)
 extern CUptiResult CUPTIAPI cuptiNvtxInitialize(void *get_export_table);
 extern CUptiResult CUPTIAPI cuptiNvtxInitialize2(void *get_export_table);
 
+/* Per recv/send on a control connection. */
+#define XPROBE_CUPTI_CLIENT_IO_TIMEOUT_S 30
 #define XPROBE_CUPTI_DEFAULT_RECORD_CAPACITY 100000U
 #define XPROBE_CUPTI_ACTIVITY_BUFFER_SIZE (8U * 1024U * 1024U)
 #define XPROBE_CUPTI_CLOCK_MARGIN_NS 1000000000U
@@ -2500,6 +2503,22 @@ static void *serve_snapshots(void *unused)
                 fprintf(stderr, "xprobe CUPTI: snapshot accept failed: %s\n",
                         strerror(errno));
             }
+            continue;
+        }
+
+        /* A client that stops sending or reading must not hold
+         * flush_mutex: bound every recv and send. */
+        const struct timeval io_timeout = {
+            .tv_sec = XPROBE_CUPTI_CLIENT_IO_TIMEOUT_S,
+            .tv_usec = 0,
+        };
+        if (setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &io_timeout,
+                       sizeof(io_timeout)) != 0 ||
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &io_timeout,
+                       sizeof(io_timeout)) != 0) {
+            fprintf(stderr, "xprobe CUPTI: failed to bound snapshot socket I/O: %s\n",
+                    strerror(errno));
+            close(client);
             continue;
         }
 
