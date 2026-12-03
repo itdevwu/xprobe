@@ -38,6 +38,7 @@ Run `just --list` for the complete list. Key suites:
 | `just test-multisource-live` / `-cuda12` | Combined host uprobe + CUPTI capture and repeated `ARM`/`STOP` | Needs GPU + BPF |
 | `just test-trigger-live` | Ring capture for idle, stream gap, duration, and latency triggers | Needs GPU |
 | `just test-pytorch-symbols` | Real CPython / native extension / `libtorch` C++ symbol resolution | Set `PYTORCH_PYTHON=/path/to/python` |
+| `just test-pytorch-profiler-live` | xprobe and torch.profiler take turns on one target: captures work again after torch.profiler releases CUPTI and fail with `CUPTI_NOT_AVAILABLE` while it holds the subscriber | Pinned PyTorch image |
 | `just test-pytorch-live` / `test-pytorch-cuda-live` / `test-triage-live` | Live PyTorch eager, compiled Triton, transfers, NVTX, and triage | Uses pinned PyTorch image, or set `PYTORCH_ENV` to mount local env |
 
 Benchmark recipes (`benchmark-cpu`, `benchmark-cpu-host`, `benchmark-python-sampling`, `benchmark-gpu`, `benchmark-aggregate`, `benchmark-multiprocess`, `benchmark-pytorch`) are documented in [Benchmarks](benchmarks.md).
