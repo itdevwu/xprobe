@@ -19,12 +19,27 @@ pub struct CuptiLibrary {
 
 #[derive(Debug)]
 pub enum CuptiCompatibilityError {
-    ConflictingTargetVersions(Vec<u32>),
+    /// The target maps more than one major of `library` (`libcupti` or,
+    /// when no CUPTI is loaded, `libcudart`).
+    ConflictingTargetVersions {
+        library: &'static str,
+        majors: Vec<u32>,
+    },
     UnsupportedMajor(u32),
     AmbiguousInstalledVersions(Vec<u32>),
     LibraryNotFound(Option<u32>),
-    LinkerCache { detail: String },
-    Io { path: PathBuf, source: io::Error },
+    LinkerCache {
+        detail: String,
+    },
+    /// A mapped libcupti whose ELF SONAME does not name its major.
+    InvalidLibrary(PathBuf),
+    /// A calendar-versioned libcupti deleted after the target loaded it, so
+    /// its SONAME cannot be read.
+    DeletedLibrary(PathBuf),
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
 }
 
 impl CuptiCompatibilityError {
@@ -32,11 +47,13 @@ impl CuptiCompatibilityError {
     pub const fn code(&self) -> ErrorCode {
         match self {
             Self::UnsupportedMajor(_)
-            | Self::ConflictingTargetVersions(_)
+            | Self::ConflictingTargetVersions { .. }
             | Self::AmbiguousInstalledVersions(_) => ErrorCode::UnsupportedCudaVersion,
-            Self::LibraryNotFound(_) | Self::LinkerCache { .. } | Self::Io { .. } => {
-                ErrorCode::CuptiNotAvailable
-            }
+            Self::LibraryNotFound(_)
+            | Self::LinkerCache { .. }
+            | Self::InvalidLibrary(_)
+            | Self::DeletedLibrary(_)
+            | Self::Io { .. } => ErrorCode::CuptiNotAvailable,
         }
     }
 }
@@ -44,12 +61,14 @@ impl CuptiCompatibilityError {
 impl fmt::Display for CuptiCompatibilityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ConflictingTargetVersions(majors) => {
-                write!(
-                    formatter,
-                    "target maps conflicting CUDA/CUPTI majors {majors:?}"
-                )
-            }
+            Self::ConflictingTargetVersions {
+                library: "libcupti",
+                majors,
+            } => write!(formatter, "target maps libcupti majors {majors:?}"),
+            Self::ConflictingTargetVersions { library, majors } => write!(
+                formatter,
+                "target maps {library} majors {majors:?} and no libcupti, so the CUDA major to trace is unknown"
+            ),
             Self::UnsupportedMajor(major) => {
                 write!(
                     formatter,
@@ -72,6 +91,14 @@ impl fmt::Display for CuptiCompatibilityError {
                     "failed to inspect the dynamic linker cache: {detail}"
                 )
             }
+            Self::DeletedLibrary(path) => write!(
+                formatter,
+                "the target maps {} but the file was deleted, so its CUDA major cannot be read",
+                path.display()
+            ),
+            Self::InvalidLibrary(path) => {
+                write!(formatter, "{} has no libcupti.so.N SONAME", path.display())
+            }
             Self::Io { path, source } => {
                 write!(formatter, "failed to inspect {}: {source}", path.display())
             }
@@ -88,31 +115,135 @@ impl Error for CuptiCompatibilityError {
     }
 }
 
-/// Return the CUDA/CUPTI major observable from a target's loaded libraries.
+/// Return the CUDA major to trace in a target: the major of its loaded
+/// libcupti, or of its libcudart when no CUPTI is loaded.
 ///
 /// # Errors
 ///
-/// Returns an error if loaded CUDA and CUPTI libraries report conflicting
-/// majors or if the observed major is unsupported.
+/// Returns an error if the deciding library is mapped in more than one major
+/// or if the major is unsupported.
 pub fn target_major(report: &ProcessReport) -> Result<Option<u32>, CuptiCompatibilityError> {
-    target_major_from_libraries(&report.loaded_libraries)
+    target_major_from_libraries(&report.loaded_libraries, &loaded_cupti(report)?)
 }
 
 fn target_major_from_libraries(
     libraries: &[String],
+    loaded_cupti: &[LoadedCupti],
 ) -> Result<Option<u32>, CuptiCompatibilityError> {
-    let cupti = collect_target_cupti_majors(libraries);
-    let runtime = collect_majors(libraries, "libcudart.so.");
-    let observed = cupti.union(&runtime).copied().collect::<Vec<_>>();
-
+    // CUPTI traces through the driver, so a libcudart of another major that
+    // something loaded beside it does not change which Agent to use.
+    let cupti = loaded_cupti
+        .iter()
+        .map(|cupti| cupti.major)
+        .collect::<BTreeSet<_>>();
+    let (library, observed) = if cupti.is_empty() {
+        ("libcudart", collect_majors(libraries, "libcudart.so."))
+    } else {
+        ("libcupti", cupti)
+    };
+    let observed = observed.into_iter().collect::<Vec<_>>();
     if observed.len() > 1 {
-        return Err(CuptiCompatibilityError::ConflictingTargetVersions(observed));
+        return Err(CuptiCompatibilityError::ConflictingTargetVersions {
+            library,
+            majors: observed,
+        });
     }
     let major = observed.first().copied();
     if let Some(major) = major {
         ensure_supported(major)?;
     }
     Ok(major)
+}
+
+/// libcudart majors the target maps besides the major of its loaded
+/// libcupti. Empty when no CUPTI is loaded, since libcudart then decides.
+///
+/// # Errors
+///
+/// Returns an error when a mapped libcupti cannot be read.
+pub fn other_runtime_majors(report: &ProcessReport) -> Result<Vec<u32>, CuptiCompatibilityError> {
+    let cupti = loaded_cupti(report)?
+        .into_iter()
+        .map(|cupti| cupti.major)
+        .collect::<BTreeSet<_>>();
+    if cupti.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(collect_majors(&report.loaded_libraries, "libcudart.so.")
+        .difference(&cupti)
+        .copied()
+        .collect())
+}
+
+/// Every libcupti the target maps, with its major. A file named by its CUDA
+/// major (`libcupti.so.13`) gives it directly; a toolkit's calendar-versioned
+/// file (`libcupti.so.2025.3.0`) gives it through its SONAME, read through
+/// the target's root.
+fn loaded_cupti(report: &ProcessReport) -> Result<Vec<LoadedCupti>, CuptiCompatibilityError> {
+    let mut loaded = Vec::new();
+    for library in &report.loaded_libraries {
+        let (name, deleted) = match library.strip_suffix(" (deleted)") {
+            Some(name) => (name, true),
+            None => (library.as_str(), false),
+        };
+        let path = Path::new(name);
+        let Some(named) = library_major(path, "libcupti.so.") else {
+            continue;
+        };
+        let major = if named < 100 {
+            named
+        } else if deleted {
+            return Err(CuptiCompatibilityError::DeletedLibrary(path.to_owned()));
+        } else {
+            let root = PathBuf::from(format!("/proc/{}/root", report.target.pid));
+            soname_major(&root.join(path.strip_prefix("/").unwrap_or(path)))?
+        };
+        loaded.push(LoadedCupti {
+            path: path.to_owned(),
+            major,
+            deleted,
+        });
+    }
+    Ok(loaded)
+}
+
+/// A libcupti the target maps.
+struct LoadedCupti {
+    path: PathBuf,
+    major: u32,
+    /// The file was deleted after the target loaded it.
+    deleted: bool,
+}
+
+fn soname_major(path: &Path) -> Result<u32, CuptiCompatibilityError> {
+    use object::read::elf::{Dyn, ElfFile64};
+    let file = fs::File::open(path).map_err(|source| CuptiCompatibilityError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    let cache = object::ReadCache::new(file);
+    let invalid = || CuptiCompatibilityError::InvalidLibrary(path.to_owned());
+    let elf = ElfFile64::<object::Endianness, _>::parse(&cache).map_err(|_| invalid())?;
+    let endian = elf.endian();
+    let sections = elf.elf_section_table();
+    let (dynamic, link) = sections
+        .dynamic(endian, elf.data())
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)?;
+    let strings = sections
+        .strings(endian, elf.data(), link)
+        .map_err(|_| invalid())?;
+    let entry = dynamic
+        .iter()
+        .find(|entry| entry.tag32(endian) == Some(object::elf::DT_SONAME))
+        .ok_or_else(invalid)?;
+    let offset = u32::try_from(entry.d_val(endian)).map_err(|_| invalid())?;
+    let soname = strings.get(offset).map_err(|()| invalid())?;
+    std::str::from_utf8(soname)
+        .ok()
+        .and_then(|name| library_major(Path::new(name), "libcupti.so."))
+        .filter(|major| *major < 100)
+        .ok_or_else(invalid)
 }
 
 /// Locate the CUPTI library matching the target process.
@@ -122,9 +253,14 @@ fn target_major_from_libraries(
 /// Returns an error when the target version is unsupported, installed versions
 /// are ambiguous, or the matching library cannot be located.
 pub fn resolve_library(report: &ProcessReport) -> Result<CuptiLibrary, CuptiCompatibilityError> {
-    let target_major = target_major(report)?;
+    let cupti = loaded_cupti(report)?;
+    let target_major = target_major_from_libraries(&report.loaded_libraries, &cupti)?;
     if let Some(major) = target_major {
-        if let Some(path) = loaded_library(&report.loaded_libraries, "libcupti.so.", major) {
+        if let Some(path) = cupti
+            .iter()
+            .find(|cupti| cupti.major == major && !cupti.deleted)
+            .map(|cupti| cupti.path.clone())
+        {
             return Ok(CuptiLibrary {
                 major,
                 path,
@@ -171,21 +307,6 @@ fn collect_majors(libraries: &[String], prefix: &str) -> BTreeSet<u32> {
         .iter()
         .filter_map(|library| library_major(Path::new(library), prefix))
         .collect()
-}
-
-fn collect_target_cupti_majors(libraries: &[String]) -> BTreeSet<u32> {
-    collect_majors(libraries, "libcupti.so.")
-        .into_iter()
-        .filter(|major| *major < 100)
-        .collect()
-}
-
-fn loaded_library(libraries: &[String], prefix: &str, major: u32) -> Option<PathBuf> {
-    libraries.iter().find_map(|library| {
-        let path = Path::new(library);
-        (library_major(path, prefix) == Some(major) && !library.ends_with(" (deleted)"))
-            .then(|| path.to_owned())
-    })
 }
 
 fn library_major(path: &Path, prefix: &str) -> Option<u32> {
@@ -291,11 +412,14 @@ fn known_cuda_paths(major: u32) -> Result<Vec<PathBuf>, CuptiCompatibilityError>
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
 
     use super::{
-        CuptiCompatibilityError, collect_target_cupti_majors, library_major, parse_linker_cache,
-        target_major_from_libraries,
+        CuptiCompatibilityError, LoadedCupti, library_major, other_runtime_majors,
+        parse_linker_cache, soname_major, target_major, target_major_from_libraries,
     };
 
     #[test]
@@ -326,10 +450,71 @@ mod tests {
         assert_eq!(libraries.len(), 2);
     }
 
+    /// CUPTI files named by their major, as `loaded_cupti` reads them.
+    fn named(libraries: &[String]) -> Vec<LoadedCupti> {
+        libraries
+            .iter()
+            .filter_map(|library| {
+                library_major(Path::new(library), "libcupti.so.")
+                    .filter(|major| *major < 100)
+                    .map(|major| LoadedCupti {
+                        path: PathBuf::from(library),
+                        major,
+                        deleted: false,
+                    })
+            })
+            .collect()
+    }
+
+    /// A shared library at `directory/file` with the given SONAME.
+    fn shared_library(directory: &Path, file: &str, soname: &str) -> PathBuf {
+        let source = directory.join("empty.c");
+        fs::write(&source, "int xprobe_empty;\n").unwrap();
+        let path = directory.join(file);
+        let status = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", &format!("-Wl,-soname,{soname}"), "-o"])
+            .arg(&path)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    }
+
     #[test]
-    fn ignores_calendar_versions_in_mapped_cupti_file_names() {
-        let libraries = vec!["/usr/local/cuda/lib64/libcupti.so.2025.1.1".to_owned()];
-        assert!(collect_target_cupti_majors(&libraries).is_empty());
+    fn reads_the_major_of_a_calendar_versioned_cupti_from_its_soname() {
+        let directory = std::env::temp_dir().join(format!("xprobe-soname-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let cupti = shared_library(&directory, "libcupti.so.2025.3.0", "libcupti.so.13");
+        let other = shared_library(&directory, "libcupti.so.2025.1.0", "libother.so.1");
+
+        let mut report = crate::inspect::run(std::process::id()).unwrap();
+        report.loaded_libraries = vec![
+            "/venv/nvidia/cuda_runtime/lib/libcudart.so.12".to_owned(),
+            "/usr/local/cuda-13.0/lib64/libcudart.so.13".to_owned(),
+            cupti.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(target_major(&report).unwrap(), Some(13));
+        assert_eq!(other_runtime_majors(&report).unwrap(), vec![12]);
+
+        // A deleted CUPTI still decides: by name, or as an error when only
+        // its SONAME would tell.
+        report.loaded_libraries = vec![
+            "/venv/nvidia/cuda_runtime/lib/libcudart.so.12".to_owned(),
+            "/venv/nvidia/cu13/lib/libcupti.so.13 (deleted)".to_owned(),
+        ];
+        assert_eq!(target_major(&report).unwrap(), Some(13));
+        report.loaded_libraries[1] = format!("{} (deleted)", cupti.display());
+        assert!(matches!(
+            target_major(&report),
+            Err(CuptiCompatibilityError::DeletedLibrary(_))
+        ));
+
+        assert!(matches!(
+            soname_major(&other),
+            Err(CuptiCompatibilityError::InvalidLibrary(_))
+        ));
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
@@ -338,20 +523,51 @@ mod tests {
             "/usr/lib/libcudart.so.12.9".to_owned(),
             "/usr/lib/libcupti.so.2025.1.1".to_owned(),
         ];
-        assert_eq!(target_major_from_libraries(&cuda12).unwrap(), Some(12));
+        assert_eq!(
+            target_major_from_libraries(&cuda12, &named(&cuda12)).unwrap(),
+            Some(12)
+        );
 
-        let conflicting = vec![
-            "/usr/lib/libcudart.so.12".to_owned(),
+        // A libcudart.so.12 loaded beside CUDA 13's CUPTI does not decide.
+        let extra_runtime = vec![
+            "/usr/local/cuda-13.0/lib64/libcudart.so.13".to_owned(),
+            "/venv/nvidia/cu13/lib/libcudart.so.13".to_owned(),
+            "/venv/nvidia/cuda_runtime/lib/libcudart.so.12".to_owned(),
+            "/venv/nvidia/cu13/lib/libcupti.so.13".to_owned(),
+        ];
+        assert_eq!(
+            target_major_from_libraries(&extra_runtime, &named(&extra_runtime)).unwrap(),
+            Some(13)
+        );
+
+        let two_cupti = vec![
+            "/usr/lib/libcupti.so.12".to_owned(),
             "/usr/lib/libcupti.so.13".to_owned(),
         ];
         assert!(matches!(
-            target_major_from_libraries(&conflicting),
-            Err(CuptiCompatibilityError::ConflictingTargetVersions(_))
+            target_major_from_libraries(&two_cupti, &named(&two_cupti)),
+            Err(CuptiCompatibilityError::ConflictingTargetVersions {
+                library: "libcupti",
+                ..
+            })
+        ));
+
+        // Without CUPTI, two libcudart majors leave the major unknown.
+        let two_runtimes = vec![
+            "/usr/lib/libcudart.so.12".to_owned(),
+            "/usr/lib/libcudart.so.13".to_owned(),
+        ];
+        assert!(matches!(
+            target_major_from_libraries(&two_runtimes, &named(&two_runtimes)),
+            Err(CuptiCompatibilityError::ConflictingTargetVersions {
+                library: "libcudart",
+                ..
+            })
         ));
 
         let unsupported = vec!["/usr/lib/libcudart.so.11".to_owned()];
         assert!(matches!(
-            target_major_from_libraries(&unsupported),
+            target_major_from_libraries(&unsupported, &named(&unsupported)),
             Err(CuptiCompatibilityError::UnsupportedMajor(11))
         ));
     }

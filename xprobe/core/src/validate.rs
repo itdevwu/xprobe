@@ -204,7 +204,7 @@ pub fn run(
         &mut issues,
         &mut warnings,
     );
-    check_cupti_compatibility(report, &requirements, &mut issues);
+    check_cupti_compatibility(report, &requirements, &mut issues, &mut warnings);
     if requirements.agent_activation == AgentActivation::AlreadyLoaded {
         warnings.extend(loaded_agent(report));
     }
@@ -276,12 +276,36 @@ fn check_cupti_compatibility(
     report: &ProcessReport,
     requirements: &ValidationRequirements,
     issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<Warning>,
 ) {
     if !requirements.needs_cupti {
         return;
     }
-    if let Err(error) = cupti_compat::target_major(report) {
-        issues.push(issue(error.code(), error.to_string()));
+    match cupti_compat::target_major(report) {
+        Err(error) => issues.push(issue(error.code(), error.to_string())),
+        Ok(Some(major)) => {
+            let others = match cupti_compat::other_runtime_majors(report) {
+                Ok(others) => others,
+                Err(error) => return issues.push(issue(error.code(), error.to_string())),
+            };
+            if !others.is_empty() {
+                let mut extra = warning(
+                    "EXTRA_CUDA_RUNTIME",
+                    &format!(
+                        "the target also maps libcudart majors {others:?}; xprobe uses CUDA {major}, the major of its loaded libcupti"
+                    ),
+                );
+                extra
+                    .details
+                    .insert("cuda_major".to_owned(), serde_json::Value::from(major));
+                extra.details.insert(
+                    "other_runtime_majors".to_owned(),
+                    serde_json::Value::from(others),
+                );
+                warnings.push(extra);
+            }
+        }
+        Ok(None) => {}
     }
 }
 
@@ -1444,6 +1468,34 @@ mod tests {
         assert_eq!(
             result.issues,
             Vec::<xprobe_protocol::ValidationIssue>::new()
+        );
+    }
+
+    #[test]
+    fn follows_loaded_cupti_and_warns_about_another_cudart() {
+        let mut report = inspect::run(std::process::id()).unwrap();
+        report.cuda.xprobe_cupti_loaded = true;
+        report.capabilities.cuda_callback = true;
+        report.capabilities.cuda_activity = true;
+        report.loaded_libraries.extend(
+            [
+                "/venv/nvidia/cu13/lib/libcudart.so.13",
+                "/venv/nvidia/cu13/lib/libcupti.so.13",
+                "/venv/nvidia/cuda_runtime/lib/libcudart.so.12",
+            ]
+            .map(str::to_owned),
+        );
+        let result = run(&report, "cuda:kernel_start", "cuda:kernel_end", "exact").unwrap();
+        assert!(result.valid, "{:?}", result.issues);
+        let extra = result
+            .warnings
+            .iter()
+            .find(|warning| warning.code == "EXTRA_CUDA_RUNTIME")
+            .unwrap();
+        assert_eq!(extra.details["cuda_major"], 13);
+        assert_eq!(
+            extra.details["other_runtime_majors"],
+            serde_json::json!([12])
         );
     }
 

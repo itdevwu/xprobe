@@ -111,7 +111,7 @@ A read-only check of target identity, probe resolution, CUDA filters, correlatio
   - `already_loaded`
   - `injection_required`: `measure` will inject the Agent; sets `target_mutation: true` and warns `TARGET_PROCESS_WILL_BE_MODIFIED`.
   - `startup_required`: an NVTX selector needs the Agent loaded at startup; `valid: false`.
-- A CUDA major other than 12 or 13, or conflicting majors, returns `UNSUPPORTED_CUDA_VERSION`.
+- The CUDA major comes from the target's loaded `libcupti` (by file name, or by SONAME for calendar-versioned files), or from its `libcudart` when no CUPTI is loaded. A `libcudart` of another major beside a loaded `libcupti` gives the warning `EXTRA_CUDA_RUNTIME`. A major other than 12 or 13, or two majors of the deciding library, returns `UNSUPPORTED_CUDA_VERSION`.
 
 ## Correlation policies
 
