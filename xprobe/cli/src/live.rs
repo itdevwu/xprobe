@@ -451,7 +451,12 @@ pub(crate) fn single_edge_plan(request: &LiveMeasureRequest) -> Result<LivePlan,
     )
     .map_err(|error| CommandFailure::new(error.code(), error.to_string(), error.recoverable()))?;
     if let Some(issue) = validation.issues.first() {
-        return Err(CommandFailure::new(issue.code, issue.message.clone(), true)
+        let failure = CommandFailure::new(issue.code, issue.message.clone(), true);
+        // Only a policy problem is fixed by another --match.
+        if issue.code != ErrorCode::InvalidCorrelationPolicy {
+            return Err(failure);
+        }
+        return Err(failure
             .with_detail(
                 "recommended_policy",
                 match_policy_name(validation.policy_recommendation.policy),
