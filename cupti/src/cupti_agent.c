@@ -210,6 +210,8 @@ static int subscriber_active;
 static int agent_initialized;
 static uint32_t enabled_activity_mask;
 static int activity_callbacks_registered;
+/* The process that registered finalize_agent; a forked child skips it. */
+static pid_t agent_pid;
 static char output_path[PATH_MAX];
 static char snapshot_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 /* The xprobe process that armed the current capture, by PID and start time,
@@ -3414,6 +3416,11 @@ static int activate_capture(void)
 
 static void finalize_agent(void)
 {
+    /* A forked child inherits this handler but not the snapshot thread or
+     * the CUDA context; the socket and CUPTI state belong to the parent. */
+    if (getpid() != agent_pid) {
+        return;
+    }
     if (output_path[0] != '\0' &&
         atomic_load_explicit(&output_written, memory_order_relaxed) == 0 &&
         atomic_load_explicit(&agent_status, memory_order_relaxed) ==
@@ -3490,6 +3497,7 @@ static int restart_agent(const char *configured_socket, uint64_t capacity)
     }
     if (agent_initialized == 0) {
         agent_initialized = 1;
+        agent_pid = getpid();
         if (atexit(finalize_agent) != 0) {
             fprintf(stderr, "xprobe CUPTI: failed to register exit handler\n");
             remember_output_error();
