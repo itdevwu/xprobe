@@ -2208,6 +2208,29 @@ static int flush_activity_pass(int forced, int allow_empty_flush)
     return status;
 }
 
+/*
+ * Ask CUPTI to hand over completed buffers and reply without waiting for
+ * them: CUPTI delivers them on its own thread, and the next snapshot or
+ * STOP's final flush reads them. Waiting for quiet here never ends under
+ * sustained GPU work.
+ */
+static int deliver_completed_buffers(void)
+{
+    CUptiResult result = cuptiActivityFlushAll(0U);
+
+    if (result != CUPTI_SUCCESS) {
+        report_cupti_error("cuptiActivityFlushAll", result);
+        atomic_store_explicit(&agent_status, XPROBE_CUPTI_AGENT_CUPTI_ERROR,
+                              memory_order_relaxed);
+        atomic_store_explicit(&capture_state, XPROBE_CUPTI_CAPTURE_FAILED,
+                              memory_order_relaxed);
+        atomic_store_explicit(&stop_reason, XPROBE_CUPTI_STOP_CUPTI_ERROR,
+                              memory_order_relaxed);
+        return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+    }
+    return xprobe_cupti_agent_status();
+}
+
 static int flush_activity_buffers(int final_flush, int allow_empty_flush)
 {
     CUptiResult result;
@@ -2566,7 +2589,7 @@ static void *serve_snapshots(void *unused)
             } else if (request.command == XPROBE_CUPTI_CONTROL_SNAPSHOT) {
                 if (atomic_load_explicit(&capture_state, memory_order_acquire) ==
                     XPROBE_CUPTI_CAPTURE_ACTIVE) {
-                    command_status = flush_activity_buffers(0, 1);
+                    command_status = deliver_completed_buffers();
                 }
             } else {
                 command_status = stop_capture();
