@@ -84,7 +84,7 @@ done
   exit 1
 }
 for binary in "${elfs[@]}"; do
-  "${root}/scripts/check-glibc-ceiling.sh" "${binary}" 2.34
+  "${root}/scripts/check-glibc-ceiling.sh" "${binary}" 2.28
 done
 
 verify_agent() {

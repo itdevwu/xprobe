@@ -82,8 +82,8 @@ set -- $glibc
 glibc_major=${2%%.*}
 glibc_minor=${2#*.}
 glibc_minor=${glibc_minor%%.*}
-if [ "$glibc_major" -lt 2 ] || { [ "$glibc_major" -eq 2 ] && [ "$glibc_minor" -lt 34 ]; }; then
-  fail "glibc 2.34 or newer is required; found $2"
+if [ "$glibc_major" -lt 2 ] || { [ "$glibc_major" -eq 2 ] && [ "$glibc_minor" -lt 28 ]; }; then
+  fail "glibc 2.28 or newer is required; found $2"
 fi
 
 source_dir=

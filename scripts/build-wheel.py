@@ -4,8 +4,9 @@
 The wheel installs the CLI into the environment's `bin/` and the CUPTI Agents
 into `libexec/xprobe/cudaNN/`, which the CLI searches as `bin/../libexec/xprobe`.
 `pip install --target` keeps `bin/`, `libexec/`, and `share/` but drops a
-`lib/` data directory, so the Agents do not go there. It contains no Python code and supports glibc 2.34 or newer on
-x86_64, matching the release archive.
+`lib/` data directory, so the Agents do not go there. The wheel contains no
+Python code and supports glibc 2.28 or newer on x86_64, like the release
+archive.
 
     scripts/build-wheel.py dist/xprobe-X.Y.Z-linux-x86_64 dist
 """
@@ -20,7 +21,7 @@ import sys
 import zipfile
 
 NAME = "xprobe"
-TAG = "py3-none-manylinux_2_34_x86_64"
+TAG = "py3-none-manylinux_2_28_x86_64"
 # Fixed timestamp so the same inputs produce the same wheel.
 EPOCH = (2026, 1, 1, 0, 0, 0)
 KEYWORDS = (

@@ -51,14 +51,14 @@ printf '%s\n' \
   'fi' >"$temporary_dir/fake-bin/getconf"
 chmod 0755 "$temporary_dir/fake-bin/getconf"
 
-if HOME=$temporary_dir/home FAKE_GLIBC_VERSION=2.33 \
+if HOME=$temporary_dir/home FAKE_GLIBC_VERSION=2.27 \
   PATH=$temporary_dir/fake-bin:/usr/bin:/bin \
   "$source_dir/install.sh" --prefix "$prefix" >/dev/null 2>&1; then
-  printf 'installer accepted glibc 2.33\n' >&2
+  printf 'installer accepted glibc 2.27\n' >&2
   exit 1
 fi
 
-HOME=$temporary_dir/home FAKE_GLIBC_VERSION=2.34 \
+HOME=$temporary_dir/home FAKE_GLIBC_VERSION=2.28 \
   PATH=$temporary_dir/fake-bin:/usr/bin:/bin \
   "$source_dir/install.sh" --prefix "$prefix"
 
@@ -74,7 +74,7 @@ test -x \
   "$prefix/share/xprobe/skills/xprobe-perf-profiling/scripts/analyze_trace.py"
 "$prefix/bin/xprobe" --version
 
-HOME=$temporary_dir/home FAKE_GLIBC_VERSION=2.34 \
+HOME=$temporary_dir/home FAKE_GLIBC_VERSION=2.28 \
   PATH=$temporary_dir/fake-bin:/usr/bin:/bin "$source_dir/install.sh" \
   --prefix "$prefix" --uninstall
 test ! -e "$prefix/bin/xprobe"

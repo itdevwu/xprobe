@@ -72,10 +72,12 @@
 - Start post-release work on a dedicated branch and rebase PRs onto `master`
   (no merge commits).
 - Use emoji conventional commits, e.g. `🐛 fix: restore target registers`.
-- Build Linux release artifacts on Ubuntu 22.04 with a `GLIBC_2.34` ceiling for
-  the CLI and every shipped Agent `.so`. Follow `docs/releasing.md` to verify
-  the public archive, digest, installation, and ELF compatibility before
-  marking a release complete.
+- Build Linux release artifacts with `scripts/build-release.sh`: the CUPTI
+  Agents in NVIDIA's Rocky Linux 8 CUDA images and the CLI in
+  manylinux_2_28, with a `GLIBC_2.28` ceiling for the CLI and every shipped
+  Agent `.so`. Follow `docs/releasing.md` to verify the public archive,
+  digest, installation, and ELF compatibility before marking a release
+  complete.
 - Change the Rust version in `rust-toolchain.toml` only in a dedicated commit,
   then rerun lint and tests.
 
