@@ -25,8 +25,8 @@ use crate::coverage::CaptureRecord;
 use crate::failure::{CommandFailure, emit_command_failure};
 use crate::live::{
     LiveCollection, LiveMeasureRequest, SNAPSHOT_QUIET_PERIOD, injection_warning,
-    match_policy_name, refresh_live_sources, single_edge_plan, start_live_collection,
-    stop_cupti_agent,
+    kernel_activity_warning, match_policy_name, refresh_live_sources, single_edge_plan,
+    start_live_collection, stop_cupti_agent,
 };
 use crate::{ExportFormatArg, export_measurement_capture, private_artifact_dir};
 
@@ -943,6 +943,9 @@ fn trigger_warnings(engine: &TriggerEngine, collection: &LiveCollection) -> Vec<
     let mut warnings = Vec::new();
     if collection.agent_injected {
         warnings.push(injection_warning(collection));
+    }
+    if let Some(warning) = kernel_activity_warning(collection) {
+        warnings.push(warning);
     }
     if engine.lost_windows() != 0 {
         warnings.push(Warning {

@@ -31,7 +31,11 @@ enum xprobe_cupti_feature {
     XPROBE_CUPTI_FEATURE_RING_RECORDS = 1U << 6,
     /* A device table follows the header: the UUID of every CUDA device
      * ordinal the target sees, so device IDs compare across processes. */
-    XPROBE_CUPTI_FEATURE_DEVICE_TABLE = 1U << 7
+    XPROBE_CUPTI_FEATURE_DEVICE_TABLE = 1U << 7,
+    /* Kernel activity is still enabled after this capture stopped: CUPTI
+     * before 13.0.1 could not turn it off safely (see the Agent docs), so
+     * CUPTI keeps tracing kernels until the next capture turns it off. */
+    XPROBE_CUPTI_FEATURE_KERNEL_ACTIVITY_ON = 1U << 9
 };
 
 enum xprobe_cupti_capture_mode {

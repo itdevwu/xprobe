@@ -67,6 +67,7 @@ int xprobe_cupti_agent_flush(void)
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -153,6 +154,12 @@ static _Atomic uint64_t cupti_dropped_records;
 /* Set while a forced flush hands over buffers that may hold activity still
  * running on the device; their zero timestamps mean "not finished", not loss. */
 static _Atomic int forced_flush_active;
+/* Monotonic time STOP began, 0 otherwise: activity that started later is not
+ * part of the capture. Kernel activity can stay enabled after STOP (see
+ * kernel_activity_can_be_disabled), so it keeps arriving. */
+static _Atomic uint64_t stop_timestamp_ns;
+/* Activity kept since STOP began; the final flush waits for it to settle. */
+static _Atomic uint64_t kept_while_stopping;
 /* Set once a timed activity that started during the capture is processed.
  * Activity enabled while kernels are already running yields records without
  * timestamps for that earlier work; they precede the first timed record. */
@@ -166,6 +173,18 @@ static _Atomic int stop_reason = XPROBE_CUPTI_STOP_NONE;
 /* Set when STOP starts, so API and NVTX calls made while the activity
  * buffers flush stay out of the capture; cleared on ARM. */
 static _Atomic int callbacks_stopped;
+/* CUPTI before 13.0.1 can deadlock disabling kernel activity while another
+ * thread is inside cuGraphLaunch (NVIDIA bug 5350647). Graph launches pass a
+ * gate in their API ENTER callback: STOP closes it, waits for the launches
+ * inside to leave, disables kernel activity, and opens it again. */
+static _Atomic int graph_launch_tracking;
+static _Atomic int graph_launch_gate;
+static _Atomic int graph_launches_in_flight;
+/* Each capture counts in its own epoch: a launch left inside the driver when
+ * the previous capture unsubscribed never reports its exit. */
+static _Atomic unsigned int graph_launch_epoch;
+static _Thread_local unsigned int graph_launch_counted_epoch;
+static uint64_t graph_launch_tracking_since_ns;
 static _Atomic unsigned int last_cupti_result;
 static _Atomic int output_written;
 static uint32_t runtime_cupti_version;
@@ -190,6 +209,7 @@ static CUpti_SubscriberHandle subscriber;
 static int subscriber_active;
 static int agent_initialized;
 static uint32_t enabled_activity_mask;
+static int activity_callbacks_registered;
 static char output_path[PATH_MAX];
 static char snapshot_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 /* The xprobe process that armed the current capture, by PID and start time,
@@ -239,7 +259,8 @@ _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, correlationId) == 60U,
                "PtoP4 correlationId");
 
 static int shutdown_agent(void);
-static int disable_activities(void);
+static int disable_activities(int allow_kernel);
+static int disable_kernel_activity_between_graph_launches(void);
 static void read_device_table(void);
 static int activate_capture(void);
 
@@ -327,6 +348,7 @@ static void reset_capture(void)
     uint64_t index;
 
     atomic_store_explicit(&callbacks_stopped, 0, memory_order_relaxed);
+    atomic_store_explicit(&stop_timestamp_ns, 0U, memory_order_relaxed);
 
     if (capture_mode == XPROBE_CUPTI_CAPTURE_AGGREGATE) {
         for (index = 0U; index < record_capacity; ++index) {
@@ -1264,6 +1286,40 @@ static void nvtx_callback(CUpti_CallbackId callback_id,
     }
 }
 
+/* Count graph launches inside the driver, holding new ones at the gate. */
+static void track_graph_launch(const void *callback_data)
+{
+    const CUpti_CallbackData *data = callback_data;
+
+    unsigned int epoch;
+
+    if (data->callbackSite != CUPTI_API_ENTER) {
+        if (graph_launch_counted_epoch != 0U) {
+            if (graph_launch_counted_epoch == atomic_load(&graph_launch_epoch)) {
+                atomic_fetch_sub(&graph_launches_in_flight, 1);
+            }
+            graph_launch_counted_epoch = 0U;
+        }
+        return;
+    }
+    if (atomic_load_explicit(&graph_launch_tracking, memory_order_acquire) == 0) {
+        return;
+    }
+    epoch = atomic_load(&graph_launch_epoch);
+    for (;;) {
+        atomic_fetch_add(&graph_launches_in_flight, 1);
+        if (atomic_load(&graph_launch_gate) == 0) {
+            graph_launch_counted_epoch = epoch;
+            return;
+        }
+        atomic_fetch_sub(&graph_launches_in_flight, 1);
+        /* STOP holds the gate only while it disables kernel activity. */
+        while (atomic_load(&graph_launch_gate) != 0) {
+            sched_yield();
+        }
+    }
+}
+
 static void CUPTIAPI api_callback(void *userdata, CUpti_CallbackDomain domain,
                                   CUpti_CallbackId callback_id,
                                   const void *callback_data)
@@ -1273,6 +1329,11 @@ static void CUPTIAPI api_callback(void *userdata, CUpti_CallbackDomain domain,
     uint64_t timestamp_ns;
 
     (void)userdata;
+    if (domain == CUPTI_CB_DOMAIN_DRIVER_API &&
+        (callback_id == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch ||
+         callback_id == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz)) {
+        track_graph_launch(callback_data);
+    }
     if (agent_driver_call != 0 ||
         atomic_load_explicit(&callbacks_stopped, memory_order_relaxed) != 0) {
         return;
@@ -1391,11 +1452,16 @@ enum { XPROBE_ACTIVITY_RUNNING = 2 };
 
 static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
 {
+    uint64_t stop_ns = atomic_load_explicit(&stop_timestamp_ns, memory_order_relaxed);
+
     /* CUPTI hands over an activity still running at a forced flush with no
      * end, and on current drivers no start either. */
     if (end_ns == 0U &&
         capture_mode != XPROBE_CUPTI_CAPTURE_AGGREGATE &&
         atomic_load_explicit(&forced_flush_active, memory_order_acquire) != 0) {
+        if (stop_ns != 0U) {
+            atomic_fetch_add_explicit(&kept_while_stopping, 1U, memory_order_relaxed);
+        }
         return XPROBE_ACTIVITY_RUNNING;
     }
     if (start_ns == 0U || end_ns == 0U || end_ns < start_ns) {
@@ -1415,6 +1481,20 @@ static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
             capture_mode == XPROBE_CUPTI_CAPTURE_AGGREGATE ? start_ns : end_ns) <
         capture_start_timestamp_ns) {
         return 0;
+    }
+    if (stop_ns != 0U) {
+        uint64_t start = normalize_activity_timestamp(start_ns);
+        uint64_t now_ns = 0U;
+
+        /* Only a start between STOP and now is after STOP. One later than
+         * now means CUPTI's clock is not the host's (CUPTI 12.1, for
+         * example); keep it and let the clock check flag it. */
+        if (start > stop_ns &&
+            monotonic_timestamp_ns(&now_ns) == XPROBE_CUPTI_AGENT_READY &&
+            start <= now_ns) {
+            return 0;
+        }
+        atomic_fetch_add_explicit(&kept_while_stopping, 1U, memory_order_relaxed);
     }
     atomic_store_explicit(&capture_has_timed_activity, 1, memory_order_relaxed);
     check_activity_clock(normalize_activity_timestamp(end_ns));
@@ -1582,17 +1662,23 @@ static void CUPTIAPI activity_buffer_completed(CUcontext context, uint32_t strea
 
     (void)size;
     for (;;) {
+        /* Nothing more is recorded once the capture stopped or filled, and
+         * kernel activity that stays enabled between captures is not read. */
+        if (atomic_load_explicit(&capture_state, memory_order_relaxed) !=
+            XPROBE_CUPTI_CAPTURE_ACTIVE) {
+            break;
+        }
         result = cuptiActivityGetNextRecord(buffer, valid_size, &activity);
         if (result == CUPTI_ERROR_MAX_LIMIT_REACHED) {
             break;
         }
         if (result != CUPTI_SUCCESS) {
-            remember_cupti_error(result);
-            break;
-        }
-        /* Nothing more is recorded once the capture stopped or filled. */
-        if (atomic_load_explicit(&capture_state, memory_order_relaxed) !=
-            XPROBE_CUPTI_CAPTURE_ACTIVE) {
+            /* A forced flush hands over records still being written, which
+             * CUPTI reports as invalid; the rest of that buffer is unusable. */
+            if (result != CUPTI_ERROR_INVALID_KIND ||
+                atomic_load_explicit(&forced_flush_active, memory_order_acquire) == 0) {
+                remember_cupti_error(result);
+            }
             break;
         }
         if (activity->kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) {
@@ -1669,7 +1755,9 @@ static void CUPTIAPI activity_buffer_completed(CUcontext context, uint32_t strea
         }
     }
 
-    if (context != NULL) {
+    if (context != NULL &&
+        atomic_load_explicit(&capture_state, memory_order_relaxed) ==
+            XPROBE_CUPTI_CAPTURE_ACTIVE) {
         /* Per-context and per-stream queues keep their own dropped counts;
          * the global query at flush does not include them. */
         size_t dropped = 0U;
@@ -1687,7 +1775,13 @@ static void CUPTIAPI activity_buffer_completed(CUcontext context, uint32_t strea
     atomic_fetch_add_explicit(&completed_buffers, 1U, memory_order_release);
 }
 
-static int wait_for_activity_buffers(uint64_t completed_before_flush,
+/*
+ * Wait after a flush until `progress` grows and then holds for 100 ms, or,
+ * when `allow_empty_flush`, until `empty_wait_ns` pass without it growing.
+ * CUPTI delivers flushed buffers on its own thread.
+ */
+static int wait_for_activity_buffers(const _Atomic uint64_t *progress,
+                                     uint64_t completed_before_flush,
                                      int allow_empty_flush,
                                      uint64_t empty_wait_ns)
 {
@@ -1708,8 +1802,7 @@ static int wait_for_activity_buffers(uint64_t completed_before_flush,
                         (uint64_t)now.tv_nsec + empty_wait_ns;
 
     for (;;) {
-        uint64_t completed =
-            atomic_load_explicit(&completed_buffers, memory_order_acquire);
+        uint64_t completed = atomic_load_explicit(progress, memory_order_acquire);
         uint64_t now_ns;
 
         if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
@@ -1959,6 +2052,10 @@ static void initialize_output_header(struct xprobe_cupti_output_header *header,
         header->feature_flags |= XPROBE_CUPTI_FEATURE_DEVICE_TABLE;
     }
     header->feature_flags |= XPROBE_CUPTI_FEATURE_MEMORY_KINDS;
+    if ((enabled_activity_mask & XPROBE_CUPTI_ACTIVITY_KERNEL) != 0U &&
+        atomic_load_explicit(&stop_timestamp_ns, memory_order_relaxed) != 0U) {
+        header->feature_flags |= XPROBE_CUPTI_FEATURE_KERNEL_ACTIVITY_ON;
+    }
     if (capture_mode == XPROBE_CUPTI_CAPTURE_AGGREGATE) {
         header->feature_flags |= XPROBE_CUPTI_FEATURE_AGGREGATE_RECORDS;
     } else if (activity_timestamps_are_host_monotonic(checked, checked_count) != 0) {
@@ -2187,8 +2284,13 @@ static int flush_activity_pass(int forced, int allow_empty_flush)
 {
     CUptiResult result;
     int status;
-    uint64_t completed_before_flush =
-        atomic_load_explicit(&completed_buffers, memory_order_acquire);
+    /* While stopping, buffers of activity after STOP keep arriving when
+     * kernel activity stays enabled; only the activity kept counts. */
+    const _Atomic uint64_t *progress =
+        atomic_load_explicit(&stop_timestamp_ns, memory_order_relaxed) != 0U
+            ? &kept_while_stopping
+            : &completed_buffers;
+    uint64_t completed_before_flush = atomic_load_explicit(progress, memory_order_acquire);
 
     if (forced != 0) {
         atomic_store_explicit(&forced_flush_active, 1, memory_order_release);
@@ -2202,7 +2304,8 @@ static int flush_activity_pass(int forced, int allow_empty_flush)
     }
     /* The final pass decides what the capture contains, so give slow buffer
      * delivery time before concluding there is no activity. */
-    status = wait_for_activity_buffers(completed_before_flush, allow_empty_flush,
+    status = wait_for_activity_buffers(progress, completed_before_flush,
+                                       allow_empty_flush,
                                        forced != 0 ? 1000000000U : 100000000U);
     atomic_store_explicit(&forced_flush_active, 0, memory_order_release);
     return status;
@@ -2239,7 +2342,12 @@ static int flush_activity_buffers(int final_flush, int allow_empty_flush)
         atomic_load_explicit(&completed_buffers, memory_order_acquire);
     int status = flush_activity_pass(0, 1);
 
-    if (status == XPROBE_CUPTI_AGENT_READY && final_flush != 0) {
+    /* A forced flush hands back buffers whose records are still being
+     * written; with kernel activity still enabled (CUPTI before 13.0.1) the
+     * GPU keeps writing into them after they are freed, which faults the
+     * target. Activity running at STOP is then not recorded. */
+    if (status == XPROBE_CUPTI_AGENT_READY && final_flush != 0 &&
+        (enabled_activity_mask & XPROBE_CUPTI_ACTIVITY_KERNEL) == 0U) {
         /* A caller that requires a delivered buffer is satisfied by either
          * pass; the forced pass may legitimately find nothing left. */
         int delivered = atomic_load_explicit(&completed_buffers,
@@ -2361,11 +2469,20 @@ static int stop_capture(void)
     int status = XPROBE_CUPTI_AGENT_READY;
 
     atomic_store_explicit(&callbacks_stopped, 1, memory_order_relaxed);
-    if (enabled_activity_mask != 0U) {
+    /* A second STOP or a CLOSE after STOP has nothing left to deliver. */
+    if (enabled_activity_mask != 0U &&
+        atomic_load_explicit(&stop_timestamp_ns, memory_order_relaxed) == 0U) {
+        uint64_t now_ns = 0U;
+
+        if (monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY) {
+            return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+        }
+        atomic_store_explicit(&kept_while_stopping, 0U, memory_order_relaxed);
+        atomic_store_explicit(&stop_timestamp_ns, now_ns, memory_order_relaxed);
         /* Stop new activity before delivering what was recorded: under
          * sustained GPU work the buffers never go quiet otherwise, and the
          * capture keeps filling while it flushes. */
-        status = disable_activities();
+        status = disable_activities(disable_kernel_activity_between_graph_launches());
         if (status == XPROBE_CUPTI_AGENT_READY) {
             status = flush_activity_buffers(1, 1);
         }
@@ -2700,7 +2817,102 @@ static void stop_snapshot_server(void)
     }
 }
 
-static int disable_activities(void)
+/*
+ * CUPTI before 13.0 Update 1 can deadlock in
+ * cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) while another
+ * thread launches work (NVIDIA bug 5350647; XLA skips the same call). There
+ * kernel activity stays enabled until the process exits, and the Agent
+ * drops its records outside a capture.
+ */
+static int kernel_activity_can_be_disabled(void)
+{
+    return runtime_cupti_version >= 130001U;
+}
+
+static void start_graph_launch_tracking(void)
+{
+    static const CUpti_CallbackId launches[] = {
+        CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz,
+    };
+
+    for (size_t index = 0U; index < sizeof(launches) / sizeof(launches[0]); ++index) {
+        CUptiResult result =
+            cuptiEnableCallback(1U, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, launches[index]);
+        if (result != CUPTI_SUCCESS) {
+            /* Without tracking, STOP leaves kernel activity on. */
+            report_cupti_error("cuptiEnableCallback(cuGraphLaunch)", result);
+            return;
+        }
+    }
+    if (monotonic_timestamp_ns(&graph_launch_tracking_since_ns) != XPROBE_CUPTI_AGENT_READY) {
+        return;
+    }
+    atomic_store(&graph_launches_in_flight, 0);
+    if (atomic_fetch_add(&graph_launch_epoch, 1U) + 1U == 0U) {
+        atomic_store(&graph_launch_epoch, 1U);
+    }
+    atomic_store_explicit(&graph_launch_tracking, 1, memory_order_release);
+}
+
+/*
+ * Before CUPTI 13.0.1, disable kernel activity only while no thread is
+ * inside cuGraphLaunch. Returns whether it is safe to disable now; with the
+ * gate closed, the caller disables it and STOP reopens the gate.
+ */
+static int disable_kernel_activity_between_graph_launches(void)
+{
+    uint64_t now_ns = 0U;
+    uint64_t deadline_ns;
+    int disabled = 0;
+
+    if ((enabled_activity_mask & XPROBE_CUPTI_ACTIVITY_KERNEL) == 0U ||
+        kernel_activity_can_be_disabled() != 0) {
+        return 0;
+    }
+    if (atomic_load_explicit(&graph_launch_tracking, memory_order_acquire) == 0 ||
+        monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY) {
+        fprintf(stderr, "xprobe CUPTI: kernel activity stays on: graph launches "
+                        "were not tracked\n");
+        return 0;
+    }
+    /* A launch that entered before tracking began is not counted; any such
+     * launch has returned 10 ms later. */
+    while (now_ns < graph_launch_tracking_since_ns + 10000000U) {
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+        (void)nanosleep(&pause, NULL);
+        if (monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY) {
+            return 0;
+        }
+    }
+    deadline_ns = now_ns + 1000000000U;
+    atomic_store(&graph_launch_gate, 1);
+    while (atomic_load(&graph_launches_in_flight) != 0) {
+        if (monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY ||
+            now_ns > deadline_ns) {
+            atomic_store(&graph_launch_gate, 0);
+            fprintf(stderr,
+                    "xprobe CUPTI: kernel activity stays on: %d graph launches "
+                    "still inside the driver after 1 s\n",
+                    atomic_load(&graph_launches_in_flight));
+            return 0;
+        }
+        sched_yield();
+    }
+    {
+        CUptiResult result = cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
+        if (result == CUPTI_SUCCESS) {
+            enabled_activity_mask &= ~(uint32_t)XPROBE_CUPTI_ACTIVITY_KERNEL;
+            disabled = 1;
+        } else {
+            report_cupti_error("cuptiActivityDisable(CONCURRENT_KERNEL)", result);
+        }
+    }
+    atomic_store(&graph_launch_gate, 0);
+    return disabled;
+}
+
+static int disable_activities(int allow_kernel)
 {
     CUptiResult result;
     int status = XPROBE_CUPTI_AGENT_READY;
@@ -2716,7 +2928,9 @@ static int disable_activities(void)
 
     for (size_t index = 0U; index < sizeof(activities) / sizeof(activities[0]);
          ++index) {
-        if ((enabled_activity_mask & activities[index].bit) == 0U) {
+        if ((enabled_activity_mask & activities[index].bit) == 0U ||
+            (activities[index].bit == XPROBE_CUPTI_ACTIVITY_KERNEL &&
+             allow_kernel == 0 && kernel_activity_can_be_disabled() == 0)) {
             continue;
         }
         result = cuptiActivityDisable(activities[index].kind);
@@ -2733,8 +2947,9 @@ static int disable_activities(void)
 static int shutdown_agent(void)
 {
     CUptiResult result;
-    int status = disable_activities();
+    int status = disable_activities(0);
 
+    atomic_store_explicit(&graph_launch_tracking, 0, memory_order_relaxed);
     if (pthread_mutex_lock(&subscriber_mutex) != 0) {
         remember_output_error();
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
@@ -2852,8 +3067,13 @@ static int capture_needs_nvtx_records(void)
 
 static int enable_activity(uint32_t bit, CUpti_ActivityKind kind)
 {
-    CUptiResult result = cuptiActivityEnable(kind);
+    CUptiResult result;
 
+    /* Kernel activity can stay enabled from an earlier capture. */
+    if ((enabled_activity_mask & bit) != 0U) {
+        return XPROBE_CUPTI_AGENT_READY;
+    }
+    result = cuptiActivityEnable(kind);
     if (result != CUPTI_SUCCESS) {
         report_cupti_error("cuptiActivityEnable", result);
         return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
@@ -3104,12 +3324,17 @@ static int activate_capture(void)
             return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
         }
 #endif
-        result = cuptiActivityRegisterCallbacks(activity_buffer_requested,
-                                                activity_buffer_completed);
-        if (result != CUPTI_SUCCESS) {
-            report_cupti_error("cuptiActivityRegisterCallbacks", result);
-            shutdown_agent();
-            return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+        /* Once registered, the callbacks stay; kernel activity may still
+         * be enabled from an earlier capture. */
+        if (activity_callbacks_registered == 0) {
+            result = cuptiActivityRegisterCallbacks(activity_buffer_requested,
+                                                    activity_buffer_completed);
+            if (result != CUPTI_SUCCESS) {
+                report_cupti_error("cuptiActivityRegisterCallbacks", result);
+                shutdown_agent();
+                return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+            }
+            activity_callbacks_registered = 1;
         }
     }
     if (needs_kernel != 0 &&
@@ -3154,6 +3379,9 @@ static int activate_capture(void)
             shutdown_agent();
             return xprobe_cupti_agent_status();
         }
+    }
+    if (needs_kernel != 0 && kernel_activity_can_be_disabled() == 0) {
+        start_graph_launch_tracking();
     }
     if (needs_nvtx != 0) {
         static const CUpti_CallbackId nvtx_callback_ids[] = {

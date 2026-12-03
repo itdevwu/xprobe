@@ -44,6 +44,7 @@ const FEATURE_MEMORY_KINDS: u32 = 1 << 4;
 const FEATURE_PEER_MEMCPY: u32 = 1 << 5;
 const FEATURE_RING_RECORDS: u32 = 1 << 6;
 const FEATURE_DEVICE_TABLE: u32 = 1 << 7;
+const FEATURE_KERNEL_ACTIVITY_ON: u32 = 1 << 9;
 /// Device table: count and entry size, then 32-byte entries.
 const DEVICE_TABLE_HEADER: usize = 8;
 const DEVICE_ENTRY_SIZE: usize = 48;
@@ -130,7 +131,8 @@ const SUPPORTED_FEATURES: u32 = FEATURE_DEVICE_TABLE
     | FEATURE_NVTX_RECORDS
     | FEATURE_MEMORY_KINDS
     | FEATURE_PEER_MEMCPY
-    | FEATURE_RING_RECORDS;
+    | FEATURE_RING_RECORDS
+    | FEATURE_KERNEL_ACTIVITY_ON;
 const UNKNOWN_U32: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,9 +241,20 @@ pub struct CuptiAggregateGroup {
     pub total_bytes: Option<u64>,
 }
 
+/// Kernel activity after STOP. CUPTI before 13.0.1 turns it off only while
+/// no CUDA Graph launch is inside the driver; when one stays, it is left on
+/// until the next capture turns it off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelActivityAfterStop {
+    Off,
+    LeftOn,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CuptiCapture {
     pub nvtx_callbacks_active: bool,
+    /// Whether kernel activity is still enabled after this capture stopped.
+    pub kernel_activity_after_stop: KernelActivityAfterStop,
     /// Peer-to-peer copies (CUPTI `MEMCPY2`) were captured with other copies.
     pub peer_memcpy_captured: bool,
     /// Records came from a ring; a larger `record_offset` than requested
@@ -726,6 +739,11 @@ pub fn decode_capture(bytes: &[u8], session_id: &str) -> Result<CuptiCapture, Cu
         .ok_or(CuptiDecodeError::CounterOverflow)?;
     Ok(CuptiCapture {
         nvtx_callbacks_active: feature_flags & FEATURE_NVTX_RECORDS != 0,
+        kernel_activity_after_stop: if feature_flags & FEATURE_KERNEL_ACTIVITY_ON != 0 {
+            KernelActivityAfterStop::LeftOn
+        } else {
+            KernelActivityAfterStop::Off
+        },
         peer_memcpy_captured: feature_flags & FEATURE_PEER_MEMCPY != 0,
         ring,
         record_offset,
@@ -1474,6 +1492,24 @@ mod tests {
         .expect("capture must decode");
         assert_eq!(decoded.events[0].attributes["name_complete"], false);
         assert!(!decoded.events[1].attributes.contains_key("name_complete"));
+    }
+
+    #[test]
+    fn reports_kernel_activity_left_on() {
+        let mut bytes = capture(&[]);
+        assert_eq!(
+            decode_capture(&bytes, "xp_test")
+                .unwrap()
+                .kernel_activity_after_stop,
+            super::KernelActivityAfterStop::Off
+        );
+        bytes[20..24].copy_from_slice(&super::FEATURE_KERNEL_ACTIVITY_ON.to_le_bytes());
+        assert_eq!(
+            decode_capture(&bytes, "xp_test")
+                .unwrap()
+                .kernel_activity_after_stop,
+            super::KernelActivityAfterStop::LeftOn
+        );
     }
 
     #[test]
