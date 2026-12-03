@@ -27,24 +27,16 @@ PYTORCH_ENV="$(mamba run -n xprobe-pytorch python -c 'import sys; print(sys.pref
 
 ## 3. Package and test locally
 
-A release archive bundles one CUPTI Agent per supported CUDA major:
+A release archive bundles the CLI and one CUPTI Agent per supported CUDA major. Build it with Docker, the same way CI and the release workflow do:
 
 ```bash
-CUDA_PATH=/opt/cuda-12 cmake -S . -B build/cuda12 -G Ninja \
-  -DXPROBE_BUILD_BPF=OFF -DXPROBE_REQUIRE_CUPTI=ON -DXPROBE_CUDA_MAJOR=12
-cmake --build build/cuda12 --target xprobe-cupti
-
-CUDA_PATH=/opt/cuda-13 cmake -S . -B build/cuda13 -G Ninja \
-  -DXPROBE_BUILD_BPF=OFF -DXPROBE_REQUIRE_CUPTI=ON -DXPROBE_CUDA_MAJOR=13
-cmake --build build/cuda13 --target xprobe-cupti
-
-scripts/package-release.sh
+just package        # scripts/build-release.sh
 tests/install/test_install.sh dist/xprobe-*-linux-x86_64.tar.gz
 ```
 
-`package-release.sh` checks both CUPTI SONAMEs, rejects build-time RPATHs, and enforces a `GLIBC_2.34` ceiling on the CLI and both Agents. `test_install.sh` checks glibc 2.34 acceptance / 2.33 rejection, install, Agents, and uninstall.
+`build-release.sh` builds the Agents in NVIDIA's `cuda:*-devel-rockylinux8` images and the CLI in `manylinux_2_28`, all glibc 2.28, then runs `package-release.sh`. That script checks both CUPTI SONAMEs, rejects build-time RPATHs, and enforces a `GLIBC_2.28` ceiling on the CLI and both Agents. `test_install.sh` checks glibc 2.28 acceptance / 2.27 rejection, install, Agents, and uninstall.
 
-On tag push, CI rebuilds both Agents on Ubuntu 22.04, packages and attests the archive + SPDX SBOM, builds the PyPI wheel (`scripts/build-wheel.py`, tested by `tests/install/test_wheel.sh`), publishes to GitHub Releases, and publishes the wheel via PyPI OIDC trusted publishing before re-verifying the downloaded wheel.
+On tag push, the release workflow runs `build-release.sh`, packages and attests the archive + SPDX SBOM, builds the PyPI wheel (`scripts/build-wheel.py`, tested by `tests/install/test_wheel.sh`), publishes to GitHub Releases, and publishes the wheel via PyPI OIDC trusted publishing before re-verifying the downloaded wheel.
 
 ## 4. Verify the public release
 
@@ -54,4 +46,4 @@ A release is complete only after verifying the published archive:
 scripts/verify-public-release.sh X.Y.Z
 ```
 
-This downloads the public archive and checksum, checks the SBOM, repeats the installation test, and inspects every shipped ELF against the `GLIBC_2.34` ceiling.
+This downloads the public archive and checksum, checks the SBOM, repeats the installation test, and inspects every shipped ELF against the `GLIBC_2.28` ceiling.

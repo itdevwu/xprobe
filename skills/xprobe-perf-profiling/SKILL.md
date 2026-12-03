@@ -5,7 +5,7 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
 
 # Profile Linux & ML workloads with xprobe
 
-`xprobe` profiles live Linux CPU, Python, syscall, and CUDA processes (or re-analyzes saved traces). If `xprobe` is not installed yet, install it with `pip install xprobe` (Linux x86_64, glibc ≥ 2.34). When stdout is piped, every command writes one JSON document to stdout alongside raw JSONL artifacts. Run `xprobe <command> --help` for full flags.
+`xprobe` profiles live Linux CPU, Python, syscall, and CUDA processes (or re-analyzes saved traces). If `xprobe` is not installed yet, install it with `pip install xprobe` (Linux x86_64, glibc ≥ 2.28). When stdout is piped, every command writes one JSON document to stdout alongside raw JSONL artifacts. Run `xprobe <command> --help` for full flags.
 
 ## Pick a mode
 

@@ -25,7 +25,7 @@ Run `just --list` for the complete list. Key suites:
 | `just lint-commits` | Commit titles fit in 72 characters and follow emoji conventional commits; bodies wrap at 80 | Checks `origin/master..HEAD`; CI runs it on branches and pull requests, and `gitlint install-hook` runs it on each commit |
 | `just test-agent-contract` | Public CLI shape, schemas, Skill links/flags/fields, analyzer fixtures | Run after CLI/schema/docs/Skill edits |
 | `just test-skill-install` | Real `npx skills` copy into isolated Codex, Claude Code, and Cursor homes | Needs Node.js |
-| `just test-install` | Archive install/uninstall, glibc 2.34 check, wheel/SBOM checks | Offline |
+| `just test-install` | Archive install/uninstall, glibc 2.28 check, wheel/SBOM checks | Offline |
 | `just test-bpf` | Compiles BPF objects without attaching | Offline |
 | `just test-bpf-live` | Live uprobe, syscall, tracepoint, CPython GC USDT, syscall aggregate | Docker (`BPF`/`PERFMON`/`SYS_ADMIN`/`SYS_RESOURCE`, no `--privileged`) |
 | `just test-cpu-live` | Live CPU sampling (native + CPython 3.12+ `-X perf`) | Host with sibling perf permission |

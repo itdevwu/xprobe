@@ -1,10 +1,10 @@
 # Installation
 
-xprobe release packages target Linux x86_64 with glibc 2.34 or newer and include both the CLI and separate CUDA 12 / CUDA 13 CUPTI Agents. No CUDA toolkit is needed to install xprobe; the NVIDIA driver and CUPTI only matter when profiling GPU events.
+xprobe release packages target Linux x86_64 with glibc 2.28 or newer (RHEL/Rocky/Alma 8, Ubuntu 20.04, Debian 11, and newer) and include both the CLI and separate CUDA 12 / CUDA 13 CUPTI Agents. No CUDA toolkit is needed to install xprobe; the NVIDIA driver and CUPTI only matter when profiling GPU events.
 
 ## Python package (recommended)
 
-Published on PyPI as a `manylinux_2_34_x86_64` wheel with zero Python dependencies:
+Published on PyPI as a `manylinux_2_28_x86_64` wheel with zero Python dependencies:
 
 ```bash
 pip install xprobe

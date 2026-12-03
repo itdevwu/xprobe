@@ -12,9 +12,10 @@ package="xprobe-${version}-linux-x86_64"
 stage="${dist_dir}/${package}"
 agent_cuda12=${XPROBE_CUPTI_AGENT_CUDA12:-build/cuda12/cupti/libxprobe-cupti.so}
 agent_cuda13=${XPROBE_CUPTI_AGENT_CUDA13:-build/cuda13/cupti/libxprobe-cupti.so}
-
-cargo build --workspace --release --locked
-scripts/check-glibc-ceiling.sh target/release/xprobe 2.34
+# Release builds pass the CLI built by scripts/build-release.sh.
+cli=${XPROBE_CLI:-target/release/xprobe}
+[[ -n "${XPROBE_CLI:-}" ]] || cargo build --workspace --release --locked
+scripts/check-glibc-ceiling.sh "${cli}" 2.28
 
 verify_agent() {
   local agent=$1
@@ -34,7 +35,7 @@ verify_agent() {
     echo "${agent} contains a build-time RPATH or RUNPATH" >&2
     exit 1
   fi
-  scripts/check-glibc-ceiling.sh "${agent}" 2.34
+  scripts/check-glibc-ceiling.sh "${agent}" 2.28
 }
 
 verify_agent "${agent_cuda12}" 12
@@ -46,7 +47,7 @@ install -d \
   "${stage}/lib/xprobe/cuda12" \
   "${stage}/lib/xprobe/cuda13" \
   "${stage}/include/xprobe"
-install -m 0755 target/release/xprobe "${stage}/bin/xprobe"
+install -m 0755 "${cli}" "${stage}/bin/xprobe"
 install -m 0755 install.sh "${stage}/install.sh"
 install -m 0755 "${agent_cuda12}" \
   "${stage}/lib/xprobe/cuda12/libxprobe-cupti.so"
