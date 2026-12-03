@@ -222,6 +222,41 @@ pub(crate) fn collect_live_measurement(
 ///
 /// Attachment, polling, timeout, CUPTI shutdown, cleanup failures, and
 /// artifact preservation are shared by every exact live measurement.
+/// Refresh and evaluate until the samples, duration, or timeout end the
+/// capture. `Err(status)`: the timeout (`TimedOut`) or duration (`Completed`)
+/// ended it before every edge had a pair; the evaluation after CUPTI stops
+/// reports what matched.
+type LiveLoopResult<O> = Result<Result<(O, SessionStatus), SessionStatus>, CommandFailure>;
+
+fn run_live_loop<E: LiveEvaluator>(
+    collection: &mut LiveCollection,
+    request: &LiveMeasureRequest,
+    evaluator: &E,
+) -> LiveLoopResult<E::Outcome> {
+    loop {
+        refresh_live_sources(collection, request)?;
+        let now = Instant::now();
+        if let Some(result) = evaluate_live_result(collection, evaluator, now)? {
+            return Ok(Ok(result));
+        }
+        let status = if now >= collection.deadline {
+            SessionStatus::TimedOut
+        } else if collection.collection_end.is_some_and(|end| now >= end) {
+            SessionStatus::Completed
+        } else {
+            if collection.socket.is_none() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            continue;
+        };
+        collection.collectors.cancel();
+        if collection.host_captures.is_none() {
+            collection.host_captures = Some(collection.collectors.join()?);
+        }
+        return Ok(Err(status));
+    }
+}
+
 pub(crate) fn collect_live<E: LiveEvaluator>(
     plan: LivePlan,
     request: &LiveMeasureRequest,
@@ -229,25 +264,13 @@ pub(crate) fn collect_live<E: LiveEvaluator>(
 ) -> Result<E::Outcome, CommandFailure> {
     let mut collection = start_live_collection(plan, request)?;
 
-    let outcome = (|| {
-        loop {
-            refresh_live_sources(&mut collection, request)?;
-            let now = Instant::now();
-            if let Some(result) = evaluate_live_result(&collection, evaluator, now)? {
-                break Ok(result);
-            }
-            if now >= collection.deadline {
-                break finish_live_timeout(&mut collection, evaluator);
-            }
-            if collection.socket.is_none() {
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-    })();
+    let outcome = run_live_loop(&mut collection, request, evaluator);
     let cuda_capture = collection.cupti_armed;
     let stop_result = stop_cupti_agent(&mut collection, request);
     let mut execution = match (outcome, stop_result) {
-        (Ok(mut execution), Ok(())) => {
+        (Ok(Err(status)), Ok(())) => finish_live_unmatched(&collection, evaluator, status)?,
+        (Ok(Err(_)), Err(cleanup)) => return Err(cleanup),
+        (Ok(Ok(mut execution)), Ok(())) => {
             if cuda_capture && collection.host_captures.is_some() {
                 let status = execution.1;
                 execution.0 = evaluator.evaluate(
@@ -272,7 +295,7 @@ pub(crate) fn collect_live<E: LiveEvaluator>(
             }
             return Err(error);
         }
-        (Ok(execution), Err(cleanup)) => {
+        (Ok(Ok(execution)), Err(cleanup)) => {
             return Err(cleanup.with_artifact_events(execution.0.into_events()));
         }
         (Err(mut error), Err(cleanup)) => {
@@ -1544,14 +1567,14 @@ pub(crate) fn evaluate_live_result<E: LiveEvaluator>(
     Ok(None)
 }
 
-pub(crate) fn finish_live_timeout<E: LiveEvaluator>(
-    collection: &mut LiveCollection,
+/// Evaluate, after CUPTI stopped, a capture that its timeout (`TimedOut`) or
+/// duration (`Completed`) ended before every edge had a pair.
+fn finish_live_unmatched<E: LiveEvaluator>(
+    collection: &LiveCollection,
     evaluator: &E,
-) -> Result<(E::Outcome, SessionStatus), CommandFailure> {
-    collection.collectors.cancel();
-    if collection.host_captures.is_none() {
-        collection.host_captures = Some(collection.collectors.join()?);
-    }
+    status: SessionStatus,
+) -> Result<E::Outcome, CommandFailure> {
+    let timed_out = status == SessionStatus::TimedOut;
     let mut outcome = evaluator
         .evaluate(
             collection
@@ -1562,7 +1585,7 @@ pub(crate) fn finish_live_timeout<E: LiveEvaluator>(
             true,
         )
         .map_err(|mut error| {
-            if error.code == ErrorCode::NoMatchedSamples {
+            if timed_out && error.code == ErrorCode::NoMatchedSamples {
                 let host_events = collection.host_captures.as_ref().map_or(0, |captures| {
                     captures.iter().map(|capture| capture.events.len()).sum()
                 });
@@ -1589,8 +1612,8 @@ pub(crate) fn finish_live_timeout<E: LiveEvaluator>(
                 error
             }
         })?;
-    outcome.set_status(SessionStatus::TimedOut);
-    Ok((outcome, SessionStatus::TimedOut))
+    outcome.set_status(status);
+    Ok(outcome)
 }
 
 pub(crate) fn measure_live_capture(

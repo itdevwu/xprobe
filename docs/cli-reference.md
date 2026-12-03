@@ -126,7 +126,7 @@ A read-only check of target identity, probe resolution, CUDA filters, correlatio
 
 ## `measure`
 
-A run reads from exactly one source: `--pid` (live), one or more `--input` files (offline), or `--spec`. Live runs need `--samples` or `--duration-ms`. Offline `--input` correlates every event when neither is set. Defaults: `--timeout-ms 30000`, `--max-events 100000`.
+A run reads from exactly one source: `--pid` (live), one or more `--input` files (offline), or `--spec`. Live runs need `--samples` or `--duration-ms`; a duration ends the capture even when an edge has no pair yet, and the result then reports `NO_MATCHED_SAMPLES`. Offline `--input` correlates every event when neither is set. Defaults: `--timeout-ms 30000`, `--max-events 100000`.
 
 ### Examples
 
