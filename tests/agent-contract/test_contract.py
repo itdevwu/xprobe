@@ -161,6 +161,7 @@ EVENT_ATTRIBUTES = {
     "cuda_api_domain",
     "src_memory",
     "dst_memory",
+    "name_complete",
 }
 
 ALL_RESULT_SCHEMAS = [

@@ -51,7 +51,8 @@ const DEVICE_MIG: u32 = 1;
 /// `callback_domain` of an activity start whose time CUPTI did not report.
 const START_UNKNOWN: u32 = 1;
 use xprobe_protocol::{
-    DST_MEMORY_ATTRIBUTE, SRC_MEMORY_ATTRIBUTE, START_UNKNOWN_ATTRIBUTE, start_unknown,
+    DST_MEMORY_ATTRIBUTE, NAME_COMPLETE_ATTRIBUTE, SRC_MEMORY_ATTRIBUTE, START_UNKNOWN_ATTRIBUTE,
+    start_unknown,
 };
 
 /// Give each activity that was running at STOP with an unknown start the
@@ -1074,6 +1075,10 @@ fn decode_record(
     if matches!(kind, 7 | 8) {
         attributes.insert("memset_value".to_owned(), Value::from(read_u32(record, 56)));
     }
+    // A name that fills the record was cut, as long C++ template names are.
+    if is_kernel && name.len() + 1 >= CUPTI_NAME_CAPACITY {
+        attributes.insert(NAME_COMPLETE_ATTRIBUTE.to_owned(), Value::Bool(false));
+    }
     if matches!(kind, 5 | 6) && feature_flags & FEATURE_MEMORY_KINDS != 0 {
         insert_memory_kinds(&mut attributes, record, index)?;
     }
@@ -1457,6 +1462,18 @@ mod tests {
                 .correlation_id,
             Some(42)
         );
+    }
+
+    #[test]
+    fn marks_kernel_names_cut_to_the_record() {
+        let cut = "k".repeat(CUPTI_NAME_CAPACITY - 1);
+        let decoded = decode_capture(
+            &capture(&[record(3, 100, 1, &cut), record(3, 200, 2, "_Z4fullv")]),
+            "xp_test",
+        )
+        .expect("capture must decode");
+        assert_eq!(decoded.events[0].attributes["name_complete"], false);
+        assert!(!decoded.events[1].attributes.contains_key("name_complete"));
     }
 
     #[test]

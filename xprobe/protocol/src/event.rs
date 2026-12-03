@@ -249,6 +249,10 @@ pub const START_UNKNOWN_ATTRIBUTE: &str = "start_unknown";
 pub const SRC_MEMORY_ATTRIBUTE: &str = "src_memory";
 pub const DST_MEMORY_ATTRIBUTE: &str = "dst_memory";
 
+/// Event attribute set to `false` on a kernel whose name was cut to
+/// [`CUDA_RECORD_NAME_MAX_BYTES`].
+pub const NAME_COMPLETE_ATTRIBUTE: &str = "name_complete";
+
 /// Whether an activity start's time is only a lower bound; see
 /// [`START_UNKNOWN_ATTRIBUTE`].
 #[must_use]
