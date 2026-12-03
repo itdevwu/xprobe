@@ -78,6 +78,12 @@ test-cupti-burst-live: build
 test-cupti-burst-live-cuda12: build
     python3 tests/integration/test_cupti_burst.py "{{cuda12_devel_image}}" 50000
 
+test-cupti-graph-stress-live: build
+    python3 tests/integration/test_cupti_graph_stress.py "{{cuda13_devel_image}}" 50 24
+
+test-cupti-graph-stress-live-cuda12: build
+    python3 tests/integration/test_cupti_graph_stress.py "{{cuda12_devel_image}}" 100 24
+
 test-multisource-live: build
     python3 tests/integration/test_multisource.py "{{cuda13_devel_image}}" target/debug/xprobe
 
@@ -117,12 +123,14 @@ test-release-live:
     just test-cpu-live
     just test-cupti-live-cuda12
     just test-cupti-burst-live-cuda12
+    just test-cupti-graph-stress-live-cuda12
     just test-nvtx-live-cuda12
     just test-cupti-live-cuda12-min
     just test-injection-live-cuda12
     just test-multisource-live-cuda12
     just test-cupti-live
     just test-cupti-burst-live
+    just test-cupti-graph-stress-live
     just test-nvtx-live
     just test-injection-live
     just test-multisource-live
