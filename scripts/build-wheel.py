@@ -2,8 +2,9 @@
 """Build the PyPI wheel from a verified release staging directory.
 
 The wheel installs the CLI into the environment's `bin/` and the CUPTI Agents
-into `lib/xprobe/cudaNN/`, preserving the `bin/../lib/xprobe` layout the CLI
-searches. It contains no Python code and supports glibc 2.34 or newer on
+into `libexec/xprobe/cudaNN/`, which the CLI searches as `bin/../libexec/xprobe`.
+`pip install --target` keeps `bin/`, `libexec/`, and `share/` but drops a
+`lib/` data directory, so the Agents do not go there. It contains no Python code and supports glibc 2.34 or newer on
 x86_64, matching the release archive.
 
     scripts/build-wheel.py dist/xprobe-X.Y.Z-linux-x86_64 dist
@@ -43,8 +44,8 @@ CLASSIFIERS = (
 # (path inside the staging directory, install scheme path, mode)
 PAYLOAD = (
     ("bin/xprobe", "scripts/xprobe", 0o755),
-    ("lib/xprobe/cuda12/libxprobe-cupti.so", "data/lib/xprobe/cuda12/libxprobe-cupti.so", 0o755),
-    ("lib/xprobe/cuda13/libxprobe-cupti.so", "data/lib/xprobe/cuda13/libxprobe-cupti.so", 0o755),
+    ("lib/xprobe/cuda12/libxprobe-cupti.so", "data/libexec/xprobe/cuda12/libxprobe-cupti.so", 0o755),
+    ("lib/xprobe/cuda13/libxprobe-cupti.so", "data/libexec/xprobe/cuda13/libxprobe-cupti.so", 0o755),
 )
 SHARED_TREES = ("schemas", "skills")
 
