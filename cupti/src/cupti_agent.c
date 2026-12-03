@@ -3004,7 +3004,8 @@ static int ensure_subscriber(void)
         result = cuptiSubscribe(&subscriber, api_callback, NULL);
         if (result != CUPTI_SUCCESS) {
             report_cupti_error("cuptiSubscribe", result);
-            if (result == CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED) {
+            if (result == CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED ||
+                result == CUPTI_ERROR_MAX_LIMIT_REACHED) {
                 atomic_store_explicit(&stop_reason,
                                       XPROBE_CUPTI_STOP_SUBSCRIBER_CONFLICT,
                                       memory_order_relaxed);
