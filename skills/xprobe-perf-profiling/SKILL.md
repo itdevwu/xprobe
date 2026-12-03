@@ -30,6 +30,7 @@ description: Profile live Linux CPU, CPython (stacks & GIL), syscall, and NVIDIA
 
 - **Standard GPU analysis**: run `scripts/analyze_trace.py trace.jsonl` for per-GPU busy/idle/compute/comm budgets, top idle and stream gaps, vertical slices (`--slice-gap`, `--slice-outlier`, `--around`, `--python-samples`, `--cpu-samples`), and multi-rank comparison (`scripts/analyze_trace.py rank0.jsonl rank1.jsonl ...`).
 - **One-off scripts & RSI loops**: read [data-format.md](references/data-format.md) for stdout keys, artifact paths, JSONL shapes, CPU/Python sample formats, `analyze_trace.py` output fields, API-to-Python-caller joins, cross-process alignment, and quality codes.
+- **PyTorch targets**: read [pytorch.md](references/pytorch.md) for the kernel, launch, NVTX, and Python records each PyTorch mode leaves, how they join, and recipes.
 - **Selectors, policies, tuning & graphs**: read [selectors.md](references/selectors.md) and `examples/` (`request-path-graph.json`, `kernel-duration.json`).
 
 ## Runtime limits & validity checks

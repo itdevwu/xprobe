@@ -28,6 +28,7 @@ test-agent-contract: build
     python3 tests/agent-contract/test_trace_analysis.py
     python3 tests/agent-contract/test_multi_process_workflow.py
     python3 tests/agent-contract/test_workflow_routes.py
+    python3 tests/agent-contract/test_pytorch_reference.py target/debug/xprobe
 
 test-skill-install:
     tests/agent-contract/test_skill_install.sh
@@ -97,6 +98,9 @@ test-pytorch-live: build
 
 test-pytorch-cuda-live: build
     if [[ -n "${PYTORCH_ENV:-}" ]]; then python3 tests/integration/test_pytorch_cuda.py --image "{{cuda12_devel_image}}" --pytorch-env "${PYTORCH_ENV}"; else python3 tests/integration/test_pytorch_cuda.py --image "{{pytorch_image}}"; fi
+
+capture-pytorch-fixtures: build
+    python3 tests/integration/capture_pytorch_fixtures.py --image "{{pytorch_image}}"
 
 test-triage-live: build
     if [[ -n "${PYTORCH_ENV:-}" ]]; then python3 tests/integration/test_triage.py --image "{{cuda12_devel_image}}" --pytorch-env "${PYTORCH_ENV}"; else python3 tests/integration/test_triage.py --image "{{pytorch_image}}"; fi
