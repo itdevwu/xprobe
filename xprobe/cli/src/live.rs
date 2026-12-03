@@ -947,6 +947,11 @@ pub(crate) fn resolve_agent_path(
             "../lib/xprobe/cuda{}/libxprobe-cupti.so",
             cupti.major
         )),
+        // Where the PyPI wheel installs it.
+        parent.join(format!(
+            "../libexec/xprobe/cuda{}/libxprobe-cupti.so",
+            cupti.major
+        )),
         parent.join(format!("cuda{}/libxprobe-cupti.so", cupti.major)),
         PathBuf::from(format!(
             "build/cupti/cuda{}/libxprobe-cupti.so",

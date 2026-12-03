@@ -13,7 +13,7 @@ xprobe --version
 
 For pre-releases (`X.Y.Z.devN`), pass `--pre` (`pip install --pre xprobe`).
 
-`pip` installs `xprobe` into `<env>/bin/` and the CUPTI Agents into `<env>/lib/xprobe/cuda12` and `cuda13` (the layout the CLI searches automatically), plus `schemas/` and `skills/` under `<env>/share/xprobe`. This works in virtualenvs, conda/mamba, and `pip install --user`.
+`pip` installs `xprobe` into `<env>/bin/` and the CUPTI Agents into `<env>/libexec/xprobe/cuda12` and `cuda13` (the CLI looks there automatically), plus `schemas/` and `skills/` under `<env>/share/xprobe`. This works in virtualenvs, conda/mamba, `pip install --user`, and `pip install --target DIR` (run `DIR/bin/xprobe`).
 
 ## Standalone release archive
 
