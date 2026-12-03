@@ -247,7 +247,17 @@ fn effective_perf_check(
             )),
         };
     }
-    report.checks.perf_event_paranoid.clone()
+    let mut check = report.checks.perf_event_paranoid.clone();
+    // doctor allows perf_event_paranoid=2 for the caller's own processes;
+    // this target belongs to another user.
+    if check.status == CheckStatus::Available {
+        check.status = CheckStatus::Restricted;
+        check.detail = Some(format!(
+            "the target runs as another user; sampling it needs CAP_PERFMON or CAP_SYS_ADMIN; perf_event_paranoid={}",
+            check.detail.as_deref().unwrap_or("unknown")
+        ));
+    }
+    check
 }
 
 fn python_symbolization_status(
@@ -331,5 +341,30 @@ fn warning(code: &str, message: &str) -> Warning {
         code: code.to_owned(),
         message: message.to_owned(),
         details: BTreeMap::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xprobe_protocol::{CheckResult, CheckStatus};
+
+    use super::effective_perf_check;
+
+    #[test]
+    fn allows_paranoid_two_only_for_the_callers_own_processes() {
+        let mut report = crate::doctor::run().unwrap();
+        report.capabilities.uprobe = false;
+        report.environment.effective_uid = 1000;
+        report.checks.perf_event_paranoid = CheckResult {
+            status: CheckStatus::Available,
+            detail: Some("2".to_owned()),
+        };
+        assert_eq!(
+            effective_perf_check(&report, 1000).status,
+            CheckStatus::Available
+        );
+        let other_user = effective_perf_check(&report, 1001);
+        assert_eq!(other_user.status, CheckStatus::Restricted);
+        assert!(other_user.detail.unwrap().contains("another user"));
     }
 }
