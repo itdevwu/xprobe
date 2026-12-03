@@ -51,8 +51,19 @@ for round in $(seq 1 "${rounds}"); do
     >"${output}/graph-stress-round.json" 2>>"${output}/graph-stress-measure.stderr"
   status=$?
   set -e
-  sleep 0.2
+  # A deadlocked target never beats again; a briefly stalled host only delays
+  # the next beat. Wait up to 10 s and record any wait over 1 s.
+  waited=0
   after=$(beats)
+  while [[ ${after} -le ${before} && ${waited} -lt 200 ]]; do
+    sleep 0.05
+    waited=$((waited + 1))
+    after=$(beats)
+  done
+  if [[ ${waited} -gt 20 ]]; then
+    echo "round ${round}: heartbeat advanced after $((waited * 50)) ms" \
+      >>"${output}/graph-stress-stalls"
+  fi
   if [[ ${status} -ne 0 || ${after} -le ${before} ]]; then
     echo "round ${round}: measure exit ${status}, heartbeat ${before} -> ${after}" \
       >"${output}/graph-stress-failure"
