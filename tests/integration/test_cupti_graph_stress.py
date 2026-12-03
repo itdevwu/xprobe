@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Repeated captures against a tight CUDA Graph replay loop neither hang nor
+crash the target, and every STOP turns kernel activity off. CUPTI before
+13.0.1 deadlocked here when the Agent turned it off while a graph launch was
+inside the driver."""
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+
+def main() -> None:
+    if len(sys.argv) != 4:
+        raise SystemExit("usage: test_cupti_graph_stress.py <container-image> <rounds> <nodes>")
+    rounds = int(sys.argv[2])
+    workspace = pathlib.Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory(prefix="xprobe-graph-stress-") as directory:
+        output = pathlib.Path(directory)
+        completed = subprocess.run(
+            [
+                "docker", "run", "--rm", "--gpus", "all",
+                "--volume", f"{workspace}:/workspace:ro",
+                "--volume", f"{output}:/output",
+                "--workdir", "/workspace",
+                sys.argv[1],
+                "/workspace/tests/integration/run-cupti-graph-stress-live.sh",
+                "/output", sys.argv[2], sys.argv[3],
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode != 0:
+            sys.stdout.write(completed.stdout)
+            sys.stderr.write(completed.stderr)
+            raise SystemExit(completed.returncode)
+        failure = output / "graph-stress-failure"
+        assert not failure.exists(), failure.read_text()
+        done = int((output / "graph-stress-completed").read_text())
+        assert done == rounds, (done, rounds)
+        last = json.loads((output / "graph-stress-round.json").read_text())
+        assert last["ok"] is True, last
+        observed = last["collection"]["observed_activities"]
+        assert observed > 0, last["collection"]
+        # Every STOP turned kernel activity off between graph launches.
+        target_stderr = (output / "graph-stress-target.stderr").read_text()
+        assert "kernel activity stays on" not in target_stderr, target_stderr
+        assert all(
+            warning["code"] != "CUPTI_KERNEL_ACTIVITY_LEFT_ON" for warning in last["warnings"]
+        ), last["warnings"]
+    print(json.dumps({"ok": True, "rounds": done, "last_observed_activities": observed}))
+
+
+if __name__ == "__main__":
+    main()

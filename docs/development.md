@@ -34,6 +34,7 @@ Run `just --list` for the complete list. Key suites:
 | `just test-cupti-live` / `-cuda12` / `-cuda12-min` | Live CUPTI ABI, kernel/memcpy/memset, and CUDA 12.0 min-compat | Pinned CUDA 13.3 / 12.9 / 12.0 images |
 | `just test-nvtx-live` / `-cuda12` | Startup NVTX injection, nested/process ranges, truncation, logical stop reuse | Pinned CUDA 13 / 12 images |
 | `just test-injection-live` / `-cuda12` | Live ptrace injection, stop, and reactivation twice | Adds `SYS_PTRACE`, no `--privileged` |
+| `just test-cupti-graph-stress-live` / `-cuda12` | Repeated kernel captures against a tight CUDA Graph replay loop; the target must keep running | Pinned CUDA 13.3 / 12.9 images |
 | `just test-multisource-live` / `-cuda12` | Combined host uprobe + CUPTI capture and repeated `ARM`/`STOP` | Needs GPU + BPF |
 | `just test-trigger-live` | Ring capture for idle, stream gap, duration, and latency triggers | Needs GPU |
 | `just test-pytorch-symbols` | Real CPython / native extension / `libtorch` C++ symbol resolution | Set `PYTORCH_PYTHON=/path/to/python` |
