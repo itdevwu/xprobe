@@ -17,6 +17,7 @@ Release packages ship separate builds linked to `libcupti.so.12` and `libcupti.s
    - `STOP` keeps the control socket open so a preloaded Agent can handle later captures.
    - `CLOSE` (used after automatic injection) also removes the private socket.
    - Neither path calls `dlclose`: unloading callback code in a live CUDA process is unsafe.
+   - A child forked from the target inherits the Agent's exit handler but not its control thread or CUDA state. The handler does nothing in a child, so the child's exit leaves the parent's control socket and capture alone.
    - After a capture the Agent stays mapped with CUPTI callbacks and activity off, and keeps the last capture's record buffers: 200 bytes per `--max-events` record, plus as much again for a trigger's ring snapshot, until the next capture replaces them or the target exits.
    - A later `measure` reads the start function from the mapped Agent's file. If that file was deleted, as when a temporary venv is removed, it asks the target's loader for the Agent by the name it was loaded under (`dlopen` with `RTLD_NOLOAD`), so later captures still work. `validate` warns `CUPTI_AGENT_ALREADY_LOADED` with `agent_path` and `file_deleted`.
 

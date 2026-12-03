@@ -1,12 +1,15 @@
 // Replays a CUDA Graph of empty kernels in a tight loop until <stop> exists,
 // writing the replay count to <heartbeat> every 1000 replays. A target that
-// stops advancing its heartbeat is hung.
+// stops advancing its heartbeat is hung. Before it reports ready, it forks a
+// child that exits through atexit, as a fork-based worker pool would; the
+// Agent in the parent must keep its control socket.
 //
 //   cuda_graph_replay_fixture <ready> <stop> <heartbeat> <nodes>
 #include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
@@ -46,6 +49,24 @@ void beat(const char *path, unsigned long long replays) {
     }
 }
 
+void fork_and_exit_child() {
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    if (child < 0) {
+        std::perror("fork");
+        std::exit(1);
+    }
+    if (child == 0) {
+        std::exit(0);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+        std::fprintf(stderr, "forked child did not exit cleanly: status %d\n", status);
+        std::exit(1);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -66,6 +87,7 @@ int main(int argc, char **argv) {
     check(cudaGraphInstantiate(&exec, graph, 0), "cudaGraphInstantiate");
     check(cudaGraphLaunch(exec, stream), "cudaGraphLaunch");
     check(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+    fork_and_exit_child();
     touch(argv[1]);
 
     unsigned long long replays = 0;

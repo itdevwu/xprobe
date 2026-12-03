@@ -2,7 +2,8 @@
 """Repeated captures against a tight CUDA Graph replay loop neither hang nor
 crash the target, and every STOP turns kernel activity off. CUPTI before
 13.0.1 deadlocked here when the Agent turned it off while a graph launch was
-inside the driver."""
+inside the driver. The target forks a child that exits before the first
+capture; the Agent's control socket must survive it."""
 
 import json
 import pathlib
@@ -47,6 +48,7 @@ def main() -> None:
         # Every STOP turned kernel activity off between graph launches.
         target_stderr = (output / "graph-stress-target.stderr").read_text()
         assert "kernel activity stays on" not in target_stderr, target_stderr
+        assert "snapshot accept failed" not in target_stderr, target_stderr[:2000]
         assert all(
             warning["code"] != "CUPTI_KERNEL_ACTIVITY_LEFT_ON" for warning in last["warnings"]
         ), last["warnings"]
