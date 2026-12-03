@@ -39,7 +39,7 @@ Use file offsets (not runtime virtual addresses) for `+0x<offset>`. Re-validate 
 
 `validate` returns `policy_recommendation` with compatible alternatives; `measure` never overrides `--match` silently.
 
-**API ↔ GPU activity**: a kernel, copy, or memset carries the `correlation_id` of the outermost API call that issued it, so `cuda:runtime_api:cudaMemcpyAsync:entry` → `cuda:memcpy_start` pairs exactly. A Driver API endpoint matches only work issued through the Driver API directly (`validate` warns `DRIVER_API_CORRELATION`). One call that issues several activities, such as `cudaGraphLaunch`, counts as ambiguous instead of a pair.
+**API ↔ GPU activity**: a kernel, copy, or memset carries the `correlation_id` of the outermost API call that issued it, so `cuda:runtime_api:cudaMemcpyAsync:entry` → `cuda:memcpy_start` pairs exactly. A Driver API endpoint matches only work issued through the Driver API directly (`validate` warns `DRIVER_API_CORRELATION`). One call that issues several activities, such as `cudaGraphLaunch` replaying a CUDA Graph, pairs with each of them.
 
 ## JSON specs & measurement graphs
 

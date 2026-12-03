@@ -1270,11 +1270,18 @@ fn correlate_exact<'a>(starts: &[&'a Event], ends: &[&'a Event]) -> Outcome<'a> 
             unmatched_start += group.len() as u64;
             continue;
         };
-        if group.len() != end_group.len() {
+        // One API call issues every activity under its correlation ID, as a
+        // CUDA Graph launch does for each node: pair it with each of them.
+        let fan_out = group.len() == 1
+            && is_cuda_api(group[0])
+            && end_group.iter().all(|end| is_gpu_activity(end));
+        if group.len() != end_group.len() && !fan_out {
             ambiguous += group.len().max(end_group.len()) as u64;
             continue;
         }
-        for (start, end) in group.iter().zip(end_group) {
+        let starts = std::iter::repeat_n(group[0], usize::from(fan_out) * end_group.len())
+            .chain(if fan_out { &[][..] } else { &group[..] }.iter().copied());
+        for (start, end) in starts.zip(end_group) {
             if let Some(latency) = end.timestamp_ns.checked_sub(start.timestamp_ns) {
                 pairs.push(Pair {
                     start,
@@ -1554,6 +1561,25 @@ fn sort_timeline(timeline: &mut [&Event]) {
             event.sequence,
         )
     });
+}
+
+fn is_cuda_api(event: &Event) -> bool {
+    matches!(
+        event.event_type,
+        EventType::CudaApiEntry | EventType::CudaApiExit
+    )
+}
+
+fn is_gpu_activity(event: &Event) -> bool {
+    matches!(
+        event.event_type,
+        EventType::GpuKernelStart
+            | EventType::GpuKernelEnd
+            | EventType::GpuMemcpyStart
+            | EventType::GpuMemcpyEnd
+            | EventType::GpuMemsetStart
+            | EventType::GpuMemsetEnd
+    )
 }
 
 /// An activity's family, correlation ID, and kernel name. Graph nodes can
@@ -1910,6 +1936,38 @@ mod tests {
         let end = event(EventType::GpuKernelEnd, 150, 3);
         let result = measure(&[start, end], &options(MatchPolicy::Exact)).unwrap();
         assert_eq!(result.measurement.samples.matched, 1);
+    }
+
+    #[test]
+    fn exact_matching_pairs_a_graph_launch_with_each_kernel_it_issued() {
+        let mut launch = event(EventType::CudaApiEntry, 100, 9);
+        launch.source = EventSource::CuptiCallback;
+        launch.clock_domain = ClockDomain::HostMonotonic;
+        launch.attributes.insert(
+            "cuda_api_domain".to_owned(),
+            serde_json::Value::String("runtime_api".to_owned()),
+        );
+        launch.attributes.insert(
+            "cuda_api_name".to_owned(),
+            serde_json::Value::String("cudaGraphLaunch".to_owned()),
+        );
+        let kernel = |timestamp| {
+            let mut event = event(EventType::GpuKernelStart, timestamp, 9);
+            event.clock_domain = ClockDomain::CuptiNormalizedToHostMonotonic;
+            event
+        };
+        let events = vec![launch, kernel(150), kernel(170), kernel(220)];
+        let mut options = options(MatchPolicy::Exact);
+        options.start_selector = "cuda:runtime_api:cudaGraphLaunch:entry".to_owned();
+        options.end_selector = "cuda:kernel_start:name~test.*".to_owned();
+        options.samples = None;
+        options.duration = Some(Duration::from_secs(1));
+
+        let result = measure(&events, &options).unwrap();
+        assert_eq!(result.measurement.samples.matched, 3);
+        assert_eq!(result.measurement.samples.ambiguous, 0);
+        assert_eq!(result.measurement.latency_ns.min, 50);
+        assert_eq!(result.measurement.latency_ns.max, 120);
     }
 
     #[test]
