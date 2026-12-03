@@ -160,6 +160,9 @@ static _Atomic uint64_t completed_buffers;
 static _Atomic int agent_status = XPROBE_CUPTI_AGENT_UNAVAILABLE;
 static _Atomic int capture_state = XPROBE_CUPTI_CAPTURE_IDLE;
 static _Atomic int stop_reason = XPROBE_CUPTI_STOP_NONE;
+/* Set when STOP starts, so API and NVTX calls made while the activity
+ * buffers flush stay out of the capture; cleared on ARM. */
+static _Atomic int callbacks_stopped;
 static _Atomic unsigned int last_cupti_result;
 static _Atomic int output_written;
 static uint32_t runtime_cupti_version;
@@ -233,6 +236,7 @@ _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, correlationId) == 60U,
                "PtoP4 correlationId");
 
 static int shutdown_agent(void);
+static int disable_activities(void);
 static void read_device_table(void);
 static int activate_capture(void);
 
@@ -318,6 +322,8 @@ static int allocate_capture(uint64_t capacity, int needs_nvtx)
 static void reset_capture(void)
 {
     uint64_t index;
+
+    atomic_store_explicit(&callbacks_stopped, 0, memory_order_relaxed);
 
     if (capture_mode == XPROBE_CUPTI_CAPTURE_AGGREGATE) {
         for (index = 0U; index < record_capacity; ++index) {
@@ -1264,7 +1270,8 @@ static void CUPTIAPI api_callback(void *userdata, CUpti_CallbackDomain domain,
     uint64_t timestamp_ns;
 
     (void)userdata;
-    if (agent_driver_call != 0) {
+    if (agent_driver_call != 0 ||
+        atomic_load_explicit(&callbacks_stopped, memory_order_relaxed) != 0) {
         return;
     }
     if (domain == CUPTI_CB_DOMAIN_NVTX) {
@@ -1580,9 +1587,10 @@ static void CUPTIAPI activity_buffer_completed(CUcontext context, uint32_t strea
             remember_cupti_error(result);
             break;
         }
+        /* Nothing more is recorded once the capture stopped or filled. */
         if (atomic_load_explicit(&capture_state, memory_order_relaxed) !=
             XPROBE_CUPTI_CAPTURE_ACTIVE) {
-            continue;
+            break;
         }
         if (activity->kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) {
             enqueue_kernel_activity(activity);
@@ -2326,8 +2334,15 @@ static int stop_capture(void)
 {
     int status = XPROBE_CUPTI_AGENT_READY;
 
+    atomic_store_explicit(&callbacks_stopped, 1, memory_order_relaxed);
     if (enabled_activity_mask != 0U) {
-        status = flush_activity_buffers(1, 1);
+        /* Stop new activity before delivering what was recorded: under
+         * sustained GPU work the buffers never go quiet otherwise, and the
+         * capture keeps filling while it flushes. */
+        status = disable_activities();
+        if (status == XPROBE_CUPTI_AGENT_READY) {
+            status = flush_activity_buffers(1, 1);
+        }
     }
     /* Disable callbacks and activity even after a failed flush; the failed
      * capture state already tells the caller the records are incomplete. */
