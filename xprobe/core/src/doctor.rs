@@ -70,7 +70,9 @@ pub fn run() -> Result<CapabilityReport, DoctorError> {
         .into_owned();
 
     let btf = path_check("/sys/kernel/btf/vmlinux")?;
-    let perf_event_paranoid = integer_setting_check("/proc/sys/kernel/perf_event_paranoid", 1)?;
+    // At 2 an unprivileged user can still sample the user space of its own
+    // processes, which is all --cpu-sample asks for.
+    let perf_event_paranoid = integer_setting_check("/proc/sys/kernel/perf_event_paranoid", 2)?;
     let ptrace_scope = integer_setting_check("/proc/sys/kernel/yama/ptrace_scope", 0)?;
     let kernel_lockdown = lockdown_check()?;
     let ebpf_permissions = ebpf_permission_check(effective_capabilities);
