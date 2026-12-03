@@ -20,7 +20,7 @@ For pre-releases (`X.Y.Z.devN`), pass `--pre` (`pip install --pre xprobe`).
 Install to `~/.local` without Python or root:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL \
+curl -fsSL \
   https://raw.githubusercontent.com/itdevwu/xprobe/v0.7.1/install.sh | sh
 ```
 
@@ -37,7 +37,7 @@ The script downloads the release tarball and `.sha256`, verifies the digest, and
 Add `~/.local/bin` to `PATH` if needed. To install elsewhere, download and pass `--prefix` (use `sudo` for system directories like `/opt/xprobe` or `/usr/local`; the script never elevates privileges itself):
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSLO \
+curl -fsSLO \
   https://raw.githubusercontent.com/itdevwu/xprobe/v0.7.1/install.sh
 sh install.sh --prefix /opt/xprobe
 ```
@@ -49,9 +49,9 @@ version=0.7.1
 base=https://github.com/itdevwu/xprobe/releases/download/v$version
 archive=xprobe-$version-linux-x86_64.tar.gz
 
-curl --proto '=https' --tlsv1.2 -fLO "$base/$archive"
-curl --proto '=https' --tlsv1.2 -fLO "$base/$archive.sha256"
-curl --proto '=https' --tlsv1.2 -fLO "$base/${archive%.tar.gz}.spdx.json"
+curl -fLO "$base/$archive"
+curl -fLO "$base/$archive.sha256"
+curl -fLO "$base/${archive%.tar.gz}.spdx.json"
 sha256sum --check "$archive.sha256"
 gh attestation verify "$archive" \
   --repo itdevwu/xprobe \

@@ -42,14 +42,7 @@ Traditional profilers are built for human eyes and GUIs: bulky traces, slow expo
 pip install xprobe
 ```
 
-Or install the standalone release archive to `~/.local` (no Python required):
-
-```bash
-curl --proto '=https' --tlsv1.2 -fsSL \
-  https://raw.githubusercontent.com/itdevwu/xprobe/v0.7.1/install.sh | sh
-```
-
-Both ship the CLI plus CUDA 12 and CUDA 13 CUPTI Agents. See [Installation](docs/installation.md) for custom prefixes, upgrades, and verification.
+Ships the CLI plus CUDA 12 and CUDA 13 CUPTI Agents (zero Python dependencies). For the standalone archive installer (no Python required), custom prefixes, upgrades, and verification, see [Installation](docs/installation.md).
 
 ### AI Agent Skill (Claude Code, Codex, Cursor)
 
@@ -58,6 +51,17 @@ npx skills add itdevwu/xprobe
 ```
 
 Installs the [`xprobe-perf-profiling`](skills/xprobe-perf-profiling/SKILL.md) skill from [skills.sh](https://skills.sh) with artifact layouts, scripting recipes, and the bundled `analyze_trace.py` analyzer. To pin a release, see [Installation](docs/installation.md#ai-agent-skill).
+
+## 📊 Measured overhead
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/xprobe-bench-dark.svg">
+    <img alt="Measured xprobe profiling overhead across Python external sampling, CPU sampling, uprobes, CUPTI, perf, and py-spy" src="docs/assets/xprobe-bench-light.svg" width="880">
+  </picture>
+</p>
+
+<p align="center"><sub>2 s runs per case; lower is better (1.00x = zero overhead). See <a href="docs/benchmarks.md">Benchmarks</a> for full methodology, stress numbers, and reproducible recipes.</sub></p>
 
 ## 🚀 Quick examples
 
@@ -97,17 +101,6 @@ skills/xprobe-perf-profiling/scripts/analyze_trace.py rank0.jsonl rank1.jsonl ra
 ```
 
 Because concurrent captures on one host share `CLOCK_MONOTONIC`, you can also join traces across different processes (for example, an API/scheduler process and its GPU workers) in a few lines of Python, or re-correlate saved Event JSONL offline with `xprobe measure --input`.
-
-## 📊 Measured overhead
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/xprobe-bench-dark.svg">
-    <img alt="Measured xprobe profiling overhead across Python external sampling, CPU sampling, uprobes, CUPTI, perf, and py-spy" src="docs/assets/xprobe-bench-light.svg" width="880">
-  </picture>
-</p>
-
-<p align="center"><sub>2 s runs per case; lower is better (1.00x = zero overhead). See <a href="docs/benchmarks.md">Benchmarks</a> for full methodology, stress numbers, and reproducible recipes.</sub></p>
 
 ## 🛠️ Commands & runtime notes
 
