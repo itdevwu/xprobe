@@ -348,6 +348,9 @@ pub(crate) fn collect_live<E: LiveEvaluator>(
             details,
         });
     }
+    if let Some(warning) = kernel_activity_warning(&collection) {
+        execution.push_warning(warning);
+    }
     Ok(execution)
 }
 
@@ -403,6 +406,9 @@ pub(crate) fn collect_live_aggregate(
     let mut result = aggregate_inventory_result(capture, request)?;
     if collection.agent_injected {
         result.warnings.push(injection_warning(&collection));
+    }
+    if let Some(warning) = kernel_activity_warning(&collection) {
+        result.warnings.push(warning);
     }
     Ok(result)
 }
@@ -1518,6 +1524,23 @@ pub(crate) fn validate_aggregate_capture(
         ));
     }
     Ok(())
+}
+
+/// CUPTI before 13.0.1 turns kernel tracing off at STOP only while no CUDA
+/// Graph launch is inside the driver; this capture could not, so the target
+/// keeps tracing kernels until the next capture turns it off.
+pub(crate) fn kernel_activity_warning(collection: &LiveCollection) -> Option<Warning> {
+    collection
+        .latest_cuda
+        .as_ref()
+        .is_some_and(|capture| {
+            capture.kernel_activity_after_stop == cupti::KernelActivityAfterStop::LeftOn
+        })
+        .then(|| Warning {
+            code: "CUPTI_KERNEL_ACTIVITY_LEFT_ON".to_owned(),
+            message: "CUPTI before 13.0.1 could not turn kernel tracing off safely after this capture; the target keeps tracing kernels, at about 0.3-0.9 us per kernel launch or CUDA Graph node, until the next capture turns it off. The target's stderr names the reason".to_owned(),
+            details: BTreeMap::new(),
+        })
 }
 
 pub(crate) fn injection_warning(collection: &LiveCollection) -> Warning {
