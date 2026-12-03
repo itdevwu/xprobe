@@ -717,7 +717,7 @@ pub(crate) fn arm_cupti_capture(
             true,
         )
         .with_hint(
-            "stop torch.profiler, Nsight Systems, Nsight Compute, or cuda-gdb in the target, then retry",
+            "Nsight Systems, Nsight Compute, and cuda-gdb hold it while attached; torch.profiler keeps it after its first run unless the target set TEARDOWN_CUPTI=1",
         );
         return cleanup_failed_arm(activation, request, failure);
     }

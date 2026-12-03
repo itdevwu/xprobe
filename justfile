@@ -105,6 +105,9 @@ test-pytorch-live: build
 test-pytorch-cuda-live: build
     if [[ -n "${PYTORCH_ENV:-}" ]]; then python3 tests/integration/test_pytorch_cuda.py --image "{{cuda12_devel_image}}" --pytorch-env "${PYTORCH_ENV}"; else python3 tests/integration/test_pytorch_cuda.py --image "{{pytorch_image}}"; fi
 
+test-pytorch-profiler-live: build
+    python3 tests/integration/test_pytorch_profiler_handoff.py "{{pytorch_image}}"
+
 capture-pytorch-fixtures: build
     python3 tests/integration/capture_pytorch_fixtures.py --image "{{pytorch_image}}"
 
@@ -138,6 +141,7 @@ test-release-live:
     just test-python-sample-live
     just test-pytorch-live
     just test-pytorch-cuda-live
+    just test-pytorch-profiler-live
     just test-triage-live
     just benchmark-gpu
     just benchmark-aggregate

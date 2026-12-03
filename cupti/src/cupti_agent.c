@@ -209,7 +209,6 @@ static CUpti_SubscriberHandle subscriber;
 static int subscriber_active;
 static int agent_initialized;
 static uint32_t enabled_activity_mask;
-static int activity_callbacks_registered;
 /* The process that registered finalize_agent; a forked child skips it. */
 static pid_t agent_pid;
 static char output_path[PATH_MAX];
@@ -3071,10 +3070,8 @@ static int enable_activity(uint32_t bit, CUpti_ActivityKind kind)
 {
     CUptiResult result;
 
-    /* Kernel activity can stay enabled from an earlier capture. */
-    if ((enabled_activity_mask & bit) != 0U) {
-        return XPROBE_CUPTI_AGENT_READY;
-    }
+    /* Enable even when kernel activity stayed on from an earlier capture:
+     * another profiler may have turned it off since. */
     result = cuptiActivityEnable(kind);
     if (result != CUPTI_SUCCESS) {
         report_cupti_error("cuptiActivityEnable", result);
@@ -3326,17 +3323,14 @@ static int activate_capture(void)
             return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
         }
 #endif
-        /* Once registered, the callbacks stay; kernel activity may still
-         * be enabled from an earlier capture. */
-        if (activity_callbacks_registered == 0) {
-            result = cuptiActivityRegisterCallbacks(activity_buffer_requested,
-                                                    activity_buffer_completed);
-            if (result != CUPTI_SUCCESS) {
-                report_cupti_error("cuptiActivityRegisterCallbacks", result);
-                shutdown_agent();
-                return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
-            }
-            activity_callbacks_registered = 1;
+        /* Register on every capture: another profiler may have replaced
+         * the process-wide buffer callbacks since the last one. */
+        result = cuptiActivityRegisterCallbacks(activity_buffer_requested,
+                                                activity_buffer_completed);
+        if (result != CUPTI_SUCCESS) {
+            report_cupti_error("cuptiActivityRegisterCallbacks", result);
+            shutdown_agent();
+            return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
         }
     }
     if (needs_kernel != 0 &&

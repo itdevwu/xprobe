@@ -31,7 +31,7 @@ The Agent serves one xprobe session at a time. The session that sends `ARM` owns
 - If the owner exited without `STOP`, the next session takes over and the Agent logs it on the target's stderr.
 - If the owner's PID is not visible in the target's PID namespace, the Agent cannot track it and does not refuse other sessions.
 
-CUPTI allows one subscriber per process. If torch.profiler, Nsight Systems, Nsight Compute, or cuda-gdb holds it, `ARM` fails with stop reason `7` (`XPROBE_CUPTI_STOP_SUBSCRIBER_CONFLICT`), and the CLI names those tools in its hint. After a normal `STOP` the Agent unsubscribes, so those tools work again. A target started with `NVTX_INJECTION64_PATH` keeps the Agent's subscriber for its lifetime (see below).
+CUPTI allows one subscriber per process. If torch.profiler, Nsight Systems, Nsight Compute, or cuda-gdb holds it, `ARM` fails with stop reason `7` (`XPROBE_CUPTI_STOP_SUBSCRIBER_CONFLICT`), and the CLI names those tools in its hint. Nsight tools and cuda-gdb hold the subscriber while attached. torch.profiler keeps it after its first run until the process exits, unless the target runs with `TEARDOWN_CUPTI=1`. After a normal `STOP` the Agent unsubscribes, so those tools work again, and every `ARM` registers the Agent's activity buffer callbacks and activity kinds again, so a capture after another profiler released CUPTI still receives records. A target started with `NVTX_INJECTION64_PATH` keeps the Agent's subscriber for its lifetime (see below).
 
 ### NVTX ranges
 
