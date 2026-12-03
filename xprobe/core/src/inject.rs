@@ -328,7 +328,7 @@ fn resolve_runtime_symbol(
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or("");
-        if !name.starts_with("libc.so") && !name.starts_with("libdl.so") {
+        if !is_runtime_library(name) {
             continue;
         }
         if let Ok(probe) = resolve::run(report, &format!("uprobe:{path}:{symbol}:entry")) {
@@ -336,6 +336,20 @@ fn resolve_runtime_symbol(
         }
     }
     Err(InjectError::MissingRuntimeSymbol(symbol))
+}
+
+/// libc or libdl as the target maps it: `libc.so.6` since glibc 2.34,
+/// `libc-2.28.so` before.
+fn is_runtime_library(name: &str) -> bool {
+    ["libc", "libdl"].iter().any(|library| {
+        name.strip_prefix(library).is_some_and(|rest| {
+            rest.starts_with(".so")
+                || rest
+                    .strip_prefix('-')
+                    .and_then(|version| version.strip_suffix(".so"))
+                    .is_some()
+        })
+    })
 }
 
 /// The path the target loaded the Agent from, as its maps name it without a
@@ -589,6 +603,21 @@ impl Drop for RemoteProcess {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_libc_and_libdl_under_old_and_new_glibc_names() {
+        for name in ["libc.so.6", "libdl.so.2", "libc-2.28.so", "libdl-2.28.so"] {
+            assert!(super::is_runtime_library(name), "{name}");
+        }
+        for name in [
+            "libcuda.so.1",
+            "libcupti.so.13",
+            "libc-client.so.2007",
+            "libdl-x.txt",
+        ] {
+            assert!(!super::is_runtime_library(name), "{name}");
+        }
+    }
+
     use std::{process::Command, thread, time::Duration};
 
     use super::{InjectError, RemoteProcess, resolve_runtime_symbol};
