@@ -52,7 +52,18 @@ def main() -> None:
         assert all(
             warning["code"] != "CUPTI_KERNEL_ACTIVITY_LEFT_ON" for warning in last["warnings"]
         ), last["warnings"]
-    print(json.dumps({"ok": True, "rounds": done, "last_observed_activities": observed}))
+        stalls_file = output / "graph-stress-stalls"
+        stalls = stalls_file.read_text().splitlines() if stalls_file.exists() else []
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "rounds": done,
+                "last_observed_activities": observed,
+                "heartbeat_stalls": stalls,
+            }
+        )
+    )
 
 
 if __name__ == "__main__":
