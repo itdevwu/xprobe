@@ -224,8 +224,7 @@ pub(crate) fn collect_live_measurement(
 /// artifact preservation are shared by every exact live measurement.
 /// Refresh and evaluate until the samples, duration, or timeout end the
 /// capture. `Err(status)`: the timeout (`TimedOut`) or duration (`Completed`)
-/// ended it before every edge had a pair; the evaluation after CUPTI stops
-/// reports what matched.
+/// ended it, and the evaluation after CUPTI stops reports what matched.
 type LiveLoopResult<O> = Result<Result<(O, SessionStatus), SessionStatus>, CommandFailure>;
 
 fn run_live_loop<E: LiveEvaluator>(
@@ -233,18 +232,26 @@ fn run_live_loop<E: LiveEvaluator>(
     request: &LiveMeasureRequest,
     evaluator: &E,
 ) -> LiveLoopResult<E::Outcome> {
+    // Without a sample count only the duration ends the capture, so take no
+    // snapshot before it: each one flushes CUPTI in the target, which under
+    // sustained GPU work stalls for seconds while the capture keeps filling.
+    let duration_only = request.options.samples.is_none() && collection.collection_end.is_some();
     loop {
-        refresh_live_sources(collection, request)?;
         let now = Instant::now();
-        if let Some(result) = evaluate_live_result(collection, evaluator, now)? {
-            return Ok(Ok(result));
+        if !duration_only {
+            refresh_live_sources(collection, request)?;
+            if let Some(result) = evaluate_live_result(collection, evaluator, now)? {
+                return Ok(Ok(result));
+            }
+        } else if collection.host_captures.is_none() && collection.collectors.finished() {
+            collection.host_captures = Some(collection.collectors.join()?);
         }
         let status = if now >= collection.deadline {
             SessionStatus::TimedOut
         } else if collection.collection_end.is_some_and(|end| now >= end) {
             SessionStatus::Completed
         } else {
-            if collection.socket.is_none() {
+            if duration_only || collection.socket.is_none() {
                 thread::sleep(Duration::from_millis(10));
             }
             continue;
@@ -1568,7 +1575,7 @@ pub(crate) fn evaluate_live_result<E: LiveEvaluator>(
 }
 
 /// Evaluate, after CUPTI stopped, a capture that its timeout (`TimedOut`) or
-/// duration (`Completed`) ended before every edge had a pair.
+/// duration (`Completed`) ended.
 fn finish_live_unmatched<E: LiveEvaluator>(
     collection: &LiveCollection,
     evaluator: &E,
