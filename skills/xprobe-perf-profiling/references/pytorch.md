@@ -1,6 +1,6 @@
 # PyTorch in xprobe artifacts
 
-What PyTorch leaves in Event JSONL and `--python-sample` JSONL, how those records join, and short recipes that each produce one kind of evidence. Every statement and recipe here is checked against real captures of PyTorch 2.8, CUDA 12.9, and Triton 3.3 in eager mode, under `torch.compile`, as a CUDA Graph replay, and under `emit_nvtx` (`tests/agent-contract/fixtures/pytorch/`).
+What PyTorch leaves in Event JSONL and `--python-sample` JSONL, how those records join, and short recipes that each produce one kind of evidence. Every statement and recipe here is checked against real captures of PyTorch 2.8, CUDA 12.9, and Triton 3.3 in eager mode, under `torch.compile`, as a CUDA Graph replay, under `emit_nvtx`, in a training step, and in a two-process prefill/decode serving loop (`tests/agent-contract/fixtures/pytorch/`).
 
 ## What each mode leaves
 
@@ -16,6 +16,10 @@ What PyTorch leaves in Event JSONL and `--python-sample` JSONL, how those record
 
 **Python.** `--python-sample` frames show `Module._call_impl` and the module's `forward` (`Linear.forward`, `Block.forward`). The GIL is free while the target waits on CUDA, so a GPU-bound loop gives few GIL samples; `gil_released_proportion` reports how often.
 
+**Training step.** Forward and optimizer (`AdamW` foreach kernels such as `ForeachBinaryOpScalar` / `ForeachPointwiseOp`) launch from the main Python thread (`tid == pid`), while `loss.backward()` launches its kernels (`*Backward`, `reduce_kernel`, `cutlass` `nt`/`nn`) from PyTorch's separate C++ autograd thread (`tid != pid`). Filtering `cuda_api_entry` by `main_tid` misses the backward pass. Host-to-device transfers without `pin_memory=True` appear as `gpu_memcpy_start/end` with `cuda.memcpy_kind == "HtoD"` and `attributes.src_memory == "pageable"`, and each triggers a `cudaStreamSynchronize`; scalar `.item()` readbacks show up as 4-byte `DtoH` copies paired with `cudaStreamSynchronize`.
+
+**Two-process serving (prefill + decode).** The API/scheduler process holds no CUDA context (`discover` lists only the GPU worker); locate it with `ps` and run `--python-sample` on it concurrently with a GPU `stream-order` capture on the worker. Prefill leaves FlashAttention (`pytorch_flash::flash_fwd_kernel`) and large-tile GEMMs; CUDA-Graph decode leaves bursts of small-tile GEMMs and elementwise kernels. Between requests, the worker's own `--python-sample` shows `native` waits (`read`/`futex`), while slicing the API process's `--python-sample` over the worker's largest GPU idle gap (`CLOCK_MONOTONIC`) points straight at the upstream Python function starving the GPU.
+
 ## How records join
 
 | Join | Key | Exactness |
@@ -24,6 +28,7 @@ What PyTorch leaves in Event JSONL and `--python-sample` JSONL, how those record
 | `cudaGraphLaunch` ↔ each replayed kernel | `cuda.correlation_id` | exact |
 | Kernel ↔ ATen op | launch call's `timestamp_ns` inside the innermost `aten::` range on the same `tid` | host-clock containment on one thread |
 | Launch call ↔ Python frame | nearest Python sample on the same `tid` | temporal; bounded by the sample interval (about 1 ms at 999 Hz) and by when the thread holds the GIL |
+| Worker GPU idle gap ↔ upstream API/scheduler Python | `CLOCK_MONOTONIC` `timestamp_ns` overlap across processes on one host | same-host temporal window |
 | Any artifact ↔ logs | manifest `wall_clock` | `WALL_CLOCK_DRIFT` reports the error |
 
 ## Recipes
@@ -137,4 +142,61 @@ for call in (e for e in events if e["event_type"] == "cuda_api_entry"):
     at = bisect.bisect_right(times.get(call["tid"], []), call["timestamp_ns"]) - 1
     if at >= 0 and call["timestamp_ns"] - threads[call["tid"]][at][0] <= INTERVAL_NS:
         result[threads[call["tid"]][at][1]] += 1
+```
+
+### Training threads & sync copies
+
+Splits kernel launches by thread (main thread vs. autograd worker) and counts pageable/scalar copies alongside `cudaStreamSynchronize`:
+
+```python
+launch_tids = collections.Counter(
+    e["tid"] for e in events
+    if e["event_type"] == "cuda_api_entry"
+    and e["attributes"]["cuda_api_name"] in ("cudaLaunchKernel", "cuLaunchKernel")
+)
+copies = collections.Counter(
+    (e["cuda"]["memcpy_kind"], e["attributes"].get("src_memory"), e["cuda"]["bytes"])
+    for e in events if e["event_type"] == "gpu_memcpy_start"
+)
+syncs = sum(
+    1 for e in events
+    if e["event_type"] == "cuda_api_entry"
+    and e["attributes"]["cuda_api_name"] == "cudaStreamSynchronize"
+)
+result = {"launch_tids": launch_tids, "copies": copies, "syncs": syncs}
+```
+
+### Upstream Python running during a worker's largest GPU idle gap
+
+Pass the upstream API/scheduler `--python-sample` path as `API_SAMPLES` (defaults to `SAMPLES` for single-process captures):
+
+```python
+open_gpu, spans = collections.defaultdict(list), []
+for event in sorted(events, key=lambda e: (e["timestamp_ns"], e["sequence"])):
+    kind = event["event_type"]
+    if not kind.startswith("gpu_"):
+        continue
+    cuda = event["cuda"]
+    key = (kind.split("_")[1], cuda["stream_id"], cuda["correlation_id"],
+           cuda.get("kernel_name") or cuda.get("memcpy_kind"))
+    if kind.endswith("_start"):
+        open_gpu[key].append(event["timestamp_ns"])
+    elif open_gpu[key]:
+        spans.append((open_gpu[key].pop(0), event["timestamp_ns"]))
+merged = []
+for s, e in sorted(spans):
+    if merged and s <= merged[-1][1]:
+        merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+    else:
+        merged.append((s, e))
+gaps = [(b[0] - a[1], a[1], b[0]) for a, b in zip(merged, merged[1:]) if b[0] > a[1]]
+gap_ns, gap_start, gap_end = max(gaps) if gaps else (0, 0, 0)
+upstream = load(globals().get("API_SAMPLES", SAMPLES))
+result = {
+    "gap_ns": gap_ns,
+    "functions": collections.Counter(
+        r["frames"][0]["function"] for r in upstream
+        if gap_start <= r["timestamp_ns"] <= gap_end and r["frames"]
+    ),
+}
 ```
