@@ -17,12 +17,12 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PAGE = ROOT / "skills/xprobe-perf-profiling/references/pytorch.md"
 FIXTURES = ROOT / "tests/agent-contract/fixtures/pytorch"
-MODES = ("eager", "compiled", "graph", "nvtx")
+MODES = ("eager", "compiled", "graph", "nvtx", "train", "serve")
 
 
 def recipes() -> list[str]:
     blocks = re.findall(r"```python\n(.*?)```", PAGE.read_text(), re.S)
-    assert len(blocks) == 6, len(blocks)
+    assert len(blocks) == 8, len(blocks)
     return blocks
 
 
@@ -32,6 +32,9 @@ def run(mode: str) -> list:
         "EVENTS": str(FIXTURES / f"{mode}.events.jsonl"),
         "SAMPLES": str(FIXTURES / f"{mode}.python.jsonl"),
     }
+    api_samples = FIXTURES / f"{mode}.api.python.jsonl"
+    if api_samples.exists():
+        namespace["API_SAMPLES"] = str(api_samples)
     results = []
     for block in recipes():
         namespace.pop("result", None)
@@ -55,7 +58,7 @@ def python_functions(mode: str) -> set[str]:
 def main() -> None:
     results = {mode: run(mode) for mode in MODES}
 
-    families, gpu_time, triton, replays, aten_ops, python = results["eager"]
+    families, gpu_time, triton, replays, aten_ops, python, *_ = results["eager"]
     assert families == ["aten", "cublas"], families
     names = dict(gpu_time)
     for name in (
@@ -73,25 +76,40 @@ def main() -> None:
     assert {"cudaLaunchKernel", "cuLaunchKernel"} <= apis, apis
     assert {"Linear.forward", "Module._call_impl"} <= python_functions("eager")
 
-    families, gpu_time, triton, replays, aten_ops, python = results["compiled"]
+    families, gpu_time, triton, replays, aten_ops, python, *_ = results["compiled"]
     assert "triton" in families and "cublas" in families, families
     assert triton == collections.Counter({("per", "native_layer_norm_relu"): triton[("per", "native_layer_norm_relu")]}), triton
     assert any(name.startswith("triton_per_fused_") for name, _ in gpu_time), gpu_time
     assert "CompiledFxGraph.__call__" in python_functions("compiled")
     assert sum(python.values()) > 0, python
 
-    families, gpu_time, triton, replays, aten_ops, python = results["graph"]
-    assert set(replays) == {24}, replays
+    families, gpu_time, triton, graph_replays, aten_ops, python, *_ = results["graph"]
+    assert set(graph_replays) == {24}, graph_replays
     graph = load(FIXTURES / "graph.events.jsonl")
     assert {event["attributes"]["cuda_api_name"] for event in graph if event["event_type"] == "cuda_api_entry"} == {"cudaGraphLaunch"}
     assert "CUDAGraph.replay" in python_functions("graph")
 
-    *_, aten_ops, python = results["nvtx"]
+    families, gpu_time, triton, replays, aten_ops, python, *_ = results["nvtx"]
     for pair in (("aten::addmm", "cublas"), ("aten::native_layer_norm", "aten"), ("aten::clamp_min", "aten")):
         assert aten_ops[pair] > 0, (pair, aten_ops)
     nvtx = load(FIXTURES / "nvtx.events.jsonl")
     names = {event["nvtx"]["name"] for event in nvtx if event["event_type"] == "nvtx_range_start"}
     assert names and all(re.fullmatch(r"aten::\w+, (op_id|seq) = \d+", name) for name in names), names
+
+    *_, train_info, _ = results["train"]
+    train = load(FIXTURES / "train.events.jsonl")
+    main_tid = train[0]["pid"]
+    assert main_tid in train_info["launch_tids"], train_info["launch_tids"]
+    assert any(tid != main_tid for tid in train_info["launch_tids"]), train_info["launch_tids"]
+    assert any(kind == "HtoD" and src == "pageable" for kind, src, _ in train_info["copies"]), train_info["copies"]
+    assert any(kind == "DtoH" and size == 4 for kind, _, size in train_info["copies"]), train_info["copies"]
+    assert train_info["syncs"] >= sum(train_info["copies"].values()), train_info
+
+    _, serve_gpu_time, *_, serve_gap = results["serve"]
+    serve_names = dict(serve_gpu_time)
+    assert serve_names.get("pytorch_flash::flash_fwd_kernel", 0) > 0, serve_names
+    assert serve_gap["gap_ns"] > 1_000_000, serve_gap
+    assert serve_gap["functions"]["tokenize_and_schedule"] > 0, serve_gap
 
     if len(sys.argv) == 2:
         # xprobe pairs a graph launch with every kernel it replays.
@@ -104,7 +122,7 @@ def main() -> None:
             check=True, capture_output=True, text=True,
         )
         samples = json.loads(measured.stdout)["measurement"]["samples"]
-        assert samples["matched"] == 24 * replays[24] and samples["ambiguous"] == 0, samples
+        assert samples["matched"] == 24 * graph_replays[24] and samples["ambiguous"] == 0, samples
     print("pytorch reference ok:", ", ".join(MODES))
 
 
