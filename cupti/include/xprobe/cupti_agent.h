@@ -32,6 +32,9 @@ enum xprobe_cupti_feature {
     /* A device table follows the header: the UUID of every CUDA device
      * ordinal the target sees, so device IDs compare across processes. */
     XPROBE_CUPTI_FEATURE_DEVICE_TABLE = 1U << 7,
+    /* The target started with XPROBE_CUPTI_GRAPH_TRACE=1: CUDA Graph launches
+     * are traced as a whole, and GPU_GRAPH_START/END records can be armed. */
+    XPROBE_CUPTI_FEATURE_GRAPH_TRACE = 1U << 8,
     /* Kernel activity is still enabled after this capture stopped: CUPTI
      * before 13.0.1 could not turn it off safely (see the Agent docs), so
      * CUPTI keeps tracing kernels until the next capture turns it off. */
@@ -79,7 +82,15 @@ enum xprobe_cupti_stop_reason {
     XPROBE_CUPTI_STOP_SESSION_BUSY = 6,
     /* Another CUPTI client, such as torch.profiler, Nsight Systems, Nsight
      * Compute, or cuda-gdb, holds the process's CUPTI subscriber. */
-    XPROBE_CUPTI_STOP_SUBSCRIBER_CONFLICT = 7
+    XPROBE_CUPTI_STOP_SUBSCRIBER_CONFLICT = 7,
+    /* ARM asked for CUDA Graph records, but the target did not start with
+     * XPROBE_CUPTI_GRAPH_TRACE=1, which graph tracing needs before the
+     * target instantiates its graphs. */
+    XPROBE_CUPTI_STOP_GRAPH_TRACE_UNAVAILABLE = 8,
+    /* A CUDA Graph capture was asked for a snapshot on CUPTI before 13.0:
+     * its default flush stops returning graph records, and a forced flush
+     * with graph tracing on corrupts memory, so only STOP delivers them. */
+    XPROBE_CUPTI_STOP_GRAPH_SNAPSHOT_UNSUPPORTED = 9
 };
 
 enum xprobe_cupti_control_command {
@@ -127,7 +138,9 @@ enum xprobe_cupti_record_kind {
     XPROBE_CUPTI_GPU_MEMSET_START = 7,
     XPROBE_CUPTI_GPU_MEMSET_END = 8,
     XPROBE_CUPTI_NVTX_RANGE_START = 9,
-    XPROBE_CUPTI_NVTX_RANGE_END = 10
+    XPROBE_CUPTI_NVTX_RANGE_END = 10,
+    XPROBE_CUPTI_GPU_GRAPH_START = 11,
+    XPROBE_CUPTI_GPU_GRAPH_END = 12
 };
 
 struct xprobe_cupti_output_header {
@@ -223,6 +236,9 @@ struct xprobe_cupti_aggregate_record {
  * For NVTX records, grid_x/grid_y hold the low/high halves of the range ID,
  * grid_z is 1 for a thread range or 2 for a process range, block_x is the
  * thread that started the range, and block_y reports whether name is complete.
+ *
+ * For CUDA Graph records, grid_x holds the graph ID; correlation_id is the
+ * graph launch's.
  */
 
 unsigned int xprobe_cupti_agent_abi_version(void);

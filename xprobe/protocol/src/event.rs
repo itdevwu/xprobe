@@ -33,6 +33,10 @@ pub enum EventType {
     GpuMemcpyEnd,
     GpuMemsetStart,
     GpuMemsetEnd,
+    /// A whole CUDA Graph launch, traced when the target started with
+    /// `XPROBE_CUPTI_GRAPH_TRACE=1`.
+    GpuGraphStart,
+    GpuGraphEnd,
     NvtxRangeStart,
     NvtxRangeEnd,
     PythonGcStart,
@@ -225,12 +229,14 @@ pub enum ActivityBoundary {
 #[must_use]
 pub const fn activity_boundary(event_type: &EventType) -> Option<ActivityBoundary> {
     match event_type {
-        EventType::GpuKernelStart | EventType::GpuMemcpyStart | EventType::GpuMemsetStart => {
-            Some(ActivityBoundary::Start)
-        }
-        EventType::GpuKernelEnd | EventType::GpuMemcpyEnd | EventType::GpuMemsetEnd => {
-            Some(ActivityBoundary::End)
-        }
+        EventType::GpuKernelStart
+        | EventType::GpuMemcpyStart
+        | EventType::GpuMemsetStart
+        | EventType::GpuGraphStart => Some(ActivityBoundary::Start),
+        EventType::GpuKernelEnd
+        | EventType::GpuMemcpyEnd
+        | EventType::GpuMemsetEnd
+        | EventType::GpuGraphEnd => Some(ActivityBoundary::End),
         _ => None,
     }
 }
@@ -248,6 +254,9 @@ pub const START_UNKNOWN_ATTRIBUTE: &str = "start_unknown";
 /// such as `pageable` or `pinned`.
 pub const SRC_MEMORY_ATTRIBUTE: &str = "src_memory";
 pub const DST_MEMORY_ATTRIBUTE: &str = "dst_memory";
+
+/// Event attribute of a CUDA Graph launch: the graph's ID.
+pub const GRAPH_ID_ATTRIBUTE: &str = "graph_id";
 
 /// Event attribute set to `false` on a kernel whose name was cut to
 /// [`CUDA_RECORD_NAME_MAX_BYTES`].

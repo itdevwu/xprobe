@@ -89,6 +89,7 @@ extern CUptiResult CUPTIAPI cuptiNvtxInitialize2(void *get_export_table);
 #define XPROBE_CUPTI_CLIENT_IO_TIMEOUT_S 30
 #define XPROBE_CUPTI_DEFAULT_RECORD_CAPACITY 100000U
 #define XPROBE_CUPTI_ACTIVITY_BUFFER_SIZE (8U * 1024U * 1024U)
+#define XPROBE_CUPTI_GRAPH_ACTIVITY_BUFFER_SIZE (128U * 1024U)
 #define XPROBE_CUPTI_CLOCK_MARGIN_NS 1000000000U
 /* Launch API entries a snapshot's clock check compares kernels with. */
 #define XPROBE_CUPTI_LAUNCH_SAMPLES 64U
@@ -211,6 +212,34 @@ static int agent_initialized;
 static uint32_t enabled_activity_mask;
 /* The process that registered finalize_agent; a forked child skips it. */
 static pid_t agent_pid;
+/*
+ * CUDA Graph tracing (XPROBE_CUPTI_GRAPH_TRACE=1 at startup). CUPTI traces
+ * only graphs instantiated while CUPTI_ACTIVITY_KIND_GRAPH_TRACE is enabled,
+ * and on CUDA 12 enabling it while an untraced graph exists crashes that
+ * graph's next launch. So the Agent enables it inside every cuGraphInstantiate*
+ * call and while a graph capture runs, and keeps it off otherwise: with it
+ * on, CUPTI reports no kernel records for graph launches.
+ *
+ * graph_trace_startup is set once the instantiate hook is installed.
+ * graph_trace_users counts the instantiate calls in progress plus one for a
+ * running graph capture; tracing is enabled while it is nonzero. Both are
+ * guarded by graph_trace_mutex. graph_trace_broken is set when an instantiate
+ * call could not enable tracing: an untraced graph may exist from then on.
+ */
+static _Atomic int graph_trace_startup;
+static _Atomic int graph_trace_broken;
+static int graph_trace_users;
+static int graph_trace_capture;
+static pthread_mutex_t graph_trace_mutex = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int graph_trace_instantiating;
+/* A forced flush with graph tracing on corrupted the target's heap (CUDA
+ * 12.9 after about 12 million launches, CUDA 13.3 within minutes when
+ * another process shared the GPU), so only STOP forces a flush, after
+ * tracing is off. A default flush returns only buffers whose records are all
+ * complete, and under a replay loop the buffer being written always holds a
+ * running graph; graph captures use small buffers that fill within about
+ * 0.1 s, so a snapshot's default flush returns them. */
+static _Atomic int small_activity_buffers;
 static char output_path[PATH_MAX];
 static char snapshot_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 /* The xprobe process that armed the current capture, by PID and start time,
@@ -264,6 +293,8 @@ static int disable_activities(int allow_kernel);
 static int disable_kernel_activity_between_graph_launches(void);
 static void read_device_table(void);
 static int activate_capture(void);
+static int capture_needs_record_kind(uint32_t first_kind, uint32_t second_kind);
+static int wait_for_graph_trace_off(void);
 
 static int allocate_capture(uint64_t capacity, int needs_nvtx)
 {
@@ -1287,6 +1318,68 @@ static void nvtx_callback(CUpti_CallbackId callback_id,
     }
 }
 
+/* Add or remove one user of graph tracing, enabling it for the first and
+ * disabling it after the last. Caller holds graph_trace_mutex. */
+static CUptiResult graph_trace_use_locked(int delta)
+{
+    CUptiResult result = CUPTI_SUCCESS;
+
+    if (delta > 0 && graph_trace_users == 0) {
+        result = cuptiActivityEnable(CUPTI_ACTIVITY_KIND_GRAPH_TRACE);
+    } else if (delta < 0 && graph_trace_users == 1) {
+        result = cuptiActivityDisable(CUPTI_ACTIVITY_KIND_GRAPH_TRACE);
+    }
+    if (result == CUPTI_SUCCESS) {
+        graph_trace_users += delta;
+    }
+    return result;
+}
+
+static int is_graph_instantiate(CUpti_CallbackId callback_id)
+{
+    return callback_id == CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate ||
+           callback_id == CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate_v2 ||
+           callback_id == CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags ||
+           callback_id == CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithParams ||
+           callback_id == CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithParams_ptsz;
+}
+
+/* Trace every graph the target instantiates, so enabling graph tracing for a
+ * capture later never meets an untraced graph. */
+static void graph_instantiate_hook(const CUpti_CallbackData *data)
+{
+    CUptiResult result;
+
+    if (data->callbackSite == CUPTI_API_ENTER) {
+        if (pthread_mutex_lock(&graph_trace_mutex) != 0) {
+            atomic_store(&graph_trace_broken, 1);
+            return;
+        }
+        result = graph_trace_use_locked(1);
+        (void)pthread_mutex_unlock(&graph_trace_mutex);
+        if (result != CUPTI_SUCCESS) {
+            report_cupti_error("cuptiActivityEnable(GRAPH_TRACE) at instantiate", result);
+            atomic_store(&graph_trace_broken, 1);
+            return;
+        }
+        graph_trace_instantiating = 1;
+        return;
+    }
+    if (graph_trace_instantiating == 0) {
+        return;
+    }
+    graph_trace_instantiating = 0;
+    if (pthread_mutex_lock(&graph_trace_mutex) != 0) {
+        atomic_store(&graph_trace_broken, 1);
+        return;
+    }
+    result = graph_trace_use_locked(-1);
+    (void)pthread_mutex_unlock(&graph_trace_mutex);
+    if (result != CUPTI_SUCCESS) {
+        report_cupti_error("cuptiActivityDisable(GRAPH_TRACE) at instantiate", result);
+    }
+}
+
 /* Count graph launches inside the driver, holding new ones at the gate. */
 static void track_graph_launch(const void *callback_data)
 {
@@ -1335,6 +1428,10 @@ static void CUPTIAPI api_callback(void *userdata, CUpti_CallbackDomain domain,
          callback_id == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz)) {
         track_graph_launch(callback_data);
     }
+    if (domain == CUPTI_CB_DOMAIN_DRIVER_API && is_graph_instantiate(callback_id) &&
+        atomic_load_explicit(&graph_trace_startup, memory_order_acquire) != 0) {
+        graph_instantiate_hook(callback_data);
+    }
     if (agent_driver_call != 0 ||
         atomic_load_explicit(&callbacks_stopped, memory_order_relaxed) != 0) {
         return;
@@ -1365,7 +1462,11 @@ static void CUPTIAPI activity_buffer_requested(uint8_t **buffer, size_t *size,
                                                size_t *maximum_records)
 {
     void *memory = NULL;
-    int result = posix_memalign(&memory, 8U, XPROBE_CUPTI_ACTIVITY_BUFFER_SIZE);
+    size_t buffer_size =
+        atomic_load_explicit(&small_activity_buffers, memory_order_relaxed) != 0
+            ? XPROBE_CUPTI_GRAPH_ACTIVITY_BUFFER_SIZE
+            : XPROBE_CUPTI_ACTIVITY_BUFFER_SIZE;
+    int result = posix_memalign(&memory, 8U, buffer_size);
 
     if (result != 0) {
         *buffer = NULL;
@@ -1374,7 +1475,7 @@ static void CUPTIAPI activity_buffer_requested(uint8_t **buffer, size_t *size,
         return;
     }
     *buffer = memory;
-    *size = XPROBE_CUPTI_ACTIVITY_BUFFER_SIZE;
+    *size = buffer_size;
     *maximum_records = 0U;
     atomic_fetch_add_explicit(&requested_buffers, 1U, memory_order_relaxed);
 }
@@ -1456,10 +1557,13 @@ static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
     uint64_t stop_ns = atomic_load_explicit(&stop_timestamp_ns, memory_order_relaxed);
 
     /* CUPTI hands over an activity still running at a forced flush with no
-     * end, and on current drivers no start either. */
+     * end, and on current drivers no start either. After STOP disabled
+     * graph tracing, CUPTI before 13.0.1 hands over the graph still running
+     * even in a default flush. */
     if (end_ns == 0U &&
         capture_mode != XPROBE_CUPTI_CAPTURE_AGGREGATE &&
-        atomic_load_explicit(&forced_flush_active, memory_order_acquire) != 0) {
+        (atomic_load_explicit(&forced_flush_active, memory_order_acquire) != 0 ||
+         stop_ns != 0U)) {
         if (stop_ns != 0U) {
             atomic_fetch_add_explicit(&kept_while_stopping, 1U, memory_order_relaxed);
         }
@@ -1468,6 +1572,7 @@ static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
     if (start_ns == 0U || end_ns == 0U || end_ns < start_ns) {
         if (atomic_load_explicit(&forced_flush_active, memory_order_acquire) ==
                 0 &&
+            stop_ns == 0U &&
             atomic_load_explicit(&capture_has_timed_activity,
                                  memory_order_relaxed) != 0) {
             atomic_fetch_add_explicit(&cupti_dropped_records, 1U,
@@ -1654,6 +1759,59 @@ static void enqueue_memset_record(const CUpti_ActivityMemset4 *memset_record,
     enqueue_record(&record);
 }
 
+/* The leading fields CUpti_ActivityGraphTrace (CUDA 12.0) and
+ * CUpti_ActivityGraphTrace2 (CUDA 12.x/13.x) share. */
+struct xprobe_graph_trace {
+    CUpti_ActivityKind kind;
+    uint32_t correlation_id;
+    uint64_t start;
+    uint64_t end;
+    uint32_t device_id;
+    uint32_t graph_id;
+    uint32_t context_id;
+    uint32_t stream_id;
+};
+_Static_assert(offsetof(struct xprobe_graph_trace, start) == 8U, "graph start");
+_Static_assert(offsetof(struct xprobe_graph_trace, graph_id) == 28U, "graph ID");
+_Static_assert(offsetof(struct xprobe_graph_trace, stream_id) == 36U, "graph stream");
+
+static void enqueue_graph_record(const struct xprobe_graph_trace *graph,
+                                 uint32_t kind, uint64_t timestamp_ns, int running)
+{
+    struct xprobe_cupti_record record;
+
+    initialize_record(&record, kind, normalize_activity_timestamp(timestamp_ns));
+    mark_running_start(&record, running);
+    record.device_id = graph->device_id;
+    record.context_id = graph->context_id;
+    record.stream_id = graph->stream_id;
+    record.correlation_id = graph->correlation_id;
+    record.grid_x = graph->graph_id;
+    enqueue_record(&record);
+}
+
+static void enqueue_graph_activity(const CUpti_Activity *activity)
+{
+    const struct xprobe_graph_trace *graph =
+        (const struct xprobe_graph_trace *)(const void *)activity;
+    int in_capture;
+
+    if (values_match_capture(XPROBE_CUPTI_GPU_GRAPH_START,
+                             XPROBE_CUPTI_GPU_GRAPH_END, 0U, 0U, NULL) == 0) {
+        return;
+    }
+    in_capture = activity_in_capture(graph->start, graph->end);
+    if (in_capture == 0) {
+        return;
+    }
+    enqueue_graph_record(graph, XPROBE_CUPTI_GPU_GRAPH_START, graph->start,
+                         in_capture == XPROBE_ACTIVITY_RUNNING);
+    if (in_capture == XPROBE_ACTIVITY_RUNNING) {
+        return;
+    }
+    enqueue_graph_record(graph, XPROBE_CUPTI_GPU_GRAPH_END, graph->end, 0);
+}
+
 static void CUPTIAPI activity_buffer_completed(CUcontext context, uint32_t stream_id,
                                                uint8_t *buffer, size_t size,
                                                size_t valid_size)
@@ -1720,6 +1878,8 @@ static void CUPTIAPI activity_buffer_completed(CUcontext context, uint32_t strea
                 .runtime_correlation_id = 0U,
             };
             handle_memcpy_activity(&memcpy_record);
+        } else if (activity->kind == CUPTI_ACTIVITY_KIND_GRAPH_TRACE) {
+            enqueue_graph_activity(activity);
         } else if (activity->kind == CUPTI_ACTIVITY_KIND_MEMSET) {
             const CUpti_ActivityMemset4 *memset_record =
                 (const CUpti_ActivityMemset4 *)activity;
@@ -2057,6 +2217,9 @@ static void initialize_output_header(struct xprobe_cupti_output_header *header,
         atomic_load_explicit(&stop_timestamp_ns, memory_order_relaxed) != 0U) {
         header->feature_flags |= XPROBE_CUPTI_FEATURE_KERNEL_ACTIVITY_ON;
     }
+    if (atomic_load_explicit(&graph_trace_startup, memory_order_relaxed) != 0) {
+        header->feature_flags |= XPROBE_CUPTI_FEATURE_GRAPH_TRACE;
+    }
     if (capture_mode == XPROBE_CUPTI_CAPTURE_AGGREGATE) {
         header->feature_flags |= XPROBE_CUPTI_FEATURE_AGGREGATE_RECORDS;
     } else if (activity_timestamps_are_host_monotonic(checked, checked_count) != 0) {
@@ -2320,7 +2483,18 @@ static int flush_activity_pass(int forced, int allow_empty_flush)
  */
 static int deliver_completed_buffers(void)
 {
-    CUptiResult result = cuptiActivityFlushAll(0U);
+    CUptiResult result;
+
+    if (graph_trace_capture != 0 && runtime_cupti_version < 130000U) {
+        fprintf(stderr, "xprobe CUPTI: CUDA Graph captures on CUDA 12 deliver "
+                        "records only at STOP; snapshots are not supported\n");
+        atomic_store_explicit(&capture_state, XPROBE_CUPTI_CAPTURE_FAILED,
+                              memory_order_release);
+        atomic_store_explicit(&stop_reason, XPROBE_CUPTI_STOP_GRAPH_SNAPSHOT_UNSUPPORTED,
+                              memory_order_relaxed);
+        return xprobe_cupti_agent_status();
+    }
+    result = cuptiActivityFlushAll(0U);
 
     if (result != CUPTI_SUCCESS) {
         report_cupti_error("cuptiActivityFlushAll", result);
@@ -2335,6 +2509,16 @@ static int deliver_completed_buffers(void)
     return xprobe_cupti_agent_status();
 }
 
+static int forced_flush_allowed(void)
+{
+    if (wait_for_graph_trace_off() != 0) {
+        return 1;
+    }
+    fprintf(stderr, "xprobe CUPTI: graph tracing stayed on for a graph being "
+                    "instantiated; activity still running at STOP is not recorded\n");
+    return 0;
+}
+
 static int flush_activity_buffers(int final_flush, int allow_empty_flush)
 {
     CUptiResult result;
@@ -2344,11 +2528,14 @@ static int flush_activity_buffers(int final_flush, int allow_empty_flush)
     int status = flush_activity_pass(0, 1);
 
     /* A forced flush hands back buffers whose records are still being
-     * written; with kernel activity still enabled (CUPTI before 13.0.1) the
-     * GPU keeps writing into them after they are freed, which faults the
-     * target. Activity running at STOP is then not recorded. */
+     * written. With kernel activity still enabled (CUPTI before 13.0.1) the
+     * target's GPU faulted under a graph replay loop, and with graph tracing
+     * on the heap was corrupted, so it is skipped then and activity running
+     * at STOP is not recorded. A default flush never returns the buffer a
+     * busy target is writing. */
     if (status == XPROBE_CUPTI_AGENT_READY && final_flush != 0 &&
-        (enabled_activity_mask & XPROBE_CUPTI_ACTIVITY_KERNEL) == 0U) {
+        (enabled_activity_mask & XPROBE_CUPTI_ACTIVITY_KERNEL) == 0U &&
+        forced_flush_allowed() != 0) {
         /* A caller that requires a delivered buffer is satisfied by either
          * pass; the forced pass may legitimately find nothing left. */
         int delivered = atomic_load_explicit(&completed_buffers,
@@ -2377,7 +2564,7 @@ static int flush_activity_buffers(int final_flush, int allow_empty_flush)
 
 static int valid_filter(const struct xprobe_cupti_filter *filter)
 {
-    if (filter->record_kind > XPROBE_CUPTI_NVTX_RANGE_END ||
+    if (filter->record_kind > XPROBE_CUPTI_GPU_GRAPH_END ||
         filter->api_domain > CUPTI_CB_DOMAIN_RUNTIME_API ||
         filter->memcpy_kind > 5U ||
         filter->name_match > XPROBE_CUPTI_NAME_CONTAINS) {
@@ -2465,13 +2652,20 @@ static int arm_capture(const struct xprobe_cupti_control_request *request)
     return activate_capture();
 }
 
+/* Activity records reach this capture: the kinds it enabled, or graph
+ * tracing it turned on. */
+static int capture_uses_activity(void)
+{
+    return enabled_activity_mask != 0U || graph_trace_capture != 0;
+}
+
 static int stop_capture(void)
 {
     int status = XPROBE_CUPTI_AGENT_READY;
 
     atomic_store_explicit(&callbacks_stopped, 1, memory_order_relaxed);
     /* A second STOP or a CLOSE after STOP has nothing left to deliver. */
-    if (enabled_activity_mask != 0U &&
+    if (capture_uses_activity() != 0 &&
         atomic_load_explicit(&stop_timestamp_ns, memory_order_relaxed) == 0U) {
         uint64_t now_ns = 0U;
 
@@ -2913,10 +3107,70 @@ static int disable_kernel_activity_between_graph_launches(void)
     return disabled;
 }
 
+/* End this capture's use of graph tracing. An instantiate call in progress
+ * may still hold it on; the final forced flush waits for it, since a forced
+ * flush with tracing on corrupts memory. */
+static int stop_graph_trace_capture(void)
+{
+    CUptiResult result;
+
+    if (graph_trace_capture == 0) {
+        return XPROBE_CUPTI_AGENT_READY;
+    }
+    if (pthread_mutex_lock(&graph_trace_mutex) != 0) {
+        remember_output_error();
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
+    result = graph_trace_use_locked(-1);
+    if (result == CUPTI_SUCCESS) {
+        graph_trace_capture = 0;
+        atomic_store_explicit(&small_activity_buffers, 0, memory_order_relaxed);
+    }
+    (void)pthread_mutex_unlock(&graph_trace_mutex);
+    if (result != CUPTI_SUCCESS) {
+        report_cupti_error("cuptiActivityDisable(GRAPH_TRACE)", result);
+        return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+    }
+    return XPROBE_CUPTI_AGENT_READY;
+}
+
+/* Whether graph tracing is off now; waits up to 1 s for instantiate calls
+ * that hold it on. */
+static int wait_for_graph_trace_off(void)
+{
+    uint64_t now_ns = 0U;
+    uint64_t deadline_ns;
+
+    if (atomic_load_explicit(&graph_trace_startup, memory_order_acquire) == 0) {
+        return 1;
+    }
+    if (monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY) {
+        return 0;
+    }
+    deadline_ns = now_ns + 1000000000U;
+    for (;;) {
+        int users;
+
+        if (pthread_mutex_lock(&graph_trace_mutex) != 0) {
+            return 0;
+        }
+        users = graph_trace_users;
+        (void)pthread_mutex_unlock(&graph_trace_mutex);
+        if (users == 0) {
+            return 1;
+        }
+        if (monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY ||
+            now_ns > deadline_ns) {
+            return 0;
+        }
+        sched_yield();
+    }
+}
+
 static int disable_activities(int allow_kernel)
 {
     CUptiResult result;
-    int status = XPROBE_CUPTI_AGENT_READY;
+    int status = stop_graph_trace_capture();
     static const struct {
         uint32_t bit;
         CUpti_ActivityKind kind;
@@ -2945,6 +3199,28 @@ static int disable_activities(int allow_kernel)
     return status;
 }
 
+static int enable_graph_instantiate_hook(void)
+{
+    static const CUpti_CallbackId instantiate[] = {
+        CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate_v2,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithParams,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithParams_ptsz,
+    };
+
+    for (size_t index = 0U; index < sizeof(instantiate) / sizeof(instantiate[0]);
+         ++index) {
+        CUptiResult result = cuptiEnableCallback(1U, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
+                                                 instantiate[index]);
+        if (result != CUPTI_SUCCESS) {
+            report_cupti_error("cuptiEnableCallback(cuGraphInstantiate)", result);
+            return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+        }
+    }
+    return XPROBE_CUPTI_AGENT_READY;
+}
+
 static int shutdown_agent(void)
 {
     CUptiResult result;
@@ -2956,8 +3232,10 @@ static int shutdown_agent(void)
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
     }
     if (subscriber_active != 0) {
-        if (atomic_load_explicit(&nvtx_injection_active, memory_order_acquire) !=
-            0) {
+        /* NVTX routing and the graph instantiate hook need the subscriber for
+         * the process lifetime: turn its callbacks off instead. */
+        if (atomic_load_explicit(&nvtx_injection_active, memory_order_acquire) != 0 ||
+            atomic_load_explicit(&graph_trace_startup, memory_order_acquire) != 0) {
             static const CUpti_CallbackDomain domains[] = {
                 CUPTI_CB_DOMAIN_DRIVER_API,
                 CUPTI_CB_DOMAIN_RUNTIME_API,
@@ -2971,6 +3249,10 @@ static int shutdown_agent(void)
                     report_cupti_error("cuptiEnableDomain(disable)", result);
                     status = XPROBE_CUPTI_AGENT_CUPTI_ERROR;
                 }
+            }
+            if (atomic_load_explicit(&graph_trace_startup, memory_order_acquire) != 0 &&
+                enable_graph_instantiate_hook() != XPROBE_CUPTI_AGENT_READY) {
+                status = XPROBE_CUPTI_AGENT_CUPTI_ERROR;
             }
         } else {
             result = cuptiUnsubscribe(subscriber);
@@ -3259,6 +3541,39 @@ static void read_device_table(void)
     (void)dlclose(driver);
 }
 
+static int start_graph_trace_capture(void)
+{
+    CUptiResult result;
+
+    atomic_store_explicit(&small_activity_buffers, 1, memory_order_relaxed);
+    /* Hand back the buffers CUPTI already holds, which may be large, so
+     * graph records go to small ones. Forcing is safe only with tracing off
+     * and no kernel activity left on. The lock is not held across the flush:
+     * an instantiate callback waiting on it could hold what the flush needs. */
+    if ((enabled_activity_mask & XPROBE_CUPTI_ACTIVITY_KERNEL) == 0U &&
+        wait_for_graph_trace_off() != 0) {
+        result = cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
+        if (result != CUPTI_SUCCESS) {
+            report_cupti_error("cuptiActivityFlushAll", result);
+            return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+        }
+    }
+    if (pthread_mutex_lock(&graph_trace_mutex) != 0) {
+        remember_output_error();
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
+    result = graph_trace_use_locked(1);
+    if (result == CUPTI_SUCCESS) {
+        graph_trace_capture = 1;
+    }
+    (void)pthread_mutex_unlock(&graph_trace_mutex);
+    if (result != CUPTI_SUCCESS) {
+        report_cupti_error("cuptiActivityEnable(GRAPH_TRACE)", result);
+        return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+    }
+    return XPROBE_CUPTI_AGENT_READY;
+}
+
 static int activate_capture(void)
 {
 #if CUPTI_API_VERSION >= 130000
@@ -3274,8 +3589,14 @@ static int activate_capture(void)
     int needs_memset =
         capture_needs_record_kind(XPROBE_CUPTI_GPU_MEMSET_START,
                                   XPROBE_CUPTI_GPU_MEMSET_END);
+    /* Only a filtered capture asks for graph records: without filters (file
+     * output) every kind is wanted, and kernels take precedence. */
+    int needs_graph =
+        atomic_load_explicit(&capture_filter_enabled, memory_order_relaxed) != 0 &&
+        capture_needs_record_kind(XPROBE_CUPTI_GPU_GRAPH_START,
+                                  XPROBE_CUPTI_GPU_GRAPH_END) != 0;
     int needs_activities = needs_kernel != 0 || needs_memcpy != 0 ||
-                           needs_memset != 0;
+                           needs_memset != 0 || needs_graph != 0;
     int needs_runtime = capture_needs_api_domain(CUPTI_CB_DOMAIN_RUNTIME_API);
     int needs_driver = capture_needs_api_domain(CUPTI_CB_DOMAIN_DRIVER_API);
     int needs_nvtx = capture_needs_nvtx_records();
@@ -3291,6 +3612,27 @@ static int activate_capture(void)
         atomic_store_explicit(&capture_state, XPROBE_CUPTI_CAPTURE_FAILED,
                               memory_order_relaxed);
         atomic_store_explicit(&stop_reason, XPROBE_CUPTI_STOP_CUPTI_ERROR,
+                              memory_order_relaxed);
+        return XPROBE_CUPTI_AGENT_UNAVAILABLE;
+    }
+    if (needs_graph != 0 &&
+        (atomic_load_explicit(&graph_trace_startup, memory_order_acquire) == 0 ||
+         atomic_load_explicit(&graph_trace_broken, memory_order_acquire) != 0 ||
+         needs_kernel != 0)) {
+        fprintf(stderr, "xprobe CUPTI: %s\n",
+                needs_kernel != 0
+                    ? "graph and kernel records cannot share a capture: with "
+                      "graph tracing on, CUPTI reports no kernels of graph launches"
+                : atomic_load_explicit(&graph_trace_broken, memory_order_acquire) != 0
+                    ? "a CUDA Graph was instantiated without graph tracing; "
+                      "enabling it could crash the target"
+                    : "CUDA Graph tracing was not installed at startup; restart "
+                      "the target with XPROBE_CUPTI_GRAPH_TRACE=1 and "
+                      "CUDA_INJECTION64_PATH set to this Agent");
+        atomic_store_explicit(&capture_state, XPROBE_CUPTI_CAPTURE_FAILED,
+                              memory_order_relaxed);
+        atomic_store_explicit(&stop_reason,
+                              XPROBE_CUPTI_STOP_GRAPH_TRACE_UNAVAILABLE,
                               memory_order_relaxed);
         return XPROBE_CUPTI_AGENT_UNAVAILABLE;
     }
@@ -3379,6 +3721,10 @@ static int activate_capture(void)
     }
     if (needs_kernel != 0 && kernel_activity_can_be_disabled() == 0) {
         start_graph_launch_tracking();
+    }
+    if (needs_graph != 0 && start_graph_trace_capture() != XPROBE_CUPTI_AGENT_READY) {
+        shutdown_agent();
+        return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
     }
     if (needs_nvtx != 0) {
         static const CUpti_CallbackId nvtx_callback_ids[] = {
@@ -3551,8 +3897,47 @@ int xprobe_cupti_agent_initialize(void)
     return xprobe_cupti_agent_start(configured_socket, capacity);
 }
 
+/*
+ * XPROBE_CUPTI_GRAPH_TRACE=1 makes CUDA Graph launches measurable as a whole
+ * (cuda:graph_start/end), at a fixed cost per launch instead of per node.
+ * CUPTI traces only graphs instantiated while graph tracing is on, so this
+ * runs at CUDA initialization, before the target instantiates any graph, and
+ * keeps the subscriber for the process lifetime.
+ */
+static void install_graph_instantiate_hook(void)
+{
+    const char *requested = getenv("XPROBE_CUPTI_GRAPH_TRACE");
+    CUptiResult result;
+
+    if (requested == NULL) {
+        return;
+    }
+    if (strcmp(requested, "1") != 0) {
+        fprintf(stderr, "xprobe CUPTI: XPROBE_CUPTI_GRAPH_TRACE must be 1\n");
+        return;
+    }
+    if (ensure_subscriber() != XPROBE_CUPTI_AGENT_READY) {
+        fprintf(stderr, "xprobe CUPTI: CUDA Graph tracing is off: another CUPTI "
+                        "client holds the subscriber\n");
+        return;
+    }
+    /* An instantiate call while another thread replays a graph produces
+     * graph records; give them a buffer outside any capture. */
+    result = cuptiActivityRegisterCallbacks(activity_buffer_requested,
+                                            activity_buffer_completed);
+    if (result != CUPTI_SUCCESS) {
+        report_cupti_error("cuptiActivityRegisterCallbacks", result);
+        return;
+    }
+    if (enable_graph_instantiate_hook() != XPROBE_CUPTI_AGENT_READY) {
+        return;
+    }
+    atomic_store_explicit(&graph_trace_startup, 1, memory_order_release);
+}
+
 static void initialize_injection_agent(void)
 {
+    install_graph_instantiate_hook();
     if (getenv("XPROBE_CUPTI_OUTPUT") == NULL &&
         getenv("XPROBE_CUPTI_SOCKET") == NULL) {
         injection_agent_status = XPROBE_CUPTI_AGENT_READY;

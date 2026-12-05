@@ -698,6 +698,15 @@ pub(crate) fn arm_cupti_capture(
         assert!(activation.socket.is_none() && config.is_none());
         return Ok(None);
     };
+    if config.mixes_graph_and_kernel() {
+        let failure = CommandFailure::new(
+            ErrorCode::InvalidEventSelector,
+            "cuda:graph_* and cuda:kernel_* endpoints cannot share a capture: with graph tracing on, CUPTI reports no kernels of graph launches",
+            true,
+        )
+        .with_hint("measure graph and kernel edges in separate runs");
+        return cleanup_failed_arm(activation, request, failure);
+    }
     let capture = match cupti::arm(path, request.timeout, &request.options.session_id, config) {
         Ok(capture) => capture,
         Err(cupti::CuptiSnapshotError::SessionBusy) => {
@@ -718,6 +727,17 @@ pub(crate) fn arm_cupti_capture(
         )
         .with_hint(
             "Nsight Systems, Nsight Compute, and cuda-gdb hold it while attached; torch.profiler keeps it after its first run unless the target set TEARDOWN_CUPTI=1",
+        );
+        return cleanup_failed_arm(activation, request, failure);
+    }
+    if capture.stop_reason == cupti::CuptiStopReason::GraphTraceUnavailable {
+        let failure = CommandFailure::new(
+            ErrorCode::CuptiNotAvailable,
+            "CUDA Graph tracing was not enabled when the target started",
+            true,
+        )
+        .with_hint(
+            "restart the target with CUDA_INJECTION64_PATH set to the xprobe CUPTI agent and XPROBE_CUPTI_GRAPH_TRACE=1",
         );
         return cleanup_failed_arm(activation, request, failure);
     }
@@ -1731,6 +1751,9 @@ pub(crate) fn completed_live_capture(
         })
         .collect::<Vec<_>>();
     if let Some(cuda) = collection.latest_cuda.as_ref() {
+        if cuda.stop_reason == cupti::CuptiStopReason::GraphSnapshotUnsupported {
+            return Err(graph_snapshot_unsupported());
+        }
         let dropped_records = cuda
             .dropped_records
             .checked_sub(collection.baseline_dropped)
@@ -1798,6 +1821,17 @@ pub(crate) fn completed_live_capture(
     completed::merge(captures, session_id).map_err(|error| {
         CommandFailure::new(ErrorCode::TraceExportFailed, error.to_string(), false)
     })
+}
+
+/// CUDA 12 delivers graph records only at STOP; the Agent fails a graph
+/// capture that is asked for a snapshot.
+pub(crate) fn graph_snapshot_unsupported() -> CommandFailure {
+    CommandFailure::new(
+        ErrorCode::CuptiNotAvailable,
+        "CUDA Graph captures on CUDA 12 deliver graph records only at STOP, so --samples and triggers cannot read them during the capture",
+        true,
+    )
+    .with_hint("measure cuda:graph_* endpoints with --duration-ms alone, or run the target on CUDA 13")
 }
 
 pub(crate) fn reject_incomplete_capture(

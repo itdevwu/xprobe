@@ -136,6 +136,8 @@ const fn event_type_name(event_type: &EventType) -> &'static str {
         EventType::GpuMemcpyEnd => "gpu_memcpy_end",
         EventType::GpuMemsetStart => "gpu_memset_start",
         EventType::GpuMemsetEnd => "gpu_memset_end",
+        EventType::GpuGraphStart => "gpu_graph_start",
+        EventType::GpuGraphEnd => "gpu_graph_end",
         EventType::NvtxRangeStart => "nvtx_range_start",
         EventType::NvtxRangeEnd => "nvtx_range_end",
         EventType::PythonGcStart => "python_gc_start",
