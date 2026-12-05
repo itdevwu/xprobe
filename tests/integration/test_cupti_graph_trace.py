@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""CUDA Graph launches measured as a whole (cuda:graph_start/end).
+
+The target starts with XPROBE_CUPTI_GRAPH_TRACE=1 and instantiates a fresh
+executable graph every 2000 replays, so graphs appear while graph tracing is
+off. Graph captures with snapshots must pair every graph exactly, a launch
+must pair with its graph, a kernel capture must still see each graph node,
+repeated captures must not crash or hang the target (CUDA 12 crashes a
+graph launch if tracing is enabled while an untraced graph exists), and a
+target without graph tracing must be refused.
+"""
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+
+def main() -> None:
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: test_cupti_graph_trace.py <container-image> <rounds>")
+    rounds = int(sys.argv[2])
+    workspace = pathlib.Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory(prefix="xprobe-graph-trace-") as directory:
+        output = pathlib.Path(directory)
+        completed = subprocess.run(
+            [
+                "docker", "run", "--rm", "--gpus", "all",
+                "--volume", f"{workspace}:/workspace:ro",
+                "--volume", f"{output}:/output",
+                "--workdir", "/workspace",
+                sys.argv[1],
+                "/workspace/tests/integration/run-cupti-graph-trace-live.sh",
+                "/output", sys.argv[2],
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode != 0:
+            sys.stdout.write(completed.stdout)
+            sys.stderr.write(completed.stderr)
+            raise SystemExit(completed.returncode)
+
+        def read(name: str) -> str:
+            path = output / name
+            return path.read_text() if path.exists() else ""
+
+        failure = read("graph-trace-failure")
+        assert not failure, failure + read("graph-trace-traced.stderr")[-2000:]
+        # The only Agent message expected is CUDA 12 refusing a snapshot.
+        unexpected = [
+            line
+            for line in read("graph-trace-traced.stderr").splitlines()
+            if "xprobe CUPTI" in line and "snapshots are not supported" not in line
+        ]
+        assert not unexpected, unexpected[-20:]
+
+        cuda_major = int(read("graph-trace-cuda-major"))
+        # CUDA 13 counts --samples 2000; CUDA 12 measures a 300 ms window.
+        expected_pairs = 2000 if cuda_major >= 13 else None
+
+        def check_pairs(result: dict) -> None:
+            assert result["ok"] is True, result
+            assert result["correlation"]["confidence"] == "exact", result["correlation"]
+            matched = result["measurement"]["samples"]["matched"]
+            if expected_pairs is None:
+                assert matched > 100, result["measurement"]
+            else:
+                assert matched == expected_pairs, result["measurement"]
+
+        if cuda_major < 13:
+            refused = json.loads(read("graph-trace-samples-refused.json"))
+            assert refused["ok"] is False, refused
+            assert refused["error"]["code"] == "CUPTI_NOT_AVAILABLE", refused["error"]
+            assert "CUDA 12" in refused["error"]["message"], refused["error"]
+
+        duration = json.loads(read("graph-trace-duration.json"))
+        check_pairs(duration)
+        graph_ids = {
+            pair["start"]["attributes"]["graph_id"] for pair in duration["evidence"]["pairs"]
+        }
+
+        launch = json.loads(read("graph-trace-launch.json"))
+        check_pairs(launch)
+
+        kernels = json.loads(read("graph-trace-kernels.json"))
+        assert kernels["ok"] is True, kernels
+        assert kernels["collection"]["observed_activities"] > 0, kernels["collection"]
+
+        done = int(read("graph-trace-completed"))
+        assert done == rounds, (done, rounds)
+        last = json.loads(read("graph-trace-round.json"))
+        assert last["ok"] is True, last
+        replays = int(read("graph-trace-replays") or 0)
+        # Fresh graphs were instantiated between captures.
+        assert replays > 4000, replays
+
+        untraced_exit = int(read("graph-trace-untraced-exit"))
+        untraced = json.loads(read("graph-trace-untraced.json"))
+        assert untraced_exit != 0 and untraced["ok"] is False, untraced
+        assert untraced["error"]["code"] == "CUPTI_NOT_AVAILABLE", untraced["error"]
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "cuda_major": cuda_major,
+                "rounds": done,
+                "duration_pairs": duration["measurement"]["samples"]["matched"],
+                "replays": replays,
+                "graph_ids_in_duration_capture": len(graph_ids),
+                "kernel_activities": kernels["collection"]["observed_activities"],
+            }
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
