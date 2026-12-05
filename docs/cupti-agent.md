@@ -10,15 +10,15 @@ Release packages ship separate builds linked to `libcupti.so.12` and `libcupti.s
 2. **ARM**: `measure` sends `ARM` with record capacity and up to eight endpoint filters. The Agent allocates fresh storage, installs filters, and enables only the required callbacks and activity families.
    - API names/domains, memcpy directions, and exact/prefix/suffix/contains kernel or NVTX patterns under 128 bytes filter in the Agent hot path before consuming capacity.
    - Complex kernel regexes use a wider Agent filter and apply full regex matching in Rust.
-3. **SNAPSHOT**: asks CUPTI to deliver completed activity buffers and returns, without waiting for them, the contiguous records after the caller's checked offset. Buffers that arrive later come with the next snapshot or `STOP`. A `--duration-ms` capture takes no snapshot before its duration ends.
+3. **SNAPSHOT**: asks CUPTI to deliver completed activity buffers and returns, without waiting for them, the contiguous records after the caller's checked offset. Buffers that arrive later come with the next snapshot or `STOP`. A `--duration-ms`-only capture (without `--samples`) takes no snapshot before its duration ends.
 4. **STOP / CLOSE**: stops API and NVTX recording, disables activity, then flushes the final delta. Activity that started after `STOP` is dropped.
    - CUPTI before 13.0 Update 1 (all of CUDA 12, and 13.0.0) deadlocks in `cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL)` when another thread is inside `cuGraphLaunch`: a tight CUDA Graph replay loop hung the target on the first or second `STOP`. Leaving kernel activity on instead is no way out on CUDA 12: a forced flush with it on crashed the target with an illegal memory access once about 25 million graph-node kernels had been traced. On those versions the Agent counts `cuGraphLaunch` calls inside the driver during a kernel capture. At `STOP` it holds new graph launches at their API entry, waits until none is inside, disables kernel activity, and lets them go, then flushes. Launches wait a few milliseconds (15 ms at most under a tight replay loop).
-   - If a graph launch stays inside the driver for 1 s, kernel activity stays on until the next capture turns it off. The Agent prints the reason on the target's stderr, `measure` warns `CUPTI_KERNEL_ACTIVITY_LEFT_ON`, and kernels still running at `STOP` are not recorded, since only a forced flush delivers them. While on, CUPTI adds host time to every kernel launch and CUDA Graph node: on CUDA 12.9 with empty kernels (the worst case), a 24-node graph replay took 54 µs instead of 33 µs, a 256-node replay 295 µs instead of 209 µs, and 24 separate launches 241 µs instead of 229 µs.
+   - If a graph launch stays inside the driver for 1 s, kernel activity stays on until the next capture turns it off. The Agent prints the reason on the target's stderr, `measure` warns `CUPTI_KERNEL_ACTIVITY_LEFT_ON`, and activities still running at `STOP` (kernels, copies, and memsets) are not recorded, since only a forced flush delivers them. While on, CUPTI adds host time to every kernel launch and CUDA Graph node: on CUDA 12.9 with empty kernels (the worst case), a 24-node graph replay took 54 µs instead of 33 µs, a 256-node replay 295 µs instead of 209 µs, and 24 separate launches 241 µs instead of 229 µs.
    - `STOP` keeps the control socket open so a preloaded Agent can handle later captures.
    - `CLOSE` (used after automatic injection) also removes the private socket.
    - Neither path calls `dlclose`: unloading callback code in a live CUDA process is unsafe.
    - A child forked from the target inherits the Agent's exit handler but not its control thread or CUDA state. The handler does nothing in a child, so the child's exit leaves the parent's control socket and capture alone.
-   - After a capture the Agent stays mapped with CUPTI callbacks and activity off, and keeps the last capture's record buffers: 200 bytes per `--max-events` record, plus as much again for a trigger's ring snapshot, until the next capture replaces them or the target exits.
+   - After a capture the Agent stays mapped with CUPTI callbacks and activity off, and keeps the last capture's record buffers until the next capture replaces them or the target exits: 208 bytes per `--max-events` record (200 B record + 8 B sequence slot), 408 bytes per record for a trigger ring (adding the 200 B snapshot buffer), plus 160 bytes per record when NVTX is armed.
    - A later `measure` reads the start function from the mapped Agent's file. If that file was deleted, as when a temporary venv is removed, it asks the target's loader for the Agent by the name it was loaded under (`dlopen` with `RTLD_NOLOAD`), so later captures still work. `validate` warns `CUPTI_AGENT_ALREADY_LOADED` with `agent_path` and `file_deleted`.
 
 **Prerequisites**: target and xprobe must share a mount namespace, and ptrace permissions (Yama, `CAP_SYS_PTRACE`, seccomp, LSM) apply. Every remote ptrace call saves and restores registers and touched stack memory on both success and failure.
@@ -51,8 +51,8 @@ An aggregate `ARM` allocates a fixed `--max-groups` hash table instead of per-ev
 
 ### Capture window edges
 
-- Activity that ended before `ARM` is excluded; activity still running at `ARM` keeps its earlier start so overlapping work isn't hidden.
-- Activity still running at `STOP` keeps a start record so the stream stays busy through capture end rather than looking idle. When CUPTI reports no start time (or an unconverted one), the Agent flags it (`XPROBE_CUPTI_RECORD_START_UNKNOWN`) and skips the clock check. The CLI assigns the stream's last activity end (or capture start if empty) and marks `attributes.start_unknown`; these records never become duration, gap, or latency endpoints.
+- Exact and ring captures exclude activity that ended before `ARM` and keep activity still running at `ARM` with its earlier start so overlapping work isn't hidden; aggregate mode excludes any activity that started before `ARM`.
+- Every non-aggregate activity still running at `STOP` (`end_ns == 0` during forced flush) is written unconditionally without a timestamp and flagged `XPROBE_CUPTI_RECORD_START_UNKNOWN` (skipping the clock check) so the stream stays busy through capture end rather than looking idle. The CLI assigns the stream's last activity end, else the earliest known activity in the same clock domain across any stream, else capture start (host-monotonic records only; raw `cupti` records with no other known activity are dropped), and marks `attributes.start_unknown`; these records never become duration, gap, or latency endpoints.
 - Records with unavailable timestamps after the first timed activity count as dropped.
 
 ## Control and capture ABI
@@ -65,7 +65,7 @@ Defined in `cupti/include/xprobe/cupti_agent.h`:
 
 ### Ring mode (`--trigger-*`)
 - Keeps the newest `record_capacity` exact records in a ring without stopping at the limit.
-- Each slot carries its logical index; snapshots copy under a sequence lock so overwritten slots are discarded along with older records.
+- Each slot carries its logical index and exclusive CAS ownership bits (`XPROBE_RING_WRITING` / `XPROBE_RING_READING`). Snapshots advance past overwritten/dropped slots before the first copied record, and stop to return earlier intact records if a gap appears mid-copy (leaving the gap for the next snapshot).
 - The response header's `record_offset` is the first returned record; a value above the requested offset counts overwritten records. Sets `XPROBE_CUPTI_FEATURE_RING_RECORDS`.
 
 ### Capture ABI v4 (`xprobe_cupti_output_header`, 88 bytes)

@@ -19,8 +19,8 @@ One run on WSL2 with an RTX 3060 Laptop GPU (xprobe 0.7), measured as the ratio 
 | CPU sampling (`--cpu-sample`) | Native | 1.011 | 199 Hz |
 | CPU sampling (`--cpu-sample`) | CPython 3.12 (`-X perf`) | 1.027 | 199 Hz |
 | CPython GC USDT | CPython 3.12 | 1.020 | GC lifecycles |
-| External Python sampling (32-frame stack) | CPython 3.10 | 0.991 | 2,000 Hz GIL, p50 read 68 µs |
-| External Python sampling (32-frame stack) | CPython 3.12 | 0.984 | 2,000 Hz GIL, p50 read 39 µs |
+| External Python sampling (32-frame stack) | CPython 3.10 | 0.991 | Captured at 2,000 Hz GIL (current default: 999 Hz), p50 read 68 µs |
+| External Python sampling (32-frame stack) | CPython 3.12 | 0.984 | Captured at 2,000 Hz GIL (current default: 999 Hz), p50 read 39 µs |
 | `perf record` | Native | 1.009 | 199 Hz |
 | `py-spy record` (default, pauses target) | CPython 3.12 | 1.184 | 199 Hz |
 
@@ -28,7 +28,7 @@ Per-event cost varies with kernel version, virtualization, and workload shape; r
 
 ## Running the benchmarks
 
-Every benchmark uses fresh targets per case (profilers never coexist in the same process) and emits one JSON report.
+Profilers never coexist in the same target process, and every suite emits one JSON report.
 
 ### CPU and Python (`just benchmark-cpu` / `just benchmark-cpu-host`)
 
@@ -44,7 +44,7 @@ Runs inside a pinned capability-limited container (`just benchmark-cpu-host` run
 just benchmark-python-sampling
 ```
 
-Runs a 32-frame hot Python leaf in `python:3.10` and `python:3.12` containers (3 runs each, baseline vs. `--python-sample` defaults) and checks the median throughput ratio against the `1.02` target along with achieved GIL Hz, discarded reads, and read latency. CPython <3.11 reads one frame per syscall; 3.11+ reads the contiguous frame stack at once.
+Runs a 32-frame hot Python leaf in `python:3.10` and `python:3.12` containers (3 runs each, baseline vs. `--python-sample` defaults, currently 999 Hz) and checks the median throughput ratio against the `1.02` target along with achieved GIL Hz, discarded reads, and read latency. CPython <3.11 reads one frame per syscall; 3.11+ reads the contiguous frame stack at once.
 
 ### GPU callback overhead and timing precision (`just benchmark-gpu`)
 
@@ -60,7 +60,7 @@ Compares CUPTI kernel duration against an independent CUDA Event timer (fails ab
 just benchmark-aggregate
 ```
 
-Captures a high-rate two-kernel CUDA workload once as raw exact events and once into a 4-slot aggregate table. Verifies zero drops, exact 2-group retention without table saturation, and lower collector CPU, collector peak RSS (`wait4`), target RSS growth (procfs), and artifact size for aggregate mode.
+Captures one high-rate two-kernel CUDA target first as raw exact events and then into a 4-slot aggregate table. Verifies zero drops, exact 2-group retention without table saturation, and lower collector CPU, collector peak RSS (`wait4`), target RSS growth (procfs), and artifact size for aggregate mode.
 
 ### Multi-process CUDA workers (`just benchmark-multiprocess`)
 
@@ -76,4 +76,4 @@ Spawns 1, 2, and 4 CUDA workers, discovers them via `discover`, gathers selector
 just benchmark-pytorch
 ```
 
-Measures warmed-up `torch.mm` + stream synchronization across four separate runs: baseline, idle mapped Agent, active xprobe capture, and `torch.profiler` (separate process so CUPTI subscribers never collide). Reports throughput ratios (against the `1.05` target and `25x` ceiling), sample quality, drops, and buffer utilization.
+Measures warmed-up `torch.mm` + stream synchronization across a baseline process, a preloaded Agent process measured idle and under active xprobe capture, and a separate `torch.profiler` process (so CUPTI subscribers never collide). Reports throughput ratios (against the `1.05` target and `25x` ceiling), sample quality, drops, and buffer utilization.

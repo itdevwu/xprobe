@@ -43,7 +43,7 @@ xprobe has no daemon and no persistent session API. Each foreground `measure` ow
 
 ## Symbol, probe, and layout resolution
 
-- **Native ELF**: converts ELF virtual addresses through load segments to file offsets, then through `/proc/<pid>/maps` to runtime addresses (supporting executables, PIE, and shared libraries). Plain names match raw ELF symbols; C++ `symbol=` checks exported dynamic symbols first and falls back to the full symbol table.
+- **Native ELF**: converts ELF virtual addresses through load segments to file offsets, then through `/proc/<pid>/maps` to runtime addresses (supporting executables, PIE, and shared libraries). `symbol=` is a syntax escape for C++ signatures containing `::`; both plain names and `symbol=` run the same three-step lookup (raw name across dynamic + full symbol tables, then demangled C++ match in dynamic symbols, then in the full symbol table).
 - **CPU stacks**: resolves sampled instruction pointers from mapped ELF load segments and text-symbol tables (only loading modules that appear in samples). CPython frames are resolved separately from `/tmp/perf-<pid>.map` when active; native frames remain available otherwise.
 - **CPython GC**: parses `.note.stapsdt` in the mapped interpreter or `libpython` and requires both `python:gc__start` and `python:gc__done` markers in one ELF.
 - **External CPython layout**: built-in CPython 3.9–3.14 interpreter offsets are checked against `_Py_DebugOffsets` on 3.13+.
@@ -77,7 +77,7 @@ CPU sampling, syscall aggregation, and measurement graphs each have their own va
 - Control protocol v6 sends `ARM`, `SNAPSHOT`, `STOP`, and `CLOSE` over a mode-0600 Unix socket with up to eight endpoint filters and three capture modes:
   - **Exact**: records matching events up to `--max-events` and returns contiguous deltas on `SNAPSHOT`/`STOP`.
   - **Aggregate**: updates a fixed `--max-groups` hash table in the Agent for kernel, memcpy (with `src_memory`/`dst_memory`), and memset summaries.
-  - **Ring (`--trigger-*`)**: keeps the newest `--max-events` records in a sequence-locked ring while the CLI evaluates device idle, stream gap, activity duration, or CUDA edge latency spans on each snapshot and writes `--pre-ms`/`--post-ms` windows around firing spans.
+  - **Ring (`--trigger-*`)**: keeps the newest `--max-events` records in a ring protected by per-slot CAS ownership bits while the CLI evaluates device idle, stream gap, activity duration, or CUDA edge latency spans on each snapshot and writes `--pre-ms`/`--post-ms` windows around firing spans.
 - Online injection uses Linux x86_64 ptrace (same mount namespace required) to remotely call `malloc`, `free`, `dlopen`, `dlsym`, and `xprobe_cupti_agent_start`, restoring registers and touched stack words on every path. `STOP`/`CLOSE` disable CUPTI logically without ever calling `dlclose`.
 - Activity timestamps normalize to `CLOCK_MONOTONIC` when runtime alignment is verified; otherwise GPU-only spans stay in the `cupti` clock and cross CPU/GPU subtraction fails with `CLOCK_ALIGNMENT_FAILED`.
 - NVTX requires `NVTX_INJECTION64_PATH` before the target's first NVTX call; see [CUPTI Agent](cupti-agent.md) for ABI and lifecycle details.
@@ -97,7 +97,7 @@ Single-edge and measurement-graph live runs share one capture loop (attach, poll
 | `stack-nested` | Per-thread LIFO host entry/return | high |
 | `stream-order` | Activity end to next kernel, copy, or memset start on the same device/context/stream | high |
 
-Live event captures always write Event JSONL (or Chrome trace with `--format chrome`) plus `<artifact>.manifest.json` (schema `1.0`) recording target identity, `CLOCK_MONOTONIC` window, `wall_clock` UTC anchors (`xprobe/core/src/clock.rs`), `all_gpu_activity`, `cuda_devices` UUIDs, losses, and SHA-256. Offline `measure --input` verifies the manifest and re-correlates deterministically.
+Live event captures write Event JSONL plus `<artifact>.manifest.json` (schema `1.0`) recording target identity, `CLOCK_MONOTONIC` window, `wall_clock` UTC anchors (`xprobe/core/src/clock.rs`), `all_gpu_activity`, `cuda_devices` UUIDs, losses, and SHA-256 (`--format chrome` requires `--events-out` and writes no manifest). Offline `measure --input` verifies the manifest and re-correlates deterministically.
 
 ### Schema versions & errors
 - **Schema `3.0`**: `MeasurementResult`, `AggregateInventoryResult`, `MeasurementGraphSpec`/`ValidationResult`/`Result`, `PythonSampleResult`, `TriageResult`, `TriggerResult`.

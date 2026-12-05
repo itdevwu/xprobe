@@ -25,18 +25,18 @@ Run `just --list` for the complete list. Key suites:
 | `just lint-commits` | Commit titles fit in 72 characters and follow emoji conventional commits; bodies wrap at 80 | Checks `origin/master..HEAD`; CI runs it on branches and pull requests, and `gitlint install-hook` runs it on each commit |
 | `just test-agent-contract` | Public CLI shape, schemas, Skill links/flags/fields, analyzer fixtures | Run after CLI/schema/docs/Skill edits |
 | `just test-skill-install` | Real `npx skills` copy into isolated Codex, Claude Code, and Cursor homes | Needs Node.js |
-| `just test-install` | Archive install/uninstall, glibc 2.28 check, wheel/SBOM checks | Offline |
+| `just test-install` | Archive install/uninstall, glibc 2.28 check, wheel script syntax & SBOM checks (full wheel build/test runs in CI/release) | Offline |
 | `just test-bpf` | Compiles BPF objects without attaching | Offline |
 | `just test-bpf-live` | Live uprobe, syscall, tracepoint, CPython GC USDT, syscall aggregate | Docker (`BPF`/`PERFMON`/`SYS_ADMIN`/`SYS_RESOURCE`, no `--privileged`) |
 | `just test-cpu-live` | Live CPU sampling (native + CPython 3.12+ `-X perf`) | Host with sibling perf permission |
-| `just test-python-sample-live` | External CPython 3.9–3.14 stack/GIL/native-wait sampler | Host/container with ptrace access |
+| `just test-python-sample-live` | External CPython 3.9–3.14 stack/GIL/native-wait sampler | Docker (`python:3.9`–`3.14`) + ptrace access |
 | `just gpu-smoke` | Docker + NVIDIA runtime check (pinned CUDA 13.3 base image) | Needs GPU |
 | `just test-cupti-live` / `-cuda12` / `-cuda12-min` | Live CUPTI ABI, kernel/memcpy/memset, and CUDA 12.0 min-compat | Pinned CUDA 13.3 / 12.9 / 12.0 images |
 | `just test-nvtx-live` / `-cuda12` | Startup NVTX injection, nested/process ranges, truncation, logical stop reuse | Pinned CUDA 13 / 12 images |
 | `just test-injection-live` / `-cuda12` | Live ptrace injection, stop, and reactivation twice | Adds `SYS_PTRACE`, no `--privileged` |
 | `just test-cupti-graph-stress-live` / `-cuda12` | Repeated kernel captures against a tight CUDA Graph replay loop; the target must keep running | Pinned CUDA 13.3 / 12.9 images |
 | `just test-multisource-live` / `-cuda12` | Combined host uprobe + CUPTI capture and repeated `ARM`/`STOP` | Needs GPU + BPF |
-| `just test-trigger-live` | Ring capture for idle, stream gap, duration, and latency triggers | Needs GPU |
+| `just test-trigger-live` | Live ring capture for stream gap and device idle triggers (duration/latency covered by unit tests) | Needs GPU |
 | `just test-pytorch-symbols` | Real CPython / native extension / `libtorch` C++ symbol resolution | Set `PYTORCH_PYTHON=/path/to/python` |
 | `just test-pytorch-profiler-live` | xprobe and torch.profiler take turns on one target: captures work again after torch.profiler releases CUPTI and fail with `CUPTI_NOT_AVAILABLE` while it holds the subscriber | Pinned PyTorch image |
 | `just test-pytorch-live` / `test-pytorch-cuda-live` / `test-triage-live` | Live PyTorch eager, compiled Triton, transfers, NVTX, and triage | Uses pinned PyTorch image, or set `PYTORCH_ENV` to mount local env |
@@ -56,7 +56,7 @@ Record the actual GPU model, driver version, compute capability, and memory from
 
 ## Container rules for live tests
 
-- Pin concrete image tags and digests in `justfile`; never use floating `latest`.
+- Pin concrete image tags and digests in `justfile` for CUDA, BPF, and PyTorch live tests; never use floating `latest`.
 - Mount the workspace read-only and compile fixtures in container-local temp directories.
 - Grant only the minimum capabilities a test needs (`SYS_PTRACE` for injection; `BPF`/`PERFMON`/`SYS_ADMIN`/`SYS_RESOURCE` for eBPF); never use `--privileged`.
 - Keep target and collector in the same container PID and mount namespaces.

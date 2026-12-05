@@ -282,7 +282,7 @@ def render(theme_name: str, animated: bool = True, embed_fonts: bool = True) -> 
             f'<rect class="s3" x="34" y="306" width="430" height="160" rx="8" fill="{t["card"]}" stroke="{t["border"]}"/>',
             text(50, 329, "2 · AGENT SCRIPT & PATCH", 11, t["purple"], cls="sans", weight="700"),
             f'<rect x="48" y="342" width="402" height="110" rx="6" fill="{t["code_bg"]}"/>',
-            text(62, 372, "$ analyze_trace.py spikes/window-1.jsonl", 12, t["text"]),
+            text(62, 372, "$ analyze_trace.py spikes/window-1.events.jsonl", 11.5, t["text"]),
             text(62, 400, "→ 14.2 ms idle · 68% GIL in tokenize()", 12, t["amber"]),
             text(62, 428, "→ patch: async HtoD + off-GIL tokenizer", 12, t["blue"], weight="600"),
         ]
