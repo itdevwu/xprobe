@@ -91,7 +91,9 @@
 - CLI, schema, docs, or Skill changes: `just test-agent-contract` (includes
   deterministic fixture tests for bundled Skill scripts).
 - Subsystem live tests (run matching recipe for touched code): `test-bpf-live`,
-  `test-cupti-live`, `test-nvtx-live`, `test-injection-live`,
+  `test-cupti-live`, `test-cupti-graph-stress-live` and
+  `test-cupti-graph-trace-live` (each with a `-cuda12` variant),
+  `test-nvtx-live`, `test-injection-live`,
   `test-multisource-live`, `test-trigger-live`, `test-python-sample-live` (when
   adding a CPython minor version, regenerate
   `tests/integration/python-layout/expected.json` from its headers).

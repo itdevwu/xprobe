@@ -42,6 +42,35 @@ Online attach cannot retrofit an already initialized NVTX dispatch table. Set `N
 - Only ASCII range names, IDs, kind, and thread IDs are copied (no payload, color, category, registered strings, wide strings, or env vars).
 - Because CUPTI tracks push levels only while callbacks are enabled, a pop of a range pushed before `ARM` reports no level and is ignored.
 
+### CUDA Graph tracing
+
+`cuda:graph_start` / `cuda:graph_end` measure each CUDA Graph launch as a whole: one record per replay instead of one per node. Start the target with the Agent and graph tracing on, before it instantiates any graph:
+
+```bash
+XPROBE_CUPTI_GRAPH_TRACE=1 CUDA_INJECTION64_PATH=/path/to/libxprobe-cupti.so python serve.py
+```
+
+CUPTI traces only graphs instantiated while `CUPTI_ACTIVITY_KIND_GRAPH_TRACE` is on, and on CUDA 12 turning it on while an untraced graph exists crashes that graph's next launch. So the Agent:
+
+- installs a callback on `cuGraphInstantiate*` at startup and turns graph tracing on for the length of each instantiate call, so every graph is traced, including ones a framework captures later (a new shape under `torch.compile`, for example);
+- turns graph tracing on only while a graph capture runs, and off at `STOP`. While it is on, CUPTI reports no kernel records for graph launches, so `cuda:graph_*` and `cuda:kernel_*` endpoints cannot share a capture; kernel captures on the same target still see every node;
+- keeps its CUPTI subscriber for the process lifetime, as with NVTX, so torch.profiler and Nsight cannot attach to this target;
+- refuses a graph capture with stop reason `8` (`XPROBE_CUPTI_STOP_GRAPH_TRACE_UNAVAILABLE`) when the target did not start this way. An Agent injected later cannot trace graphs the target already instantiated.
+
+A forced flush with graph tracing on corrupted the target's heap: on CUDA 12.9 after about 12 million launches, and on CUDA 13.3 within minutes while another process shared the GPU. The Agent forces a flush only at `STOP`, after tracing is off. During a graph capture it uses 128 KiB activity buffers, which fill within about 0.1 s under a replay loop, so a snapshot's normal flush returns them. On CUDA 12 a normal flush stops returning graph records after a few buffers, so a snapshot fails the capture with stop reason `9` (`XPROBE_CUPTI_STOP_GRAPH_SNAPSHOT_UNSUPPORTED`): measure graph endpoints there with `--duration-ms` alone, without `--samples` or triggers. A graph still running at `STOP` is kept as a start without an end.
+
+Each graph record carries the launch's correlation ID, so `cuda:runtime_api:cudaGraphLaunch:entry` → `cuda:graph_start` or `cuda:graph_end` pairs exactly, and `attributes.graph_id`.
+
+Cost on an RTX 3060 Laptop GPU, replaying an empty-kernel graph:
+
+| | Off | Graph tracing | Kernel tracing |
+| --- | --- | --- | --- |
+| Host time per 24-node replay, CUDA 12.9 | 33 µs | 37 µs | 54 µs |
+| GPU span per 24-node replay (CUDA events), CUDA 12.9 | 28 µs | 35 µs | 46 µs |
+| GPU span per 24-node replay (CUDA events), CUDA 13.3 | 32 µs | 38 µs | 50 µs |
+
+A graph instantiated with tracing on costs about the same per replay whether tracing is on or off (3–4 µs more per replay on CUDA 12.9, none measurable on 13.3).
+
 ### Aggregate mode
 
 An aggregate `ARM` allocates a fixed `--max-groups` hash table instead of per-event records:
@@ -74,7 +103,7 @@ Defined in `cupti/include/xprobe/cupti_agent.h`:
 - Header tracks capture state, stop reason, capacity, observed/retained counts, Agent and CUPTI drops, unknown records, record sizes, feature flags, and payload offset (so the CLI rejects gaps, replays, or counter rollback).
 - Capacity comes directly from `--max-events` / `--max-groups` (no `2^16` cap). Reaching the limit freezes capture and fails explicitly.
 - If `STOP` fails to disable every callback/activity kind, it reports stop reason `5` (`XPROBE_CUPTI_STOP_CLEANUP_ERROR`) and keeps the socket open so the CLI returns `CLEANUP_FAILED` and retries `CLOSE`.
-- Stop reasons `6` (another session owns the capture) and `7` (another CUPTI client holds the subscriber) are described in [One session at a time](#one-session-at-a-time).
+- Stop reasons `6` (another session owns the capture) and `7` (another CUPTI client holds the subscriber) are described in [One session at a time](#one-session-at-a-time); `8` and `9` in [CUDA Graph tracing](#cuda-graph-tracing).
 
 ### Record semantics & clock normalization
 - **Peer-to-peer copies**: collected via CUPTI `MEMCPY2` records (`XPROBE_CUPTI_FEATURE_PEER_MEMCPY`); they carry `stream_id` and no runtime correlation ID.

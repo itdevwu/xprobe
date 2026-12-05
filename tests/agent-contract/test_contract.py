@@ -162,6 +162,7 @@ EVENT_ATTRIBUTES = {
     "src_memory",
     "dst_memory",
     "name_complete",
+    "graph_id",
 }
 
 ALL_RESULT_SCHEMAS = [
