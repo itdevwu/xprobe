@@ -1059,6 +1059,9 @@ fn check_capture(collection: &LiveCollection) -> Result<(), CommandFailure> {
     let Some(cuda) = collection.latest_cuda.as_ref() else {
         return Ok(());
     };
+    if cuda.stop_reason == xprobe_collector::cupti::CuptiStopReason::GraphSnapshotUnsupported {
+        return Err(crate::live::graph_snapshot_unsupported());
+    }
     if matches!(
         cuda.state,
         xprobe_collector::cupti::CuptiCaptureState::Failed

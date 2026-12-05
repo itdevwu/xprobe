@@ -140,6 +140,9 @@ enum Selector {
     Memset {
         event_type: EventType,
     },
+    Graph {
+        event_type: EventType,
+    },
     Nvtx {
         event_type: EventType,
         name: Regex,
@@ -180,6 +183,7 @@ impl Selector {
             "kernel_start" | "kernel_end" => Self::parse_kernel(&fields),
             "memcpy_start" | "memcpy_end" => Self::parse_memcpy(&fields),
             "memset_start" | "memset_end" => Self::parse_memset(text, &fields),
+            "graph_start" | "graph_end" => Self::parse_graph(text, &fields),
             "nvtx_range_start" | "nvtx_range_end" => Self::parse_nvtx(&fields),
             event => Err(MeasureError::InvalidSelector(format!(
                 "event {event:?} is not present in completed CUPTI captures"
@@ -412,6 +416,20 @@ impl Selector {
         Ok(Self::Memset { event_type })
     }
 
+    fn parse_graph(text: &str, fields: &[&str]) -> Result<Self, MeasureError> {
+        if fields.len() != 2 {
+            return Err(MeasureError::InvalidSelector(format!(
+                "graph selector {text:?} does not accept a filter"
+            )));
+        }
+        let event_type = match fields[1] {
+            "graph_start" => EventType::GpuGraphStart,
+            "graph_end" => EventType::GpuGraphEnd,
+            _ => unreachable!("graph parser only receives graph selectors"),
+        };
+        Ok(Self::Graph { event_type })
+    }
+
     fn parse_nvtx(fields: &[&str]) -> Result<Self, MeasureError> {
         let event_type = match fields[1] {
             "nvtx_range_start" => EventType::NvtxRangeStart,
@@ -531,7 +549,9 @@ impl Selector {
                             == Some(kind)
                     })
             }
-            Self::Memset { event_type } => event.event_type == *event_type,
+            Self::Memset { event_type } | Self::Graph { event_type } => {
+                event.event_type == *event_type
+            }
             Self::Nvtx {
                 event_type, name, ..
             } => {
@@ -670,7 +690,8 @@ impl Selector {
         match self {
             Self::Kernel { event_type, .. }
             | Self::Memcpy { event_type, .. }
-            | Self::Memset { event_type } => activity_boundary(event_type),
+            | Self::Memset { event_type }
+            | Self::Graph { event_type } => activity_boundary(event_type),
             _ => None,
         }
     }
@@ -1579,6 +1600,8 @@ fn is_gpu_activity(event: &Event) -> bool {
             | EventType::GpuMemcpyEnd
             | EventType::GpuMemsetStart
             | EventType::GpuMemsetEnd
+            | EventType::GpuGraphStart
+            | EventType::GpuGraphEnd
     )
 }
 
@@ -1590,6 +1613,7 @@ fn activity_key(event: &Event) -> ActivityKey<'_> {
     let family = match event.event_type {
         EventType::GpuKernelStart | EventType::GpuKernelEnd => 0,
         EventType::GpuMemcpyStart | EventType::GpuMemcpyEnd => 1,
+        EventType::GpuGraphStart | EventType::GpuGraphEnd => 3,
         _ => 2,
     };
     let correlation = event

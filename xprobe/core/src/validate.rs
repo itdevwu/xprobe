@@ -87,16 +87,27 @@ impl From<InspectError> for ValidateError {
 enum EndpointKind {
     HostEntry,
     HostReturn,
-    SyscallEntry { name: String },
-    SyscallExit { name: String },
+    SyscallEntry {
+        name: String,
+    },
+    SyscallExit {
+        name: String,
+    },
     Tracepoint,
     PythonGcStart,
     PythonGcEnd,
-    CudaApi { domain: String, name: String },
+    CudaApi {
+        domain: String,
+        name: String,
+    },
     Kernel,
     Memcpy,
     Memset,
-    NvtxRange { name_regex: String },
+    /// A whole CUDA Graph launch; needs graph tracing from target startup.
+    Graph,
+    NvtxRange {
+        name_regex: String,
+    },
 }
 
 impl EndpointKind {
@@ -105,7 +116,14 @@ impl EndpointKind {
     }
 
     const fn needs_activity(&self) -> bool {
-        matches!(self, Self::Kernel | Self::Memcpy | Self::Memset)
+        matches!(
+            self,
+            Self::Kernel | Self::Memcpy | Self::Memset | Self::Graph
+        )
+    }
+
+    const fn needs_graph_trace(&self) -> bool {
+        matches!(self, Self::Graph)
     }
 
     const fn is_host(&self) -> bool {
@@ -170,13 +188,14 @@ pub fn run(
     let needs_cupti_callback = start.kind.needs_callback() || end.kind.needs_callback();
     let needs_cupti_activity = start.kind.needs_activity() || end.kind.needs_activity();
     let needs_nvtx = start.kind.needs_nvtx() || end.kind.needs_nvtx();
+    let needs_graph_trace = start.kind.needs_graph_trace() || end.kind.needs_graph_trace();
     let needs_cupti = needs_cupti_callback || needs_cupti_activity;
     let needs_clock_alignment = start.kind.uses_host_clock() != end.kind.uses_host_clock();
     let agent_activation = if !needs_cupti {
         AgentActivation::NotRequired
     } else if report.cuda.xprobe_cupti_loaded {
         AgentActivation::AlreadyLoaded
-    } else if needs_nvtx {
+    } else if needs_nvtx || needs_graph_trace {
         AgentActivation::StartupRequired
     } else {
         AgentActivation::InjectionRequired
@@ -621,6 +640,7 @@ fn parse_cuda_selector(
         "kernel_start" | "kernel_end" => parse_kernel_selector(&fields),
         "memcpy_start" | "memcpy_end" => parse_memcpy_selector(&fields),
         "memset_start" | "memset_end" => parse_memset_selector(selector, &fields),
+        "graph_start" | "graph_end" => parse_graph_selector(selector, &fields),
         "nvtx_range_start" | "nvtx_range_end" => parse_nvtx_selector(&fields),
         "runtime_api" | "driver_api" => parse_api_selector(selector),
         "launch_api" => parse_launch_selector(selector),
@@ -741,6 +761,34 @@ fn parse_memset_selector(
             memcpy_kind: None,
         },
         EndpointKind::Memset,
+        true,
+    ))
+}
+
+fn parse_graph_selector(
+    selector: &str,
+    fields: &[&str],
+) -> Result<(ResolvedCudaSelector, EndpointKind, bool), ValidateError> {
+    if fields.len() != 2 {
+        return Err(ValidateError::InvalidSelector(format!(
+            "graph selector {selector:?} does not accept a filter"
+        )));
+    }
+    let event_type = match fields[1] {
+        "graph_start" => EventType::GpuGraphStart,
+        "graph_end" => EventType::GpuGraphEnd,
+        _ => unreachable!("graph parser only receives graph events"),
+    };
+    Ok((
+        ResolvedCudaSelector {
+            event_type,
+            api_domain: None,
+            api_name: None,
+            kernel_name_regex: None,
+            nvtx_name_regex: None,
+            memcpy_kind: None,
+        },
+        EndpointKind::Graph,
         true,
     ))
 }
@@ -971,11 +1019,25 @@ fn check_capabilities(
             "TARGET_PROCESS_WILL_BE_MODIFIED",
             "measure must inject the xprobe CUPTI agent into the target process",
         )),
+        AgentActivation::StartupRequired if start.kind.needs_nvtx() || end.kind.needs_nvtx() => {
+            issues.push(issue(
+                ErrorCode::CuptiAgentNotLoaded,
+                "NVTX ranges cannot be enabled by online attach after NVTX initialization; restart the target with NVTX_INJECTION64_PATH set to the xprobe CUPTI agent".to_owned(),
+            ));
+        }
         AgentActivation::StartupRequired => issues.push(issue(
             ErrorCode::CuptiAgentNotLoaded,
-            "NVTX ranges cannot be enabled by online attach after NVTX initialization; restart the target with NVTX_INJECTION64_PATH set to the xprobe CUPTI agent".to_owned(),
+            "CUDA Graph tracing covers only graphs instantiated after it starts; restart the target with CUDA_INJECTION64_PATH set to the xprobe CUPTI agent and XPROBE_CUPTI_GRAPH_TRACE=1".to_owned(),
         )),
         AgentActivation::NotRequired | AgentActivation::AlreadyLoaded => {}
+    }
+    if requirements.agent_activation == AgentActivation::AlreadyLoaded
+        && (start.kind.needs_graph_trace() || end.kind.needs_graph_trace())
+    {
+        warnings.push(warning(
+            "GRAPH_TRACE_REQUIRED_AT_STARTUP",
+            "graph endpoints need the target started with XPROBE_CUPTI_GRAPH_TRACE=1; measure fails if it was not",
+        ));
     }
     if matches!(
         requirements.agent_activation,
@@ -1059,13 +1121,20 @@ fn supports_exact(start: &EndpointKind, end: &EndpointKind) -> bool {
         (EndpointKind::Kernel, EndpointKind::Kernel)
         | (EndpointKind::Memcpy, EndpointKind::Memcpy)
         | (EndpointKind::Memset, EndpointKind::Memset)
+        | (EndpointKind::Graph, EndpointKind::Graph)
         | (EndpointKind::PythonGcStart, EndpointKind::PythonGcEnd)
         | (
             EndpointKind::CudaApi { .. },
-            EndpointKind::Kernel | EndpointKind::Memcpy | EndpointKind::Memset,
+            EndpointKind::Kernel
+            | EndpointKind::Memcpy
+            | EndpointKind::Memset
+            | EndpointKind::Graph,
         )
         | (
-            EndpointKind::Kernel | EndpointKind::Memcpy | EndpointKind::Memset,
+            EndpointKind::Kernel
+            | EndpointKind::Memcpy
+            | EndpointKind::Memset
+            | EndpointKind::Graph,
             EndpointKind::CudaApi { .. },
         ) => true,
         (
@@ -1091,7 +1160,10 @@ fn driver_api_with_activity(start: &EndpointKind, end: &EndpointKind) -> bool {
     let activity = |kind: &EndpointKind| {
         matches!(
             kind,
-            EndpointKind::Kernel | EndpointKind::Memcpy | EndpointKind::Memset
+            EndpointKind::Kernel
+                | EndpointKind::Memcpy
+                | EndpointKind::Memset
+                | EndpointKind::Graph
         )
     };
     let driver = |kind: &EndpointKind| matches!(kind, EndpointKind::CudaApi { domain, .. } if domain == "driver_api");

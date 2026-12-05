@@ -137,13 +137,15 @@ pub fn device_idle(events: &[Event]) -> Vec<Span<'_>> {
     idle
 }
 
-/// The duration of every kernel, copy, and memset, paired by correlation ID.
+/// The duration of every kernel, copy, memset, and graph launch, paired by
+/// correlation ID.
 #[must_use]
 pub fn activity_durations(events: &[Event]) -> Vec<Span<'_>> {
     [
         (EventType::GpuKernelStart, EventType::GpuKernelEnd),
         (EventType::GpuMemcpyStart, EventType::GpuMemcpyEnd),
         (EventType::GpuMemsetStart, EventType::GpuMemsetEnd),
+        (EventType::GpuGraphStart, EventType::GpuGraphEnd),
     ]
     .iter()
     .flat_map(|(start, end)| {

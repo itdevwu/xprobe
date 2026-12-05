@@ -44,6 +44,7 @@ const FEATURE_MEMORY_KINDS: u32 = 1 << 4;
 const FEATURE_PEER_MEMCPY: u32 = 1 << 5;
 const FEATURE_RING_RECORDS: u32 = 1 << 6;
 const FEATURE_DEVICE_TABLE: u32 = 1 << 7;
+const FEATURE_GRAPH_TRACE: u32 = 1 << 8;
 const FEATURE_KERNEL_ACTIVITY_ON: u32 = 1 << 9;
 /// Device table: count and entry size, then 32-byte entries.
 const DEVICE_TABLE_HEADER: usize = 8;
@@ -52,8 +53,8 @@ const DEVICE_MIG: u32 = 1;
 /// `callback_domain` of an activity start whose time CUPTI did not report.
 const START_UNKNOWN: u32 = 1;
 use xprobe_protocol::{
-    DST_MEMORY_ATTRIBUTE, NAME_COMPLETE_ATTRIBUTE, SRC_MEMORY_ATTRIBUTE, START_UNKNOWN_ATTRIBUTE,
-    start_unknown,
+    DST_MEMORY_ATTRIBUTE, GRAPH_ID_ATTRIBUTE, NAME_COMPLETE_ATTRIBUTE, SRC_MEMORY_ATTRIBUTE,
+    START_UNKNOWN_ATTRIBUTE, start_unknown,
 };
 
 /// Give each activity that was running at STOP with an unknown start the
@@ -132,6 +133,7 @@ const SUPPORTED_FEATURES: u32 = FEATURE_DEVICE_TABLE
     | FEATURE_MEMORY_KINDS
     | FEATURE_PEER_MEMCPY
     | FEATURE_RING_RECORDS
+    | FEATURE_GRAPH_TRACE
     | FEATURE_KERNEL_ACTIVITY_ON;
 const UNKNOWN_U32: u32 = u32::MAX;
 
@@ -148,10 +150,12 @@ pub enum CuptiRecordKind {
     GpuMemsetEnd = 8,
     NvtxRangeStart = 9,
     NvtxRangeEnd = 10,
+    GpuGraphStart = 11,
+    GpuGraphEnd = 12,
 }
 
 impl CuptiRecordKind {
-    /// Whether the kind is a kernel, copy, or memset boundary.
+    /// Whether the kind is a kernel, copy, memset, or graph boundary.
     #[must_use]
     pub const fn is_activity(self) -> bool {
         matches!(
@@ -162,6 +166,8 @@ impl CuptiRecordKind {
                 | Self::GpuMemcpyEnd
                 | Self::GpuMemsetStart
                 | Self::GpuMemsetEnd
+                | Self::GpuGraphStart
+                | Self::GpuGraphEnd
         )
     }
 }
@@ -216,6 +222,25 @@ pub struct CuptiArmConfig {
     pub record_capacity: u64,
     pub capture_mode: CuptiCaptureMode,
     pub filters: Vec<CuptiEventFilter>,
+}
+
+impl CuptiArmConfig {
+    /// Whether the capture asks for both whole-graph and kernel records. With
+    /// graph tracing on, CUPTI reports no kernels of graph launches, so the
+    /// Agent refuses such a capture.
+    #[must_use]
+    pub fn mixes_graph_and_kernel(&self) -> bool {
+        let has = |kinds: [CuptiRecordKind; 2]| {
+            self.filters
+                .iter()
+                .any(|filter| kinds.contains(&filter.record_kind))
+        };
+        has([CuptiRecordKind::GpuGraphStart, CuptiRecordKind::GpuGraphEnd])
+            && has([
+                CuptiRecordKind::GpuKernelStart,
+                CuptiRecordKind::GpuKernelEnd,
+            ])
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +323,12 @@ pub enum CuptiStopReason {
     SessionBusy,
     /// Another CUPTI client holds the process's CUPTI subscriber.
     SubscriberConflict,
+    /// Graph records were asked for, but the target did not start with
+    /// `XPROBE_CUPTI_GRAPH_TRACE=1`.
+    GraphTraceUnavailable,
+    /// A CUDA Graph capture on CUDA 12 was asked for a snapshot; there graph
+    /// records arrive only at STOP.
+    GraphSnapshotUnsupported,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1034,50 +1065,25 @@ fn decode_stop_reason(value: u32) -> Result<CuptiStopReason, CuptiDecodeError> {
         5 => Ok(CuptiStopReason::CleanupError),
         6 => Ok(CuptiStopReason::SessionBusy),
         7 => Ok(CuptiStopReason::SubscriberConflict),
+        8 => Ok(CuptiStopReason::GraphTraceUnavailable),
+        9 => Ok(CuptiStopReason::GraphSnapshotUnsupported),
         _ => Err(CuptiDecodeError::InvalidStopReason(value)),
     }
 }
 
-fn decode_record(
+/// The attributes a CUPTI record carries beyond its `CudaEvent` fields.
+fn record_attributes(
     record: &[u8],
     index: usize,
-    session_id: &str,
+    kind: u32,
+    name: &str,
     feature_flags: u32,
-) -> Result<Event, CuptiDecodeError> {
-    let kind = read_u32(record, 8);
-    let (source, event_type) = decode_record_kind(kind, index, feature_flags)?;
-    let timestamp_raw = read_u64(record, 0);
-    // Only a start flagged as running at STOP may lack its time.
-    let unknown_start = matches!(kind, 3 | 5 | 7) && read_u32(record, 36) == START_UNKNOWN;
-    if timestamp_raw == 0 && !unknown_start {
-        return Err(CuptiDecodeError::InvalidTimestamp { index, kind });
-    }
-    let name_bytes = &record[72..200];
-    let name_length = name_bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(name_bytes.len());
-    let name = str::from_utf8(&name_bytes[..name_length])
-        .map_err(|_| CuptiDecodeError::InvalidName { index })?;
+    unknown_start: bool,
+) -> Result<BTreeMap<String, Value>, CuptiDecodeError> {
+    let mut attributes = BTreeMap::new();
     let is_api = matches!(kind, 1 | 2);
     let is_kernel = matches!(kind, 3 | 4);
-    let is_memcpy = matches!(kind, 5 | 6);
-    let is_transfer = matches!(kind, 5..=8);
-    let is_start = matches!(kind, 3 | 5 | 7);
-    let is_end = matches!(kind, 4 | 6 | 8);
-    let is_nvtx = matches!(kind, 9 | 10);
-    let (timestamp_ns, clock_domain, timestamp_error_ns) = if is_api || is_nvtx {
-        (timestamp_raw, ClockDomain::HostMonotonic, None)
-    } else if feature_flags & FEATURE_HOST_MONOTONIC_TIMESTAMPS != 0 {
-        (
-            timestamp_raw,
-            ClockDomain::CuptiNormalizedToHostMonotonic,
-            None,
-        )
-    } else {
-        (timestamp_raw, ClockDomain::Cupti, None)
-    };
-    let mut attributes = BTreeMap::new();
+    let is_graph = matches!(kind, 11 | 12);
     if is_api {
         attributes.insert("cuda_api_name".to_owned(), Value::String(name.to_owned()));
         let domain = match read_u32(record, 36) {
@@ -1097,15 +1103,63 @@ fn decode_record(
     if is_kernel && name.len() + 1 >= CUPTI_NAME_CAPACITY {
         attributes.insert(NAME_COMPLETE_ATTRIBUTE.to_owned(), Value::Bool(false));
     }
+    if is_graph {
+        attributes.insert(
+            GRAPH_ID_ATTRIBUTE.to_owned(),
+            Value::from(read_u32(record, 44)),
+        );
+    }
     if matches!(kind, 5 | 6) && feature_flags & FEATURE_MEMORY_KINDS != 0 {
         insert_memory_kinds(&mut attributes, record, index)?;
     }
     // An activity still running at STOP whose start CUPTI did not report;
     // `place_unknown_starts` gives it a conservative time.
-    let start_unknown = unknown_start;
-    if start_unknown {
+    if unknown_start {
         attributes.insert(START_UNKNOWN_ATTRIBUTE.to_owned(), Value::Bool(true));
     }
+    Ok(attributes)
+}
+
+fn decode_record(
+    record: &[u8],
+    index: usize,
+    session_id: &str,
+    feature_flags: u32,
+) -> Result<Event, CuptiDecodeError> {
+    let kind = read_u32(record, 8);
+    let (source, event_type) = decode_record_kind(kind, index, feature_flags)?;
+    let timestamp_raw = read_u64(record, 0);
+    // Only a start flagged as running at STOP may lack its time.
+    let unknown_start = matches!(kind, 3 | 5 | 7 | 11) && read_u32(record, 36) == START_UNKNOWN;
+    if timestamp_raw == 0 && !unknown_start {
+        return Err(CuptiDecodeError::InvalidTimestamp { index, kind });
+    }
+    let name_bytes = &record[72..200];
+    let name_length = name_bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(name_bytes.len());
+    let name = str::from_utf8(&name_bytes[..name_length])
+        .map_err(|_| CuptiDecodeError::InvalidName { index })?;
+    let is_api = matches!(kind, 1 | 2);
+    let is_kernel = matches!(kind, 3 | 4);
+    let is_memcpy = matches!(kind, 5 | 6);
+    let is_transfer = matches!(kind, 5..=8);
+    let is_start = matches!(kind, 3 | 5 | 7 | 11);
+    let is_end = matches!(kind, 4 | 6 | 8 | 12);
+    let is_nvtx = matches!(kind, 9 | 10);
+    let (timestamp_ns, clock_domain, timestamp_error_ns) = if is_api || is_nvtx {
+        (timestamp_raw, ClockDomain::HostMonotonic, None)
+    } else if feature_flags & FEATURE_HOST_MONOTONIC_TIMESTAMPS != 0 {
+        (
+            timestamp_raw,
+            ClockDomain::CuptiNormalizedToHostMonotonic,
+            None,
+        )
+    } else {
+        (timestamp_raw, ClockDomain::Cupti, None)
+    };
+    let attributes = record_attributes(record, index, kind, name, feature_flags, unknown_start)?;
     let nvtx = decode_nvtx_event(record, index, is_nvtx, name)?;
 
     Ok(Event {
@@ -1132,7 +1186,7 @@ fn decode_record(
             runtime_correlation_id: optional_nonzero(read_u32(record, 68)),
             // On GPU activity the field only marks activity running at STOP.
             callback_domain: optional_nonzero(read_u32(record, 36))
-                .filter(|_| !matches!(kind, 3..=8)),
+                .filter(|_| !matches!(kind, 3..=8 | 11 | 12)),
             callback_id: optional_nonzero(read_u32(record, 40)),
             kernel_name: is_kernel.then(|| name.to_owned()),
             kernel_name_mangled: None,
@@ -1194,6 +1248,12 @@ fn decode_record_kind(
         }
         10 if feature_flags & FEATURE_NVTX_RECORDS != 0 => {
             (EventSource::CuptiCallback, EventType::NvtxRangeEnd)
+        }
+        11 if feature_flags & FEATURE_GRAPH_TRACE != 0 => {
+            (EventSource::CuptiActivity, EventType::GpuGraphStart)
+        }
+        12 if feature_flags & FEATURE_GRAPH_TRACE != 0 => {
+            (EventSource::CuptiActivity, EventType::GpuGraphEnd)
         }
         _ => return Err(CuptiDecodeError::UnknownRecordKind { index, kind }),
     })
@@ -1495,6 +1555,36 @@ mod tests {
     }
 
     #[test]
+    fn detects_graph_and_kernel_records_in_one_capture() {
+        let filter = |record_kind| CuptiEventFilter {
+            record_kind,
+            api_domain: CuptiApiDomain::Any,
+            memcpy_kind: CuptiMemcpyKind::Any,
+            name: CuptiNameFilter::Any,
+        };
+        let config = |kinds: &[CuptiRecordKind]| CuptiArmConfig {
+            record_capacity: 16,
+            capture_mode: CuptiCaptureMode::Exact,
+            filters: kinds.iter().copied().map(filter).collect(),
+        };
+        assert!(
+            config(&[
+                CuptiRecordKind::GpuGraphStart,
+                CuptiRecordKind::GpuKernelEnd
+            ])
+            .mixes_graph_and_kernel()
+        );
+        assert!(
+            !config(&[CuptiRecordKind::GpuGraphStart, CuptiRecordKind::GpuGraphEnd])
+                .mixes_graph_and_kernel()
+        );
+        assert!(
+            !config(&[CuptiRecordKind::CudaApiEntry, CuptiRecordKind::GpuGraphEnd])
+                .mixes_graph_and_kernel()
+        );
+    }
+
+    #[test]
     fn reports_kernel_activity_left_on() {
         let mut bytes = capture(&[]);
         assert_eq!(
@@ -1733,10 +1823,10 @@ mod tests {
     #[test]
     fn rejects_unknown_feature_flags() {
         let mut bytes = capture(&[]);
-        bytes[20..24].copy_from_slice(&256_u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1024_u32.to_le_bytes());
         assert_eq!(
             decode_capture(&bytes, "xp_test"),
-            Err(CuptiDecodeError::UnsupportedFeatureFlags(256))
+            Err(CuptiDecodeError::UnsupportedFeatureFlags(1024))
         );
     }
 
