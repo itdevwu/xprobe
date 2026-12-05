@@ -2,9 +2,12 @@
 // writing the replay count to <heartbeat> every 1000 replays. A target that
 // stops advancing its heartbeat is hung. Before it reports ready, it forks a
 // child that exits through atexit, as a fork-based worker pool would; the
-// Agent in the parent must keep its control socket.
+// Agent in the parent must keep its control socket. With a fifth argument N,
+// it instantiates a fresh executable graph every N replays, rotating through
+// cudaGraphInstantiate, cudaGraphInstantiateWithFlags, and
+// cudaGraphInstantiateWithParams, so graphs appear while captures come and go.
 //
-//   cuda_graph_replay_fixture <ready> <stop> <heartbeat> <nodes>
+//   cuda_graph_replay_fixture <ready> <stop> <heartbeat> <nodes> [reinstantiate-every]
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -70,11 +73,15 @@ void fork_and_exit_child() {
 }  // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 5) {
-        std::fprintf(stderr, "usage: %s <ready> <stop> <heartbeat> <nodes>\n", argv[0]);
+    if (argc != 5 && argc != 6) {
+        std::fprintf(stderr,
+                     "usage: %s <ready> <stop> <heartbeat> <nodes> [reinstantiate-every]\n",
+                     argv[0]);
         return 2;
     }
     const int nodes = std::atoi(argv[4]);
+    const unsigned long long reinstantiate_every =
+        argc == 6 ? std::strtoull(argv[5], nullptr, 10) : 0ULL;
     cudaStream_t stream;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
     cudaGraph_t graph;
@@ -96,6 +103,26 @@ int main(int argc, char **argv) {
         check(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
         if (++replays % 1000 == 0) {
             beat(argv[3], replays);
+        }
+        if (reinstantiate_every != 0 && replays % reinstantiate_every == 0) {
+            check(cudaGraphExecDestroy(exec), "cudaGraphExecDestroy");
+            switch ((replays / reinstantiate_every) % 3) {
+            case 0:
+                check(cudaGraphInstantiate(&exec, graph, 0), "cudaGraphInstantiate");
+                break;
+            case 1:
+                check(cudaGraphInstantiateWithFlags(&exec, graph, 0),
+                      "cudaGraphInstantiateWithFlags");
+                break;
+            default: {
+                cudaGraphInstantiateParams params = {};
+                params.flags = cudaGraphInstantiateFlagUpload;
+                params.uploadStream = stream;
+                check(cudaGraphInstantiateWithParams(&exec, graph, &params),
+                      "cudaGraphInstantiateWithParams");
+                break;
+            }
+            }
         }
     }
     check(cudaGraphExecDestroy(exec), "cudaGraphExecDestroy");
