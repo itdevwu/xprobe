@@ -3,11 +3,15 @@
 
 Runs a small model in eager mode, under torch.compile, as a CUDA Graph replay,
 and under emit_nvtx, and captures each with xprobe: launch APIs, kernels, and
-NVTX ranges as Event JSONL, plus --python-sample stacks. The outputs are cut to
+NVTX ranges as Event JSONL, plus --python-sample stacks. A training step, a
+two-process server, and a decode loop replaying two CUDA Graphs under
+whole-graph tracing (XPROBE_CUPTI_GRAPH_TRACE=1) run as their own targets. The outputs are cut to
 a short window and written to tests/agent-contract/fixtures/pytorch/, where the
 Skill's fixture tests read them.
 
     just capture-pytorch-fixtures      # needs a GPU and the pinned PyTorch image
+
+`--only MODE ...` recaptures just those fixtures and keeps the others.
 """
 
 import argparse
@@ -30,7 +34,7 @@ from test_pytorch_cuda import (  # noqa: E402
 )
 
 MODES = ("eager", "compiled", "graph", "nvtx")
-ALL_MODES = (*MODES, "train", "serve")
+ALL_MODES = (*MODES, "train", "serve", "graphtrace")
 # Kept per fixture: a short window of each capture.
 WINDOW_NS = {
     "eager": 10_000_000,
@@ -39,6 +43,7 @@ WINDOW_NS = {
     "nvtx": 10_000_000,
     "train": 12_000_000,
     "serve": 25_000_000,
+    "graphtrace": 20_000_000,
 }
 FIXTURES = pathlib.Path("tests/agent-contract/fixtures/pytorch")
 
@@ -49,9 +54,10 @@ def main() -> None:
     parser.add_argument("--pytorch-env")
     parser.add_argument("--inner", action="store_true")
     parser.add_argument("--xprobe", default="/workspace/target/debug/xprobe")
+    parser.add_argument("--only", nargs="+", choices=ALL_MODES)
     args = parser.parse_args()
     if args.inner:
-        run_inner(pathlib.Path(args.xprobe), pathlib.Path("/output"))
+        run_inner(pathlib.Path(args.xprobe), pathlib.Path("/output"), args.only or ALL_MODES)
     else:
         run_container(args)
 
@@ -80,6 +86,7 @@ def run_container(args: argparse.Namespace) -> None:
                 python,
                 "/workspace/tests/integration/capture_pytorch_fixtures.py",
                 "--inner",
+                *(["--only", *args.only] if args.only else []),
             ],
             check=False,
             capture_output=True,
@@ -90,11 +97,14 @@ def run_container(args: argparse.Namespace) -> None:
             sys.stderr.write(completed.stderr)
             raise SystemExit(completed.returncode)
         target = workspace / FIXTURES
-        shutil.rmtree(target, ignore_errors=True)
-        target.mkdir(parents=True)
-        for mode in ALL_MODES:
+        if not args.only:
+            shutil.rmtree(target, ignore_errors=True)
+        target.mkdir(parents=True, exist_ok=True)
+        for mode in args.only or ALL_MODES:
             write_fixture(pathlib.Path(output), target, mode)
-        shutil.copy(pathlib.Path(output) / "versions.json", target / "versions.json")
+        versions = pathlib.Path(output) / "versions.json"
+        if versions.exists():
+            shutil.copy(versions, target / "versions.json")
     print(f"wrote {target}")
 
 
@@ -125,7 +135,7 @@ def write_fixture(output: pathlib.Path, target: pathlib.Path, mode: str) -> None
                     stream.write(json.dumps(sample, sort_keys=True) + "\n")
 
 
-def run_inner(xprobe: pathlib.Path, output: pathlib.Path) -> None:
+def run_inner(xprobe: pathlib.Path, output: pathlib.Path, only) -> None:
     workspace = pathlib.Path("/workspace")
     with tempfile.TemporaryDirectory(prefix="xprobe-pytorch-fixtures-") as temp_dir:
         temp = pathlib.Path(temp_dir)
@@ -133,31 +143,50 @@ def run_inner(xprobe: pathlib.Path, output: pathlib.Path) -> None:
         mode = temp / "mode"
         require_compile_support()
         build_agent(workspace, agent)
-        set_mode(mode, "eager")
-        workload = subprocess.Popen(
-            [sys.executable, "-u", "-c", WORKLOAD, str(mode)],
-            env=workload_environment(agent),
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            assert workload.stdout is not None
-            ready = workload.stdout.readline()
-            if not ready:
-                raise AssertionError("PyTorch workload exited before readiness")
-            (output / "versions.json").write_text(ready)
-            for name in MODES:
-                set_mode(mode, name)
-                time.sleep(0.5)
-                capture(xprobe, agent, workload.pid, name, temp, output)
-        finally:
-            workload.terminate()
-            workload.wait(timeout=10)
-        capture_train(xprobe, agent, temp, output)
-        capture_serve(xprobe, agent, temp, output)
+        if any(name in only for name in MODES):
+            capture_shared(xprobe, agent, mode, temp, output, only)
+        if "train" in only:
+            capture_train(xprobe, agent, temp, output)
+        if "serve" in only:
+            capture_serve(xprobe, agent, temp, output)
+        if "graphtrace" in only:
+            capture_graphtrace(xprobe, agent, temp, output)
     # xprobe writes artifacts 0600 as root; the host copies them next.
     for path in output.iterdir():
         path.chmod(0o644)
+
+
+def capture_shared(
+    xprobe: pathlib.Path,
+    agent: pathlib.Path,
+    mode: pathlib.Path,
+    temp: pathlib.Path,
+    output: pathlib.Path,
+    only,
+) -> None:
+    """The eager, compiled, graph, and nvtx modes share one target."""
+    set_mode(mode, "eager")
+    workload = subprocess.Popen(
+        [sys.executable, "-u", "-c", WORKLOAD, str(mode)],
+        env=workload_environment(agent),
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert workload.stdout is not None
+        ready = workload.stdout.readline()
+        if not ready:
+            raise AssertionError("PyTorch workload exited before readiness")
+        (output / "versions.json").write_text(ready)
+        for name in MODES:
+            if name not in only:
+                continue
+            set_mode(mode, name)
+            time.sleep(0.5)
+            capture(xprobe, agent, workload.pid, name, temp, output)
+    finally:
+        workload.terminate()
+        workload.wait(timeout=10)
 
 
 def capture(
@@ -217,6 +246,71 @@ def capture(
         sampler.join()
     assert result["ok"] is True, result
     assert sampled.get("ok") is True, sampled
+
+
+def capture_graphtrace(
+    xprobe: pathlib.Path,
+    agent: pathlib.Path,
+    temp: pathlib.Path,
+    output: pathlib.Path,
+) -> None:
+    """A decode loop replaying two CUDA Graphs, started with whole-graph
+    tracing. CUDA 12 delivers graph records only at STOP, so the capture
+    runs for a duration."""
+    environment = workload_environment(agent)
+    environment["CUDA_INJECTION64_PATH"] = str(agent)
+    environment["XPROBE_CUPTI_GRAPH_TRACE"] = "1"
+    workload = subprocess.Popen(
+        [sys.executable, "-u", "-c", GRAPHTRACE_WORKLOAD],
+        env=environment,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert workload.stdout is not None
+        if not workload.stdout.readline():
+            raise AssertionError("PyTorch graph-trace workload exited before readiness")
+        spec = temp / "graphtrace.spec.json"
+        spec.write_text(json.dumps({
+            "schema_version": "3.0",
+            "name": "pytorch_graphtrace",
+            "target": {"pid": workload.pid},
+            "endpoints": {
+                "graph_launch": "cuda:runtime_api:cudaGraphLaunch:entry",
+                "graph_start": "cuda:graph_start",
+                "graph_end": "cuda:graph_end",
+            },
+            "edges": [
+                {"name": "replay", "from": "graph_start", "to": "graph_end",
+                 "match_policy": "exact"},
+                {"name": "launch_to_replay", "from": "graph_launch", "to": "graph_start",
+                 "match_policy": "exact"},
+            ],
+            "duration_ms": 200,
+            "timeout_ms": 30000,
+            "max_events": 2000000,
+        }))
+        events = output / "graphtrace.events.jsonl"
+        python = output / "graphtrace.python.jsonl"
+        sampled: dict = {}
+        sampler = threading.Thread(
+            target=lambda: sampled.update(run_xprobe(xprobe, [
+                "measure", "--pid", str(workload.pid), "--python-sample",
+                "--duration-ms", "400", "--events-out", str(python),
+            ])),
+        )
+        sampler.start()
+        try:
+            result = run_xprobe(xprobe, [
+                "measure", "--spec", str(spec), "--events-out", str(events),
+            ])
+        finally:
+            sampler.join()
+        assert result["ok"] is True, result
+        assert sampled.get("ok") is True, sampled
+    finally:
+        workload.terminate()
+        workload.wait(timeout=10)
 
 
 def capture_train(
@@ -408,6 +502,40 @@ with torch.no_grad():
             raise RuntimeError(f"unknown workload mode: {mode}")
         stream.synchronize()
         time.sleep(0.002)
+"""
+
+GRAPHTRACE_WORKLOAD = r"""
+import json, time
+import torch
+
+torch.cuda.init()
+device = torch.device("cuda")
+model = torch.nn.Sequential(*(
+    torch.nn.Sequential(torch.nn.Linear(512, 512), torch.nn.LayerNorm(512), torch.nn.ReLU())
+    for _ in range(6)
+)).to(device)
+stream = torch.cuda.current_stream()
+graphs = []
+for batch in (8, 32):
+    static_x = torch.randn(batch, 512, device=device)
+    side = torch.cuda.Stream()
+    side.wait_stream(stream)
+    with torch.cuda.stream(side), torch.no_grad():
+        for _ in range(3):
+            model(static_x)
+    stream.wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), torch.no_grad():
+        static_y = model(static_x)
+    graphs.append((graph, static_y))
+stream.synchronize()
+print(json.dumps({"graphs": len(graphs)}), flush=True)
+
+while True:
+    for graph, static_y in graphs:
+        graph.replay()
+        static_y[0, 0].item()
+    time.sleep(0.001)
 """
 
 TRAIN_WORKLOAD = r"""
