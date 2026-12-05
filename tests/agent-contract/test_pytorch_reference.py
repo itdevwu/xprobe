@@ -17,12 +17,12 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PAGE = ROOT / "skills/xprobe-perf-profiling/references/pytorch.md"
 FIXTURES = ROOT / "tests/agent-contract/fixtures/pytorch"
-MODES = ("eager", "compiled", "graph", "nvtx", "train", "serve")
+MODES = ("eager", "compiled", "graph", "nvtx", "train", "serve", "graphtrace")
 
 
 def recipes() -> list[str]:
     blocks = re.findall(r"```python\n(.*?)```", PAGE.read_text(), re.S)
-    assert len(blocks) == 8, len(blocks)
+    assert len(blocks) == 9, len(blocks)
     return blocks
 
 
@@ -58,7 +58,7 @@ def python_functions(mode: str) -> set[str]:
 def main() -> None:
     results = {mode: run(mode) for mode in MODES}
 
-    families, gpu_time, triton, replays, aten_ops, python, *_ = results["eager"]
+    families, gpu_time, triton, replays, _, aten_ops, python, *_ = results["eager"]
     assert families == ["aten", "cublas"], families
     names = dict(gpu_time)
     for name in (
@@ -76,20 +76,21 @@ def main() -> None:
     assert {"cudaLaunchKernel", "cuLaunchKernel"} <= apis, apis
     assert {"Linear.forward", "Module._call_impl"} <= python_functions("eager")
 
-    families, gpu_time, triton, replays, aten_ops, python, *_ = results["compiled"]
+    families, gpu_time, triton, replays, _, aten_ops, python, *_ = results["compiled"]
     assert "triton" in families and "cublas" in families, families
     assert triton == collections.Counter({("per", "native_layer_norm_relu"): triton[("per", "native_layer_norm_relu")]}), triton
     assert any(name.startswith("triton_per_fused_") for name, _ in gpu_time), gpu_time
     assert "CompiledFxGraph.__call__" in python_functions("compiled")
     assert sum(python.values()) > 0, python
 
-    families, gpu_time, triton, graph_replays, aten_ops, python, *_ = results["graph"]
+    families, gpu_time, triton, graph_replays, whole, aten_ops, python, *_ = results["graph"]
     assert set(graph_replays) == {24}, graph_replays
+    assert whole == {}, whole
     graph = load(FIXTURES / "graph.events.jsonl")
     assert {event["attributes"]["cuda_api_name"] for event in graph if event["event_type"] == "cuda_api_entry"} == {"cudaGraphLaunch"}
     assert "CUDAGraph.replay" in python_functions("graph")
 
-    families, gpu_time, triton, replays, aten_ops, python, *_ = results["nvtx"]
+    families, gpu_time, triton, replays, _, aten_ops, python, *_ = results["nvtx"]
     for pair in (("aten::addmm", "cublas"), ("aten::native_layer_norm", "aten"), ("aten::clamp_min", "aten")):
         assert aten_ops[pair] > 0, (pair, aten_ops)
     nvtx = load(FIXTURES / "nvtx.events.jsonl")
@@ -111,6 +112,18 @@ def main() -> None:
     assert serve_gap["gap_ns"] > 1_000_000, serve_gap
     assert serve_gap["functions"]["tokenize_and_schedule"] > 0, serve_gap
 
+    # Two CUDAGraphs, each replay one start/end pair and no kernels.
+    families, gpu_time, triton, replays, whole, *_ = results["graphtrace"]
+    assert not families and not gpu_time and not replays, results["graphtrace"]
+    assert len(whole) == 2 and all(stats["replays"] > 0 and stats["p50_ns"] > 0 for stats in whole.values()), whole
+    graphtrace = load(FIXTURES / "graphtrace.events.jsonl")
+    launches = {
+        event["cuda"]["correlation_id"]
+        for event in graphtrace
+        if event["event_type"] == "cuda_api_entry" and event["attributes"]["cuda_api_name"] == "cudaGraphLaunch"
+    }
+    assert {event["cuda"]["correlation_id"] for event in graphtrace if event["event_type"] == "gpu_graph_start"} <= launches
+
     if len(sys.argv) == 2:
         # xprobe pairs a graph launch with every kernel it replays.
         measured = subprocess.run(
@@ -123,6 +136,17 @@ def main() -> None:
         )
         samples = json.loads(measured.stdout)["measurement"]["samples"]
         assert samples["matched"] == 24 * graph_replays[24] and samples["ambiguous"] == 0, samples
+        # xprobe pairs each whole-graph replay with its launch.
+        measured = subprocess.run(
+            [
+                sys.argv[1], "measure", "--input", str(FIXTURES / "graphtrace.events.jsonl"),
+                "--from", "cuda:runtime_api:cudaGraphLaunch:entry", "--to", "cuda:graph_end",
+                "--match", "exact", "--json",
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        samples = json.loads(measured.stdout)["measurement"]["samples"]
+        assert samples["matched"] == sum(stats["replays"] for stats in whole.values()), samples
     print("pytorch reference ok:", ", ".join(MODES))
 
 

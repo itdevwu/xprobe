@@ -1,6 +1,6 @@
 # PyTorch in xprobe artifacts
 
-What PyTorch leaves in Event JSONL and `--python-sample` JSONL, how those records join, and short recipes that each produce one kind of evidence. Every statement and recipe here is checked against real captures of PyTorch 2.8, CUDA 12.9, and Triton 3.3 in eager mode, under `torch.compile`, as a CUDA Graph replay, under `emit_nvtx`, in a training step, and in a two-process prefill/decode serving loop (`tests/agent-contract/fixtures/pytorch/`).
+What PyTorch leaves in Event JSONL and `--python-sample` JSONL, how those records join, and short recipes that each produce one kind of evidence. Every statement and recipe here is checked against real captures of PyTorch 2.8, CUDA 12.9, and Triton 3.3 in eager mode, under `torch.compile`, as a CUDA Graph replay, under `emit_nvtx`, in a training step, in a two-process prefill/decode serving loop, and in a decode loop replaying two CUDA Graphs under whole-graph tracing (`tests/agent-contract/fixtures/pytorch/`).
 
 ## What each mode leaves
 
@@ -11,6 +11,8 @@ What PyTorch leaves in Event JSONL and `--python-sample` JSONL, how those record
 **`torch.compile`.** Inductor's Triton kernels are named `triton_<kind>_fused_<ops>_<n>`, for example `triton_per_fused_native_layer_norm_relu_0`. `<kind>` is `poi` (pointwise), `per` (persistent reduction), `red` (reduction), or `tem` (template). `<ops>` are ATen op names joined by `_`; op names contain `_` too, so the list cannot be split exactly. Triton launches through `cuLaunchKernel`. Matrix multiplies stay cuBLAS kernels. Python stacks show `CompiledFxGraph.__call__` and `call` frames, not `Module.forward`.
 
 **CUDA Graph replay.** One `cudaGraphLaunch` runs every node, with no per-kernel launch call. Each replayed kernel carries the launch's `cuda.correlation_id`, so `--from cuda:runtime_api:cudaGraphLaunch:entry --to cuda:kernel_start --match exact` pairs the launch with each kernel. Python stacks show `CUDAGraph.replay`.
+
+**Whole-graph tracing.** A target started with `XPROBE_CUPTI_GRAPH_TRACE=1` and `CUDA_INJECTION64_PATH` set to the Agent can be measured with `cuda:graph_start` / `cuda:graph_end` (see [selectors.md](selectors.md)). Each replay then leaves one `gpu_graph_start` / `gpu_graph_end` pair carrying the `cudaGraphLaunch`'s `cuda.correlation_id` and `attributes.graph_id`, one ID per `torch.cuda.CUDAGraph`, and no kernel records. A decode loop that captured one graph per batch size shows one `graph_id` per size. On CUDA 12, which this PyTorch build uses, capture with `--duration-ms`.
 
 **NVTX.** PyTorch emits ranges only inside `torch.autograd.profiler.emit_nvtx()` (or your own `torch.cuda.nvtx.range_push`), and xprobe sees them only when the target started with `NVTX_INJECTION64_PATH` set. Range names are `aten::<op>, op_id = <n>` (older releases: `seq = <n>`), as nested thread ranges. One forward emits many small ranges (`aten::empty`, `aten::view`) besides the ops that launch kernels.
 
@@ -26,6 +28,7 @@ What PyTorch leaves in Event JSONL and `--python-sample` JSONL, how those record
 | --- | --- | --- |
 | Launch call ↔ kernel, copy, memset | `cuda.correlation_id` | exact |
 | `cudaGraphLaunch` ↔ each replayed kernel | `cuda.correlation_id` | exact |
+| `cudaGraphLaunch` ↔ its whole replay (graph tracing) | `cuda.correlation_id` | exact |
 | Kernel ↔ ATen op | launch call's `timestamp_ns` inside the innermost `aten::` range on the same `tid` | host-clock containment on one thread |
 | Launch call ↔ Python frame | nearest Python sample on the same `tid` | temporal; bounded by the sample interval (about 1 ms at 999 Hz) and by when the thread holds the GIL |
 | Worker GPU idle gap ↔ upstream API/scheduler Python | `CLOCK_MONOTONIC` `timestamp_ns` overlap across processes on one host | same-host temporal window |
@@ -104,6 +107,21 @@ for event in events:
     if event["event_type"] == "gpu_kernel_start" and event["cuda"]["correlation_id"] in launches:
         replays[event["cuda"]["correlation_id"]].append(event)
 result = collections.Counter(len(kernels) for kernels in replays.values())
+```
+
+### Replay time per CUDA Graph (whole-graph tracing)
+
+```python
+open_replays, replay_ns = {}, collections.defaultdict(list)
+for event in sorted(events, key=lambda e: (e["timestamp_ns"], e["sequence"])):
+    if event["event_type"] == "gpu_graph_start":
+        open_replays[event["cuda"]["correlation_id"]] = event
+    elif event["event_type"] == "gpu_graph_end":
+        start = open_replays.pop(event["cuda"]["correlation_id"], None)
+        if start is not None:
+            replay_ns[start["attributes"]["graph_id"]].append(event["timestamp_ns"] - start["timestamp_ns"])
+result = {graph_id: {"replays": len(times), "p50_ns": sorted(times)[len(times) // 2]}
+          for graph_id, times in replay_ns.items()}
 ```
 
 ### ATen op behind each kernel (`emit_nvtx`)
