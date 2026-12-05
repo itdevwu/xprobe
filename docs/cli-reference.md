@@ -81,6 +81,7 @@ cuda:launch_api:entry|exit
 cuda:kernel_start|kernel_end[:name~REGEX]
 cuda:memcpy_start|memcpy_end[:kind=HtoD|DtoH|DtoD|HtoH|PtoP]
 cuda:memset_start|memset_end
+cuda:graph_start|graph_end
 cuda:nvtx_range_start|nvtx_range_end:name~REGEX
 ```
 
@@ -89,6 +90,7 @@ cuda:nvtx_range_start|nvtx_range_end:name~REGEX
 - **Tracepoints** record identity and timestamp only. Unsupported names fail explicitly.
 - **CPython GC**: chosen by what the target maps, not its process name. `validate` checks the Python or `libpython` ELF for both the `python:gc__start` and `python:gc__done` USDT markers. Records hold identity, timestamp, binary, provider, and marker name only.
 - **CUDA launch**: `cuda:launch_api:entry|exit` matches the Runtime launch APIs (`cudaLaunchKernel`, `cudaLaunchKernelExC`, `cudaLaunchCooperativeKernel`) and the Driver ones (`cuLaunchKernel`, `cuLaunchKernelEx`, `cuLaunchCooperativeKernel`), so it covers cuBLAS, Triton, and Driver callers. A Runtime call and the Driver call inside it count once, as the Runtime call. It uses 2 of the 8 Agent filters.
+- **CUDA Graphs**: `cuda:graph_start|graph_end` is one record per graph launch, with `attributes.graph_id`. The target must start with `XPROBE_CUPTI_GRAPH_TRACE=1` and `CUDA_INJECTION64_PATH` set to the Agent; otherwise `validate` reports `startup_required` and `measure` fails with `CUPTI_NOT_AVAILABLE`. Graph and `cuda:kernel_*` endpoints cannot share a capture (`INVALID_EVENT_SELECTOR`). On CUDA 12, measure them with `--duration-ms` alone: `--samples` and triggers fail with `CUPTI_NOT_AVAILABLE`. See [CUDA Graph tracing](cupti-agent.md#cuda-graph-tracing).
 - **NVTX and kernel names**: an NVTX `name~REGEX` must reduce to one nonempty exact, prefix, suffix, or contains literal shorter than 128 bytes. A kernel regex that reduces the same way is filtered in the CUPTI Agent's hot path; a more complex one is filtered in Rust after a broader capture.
 
 ## `validate`
@@ -110,14 +112,14 @@ A read-only check of target identity, probe resolution, CUDA filters, correlatio
   - `not_required`
   - `already_loaded`
   - `injection_required`: `measure` will inject the Agent; sets `target_mutation: true` and warns `TARGET_PROCESS_WILL_BE_MODIFIED`.
-  - `startup_required`: an NVTX selector needs the Agent loaded at startup; `valid: false`.
+  - `startup_required`: an NVTX or CUDA Graph selector needs the Agent loaded at startup; `valid: false`. With the Agent already loaded, a graph selector warns `GRAPH_TRACE_REQUIRED_AT_STARTUP`.
 - The CUDA major comes from the target's loaded `libcupti` (by file name, or by SONAME for calendar-versioned files), or from its `libcudart` when no CUPTI is loaded. A `libcudart` of another major beside a loaded `libcupti` gives the warning `EXTRA_CUDA_RUNTIME`. A major other than 12 or 13, or two majors of the deciding library, returns `UNSUPPORTED_CUDA_VERSION`.
 
 ## Correlation policies
 
 | Policy | Pairs |
 | --- | --- |
-| `exact` | A CUDA API call ↔ each kernel, copy, or memset it issued (by CUPTI correlation ID; a `cudaGraphLaunch` pairs with every node it replays), same CUDA API entry ↔ exit, kernel/memcpy/memset start ↔ end, NVTX range kind and ID, same-thread syscall entry and exit, or same-thread CPython GC start and end |
+| `exact` | A CUDA API call ↔ each kernel, copy, memset, or traced graph it issued (by CUPTI correlation ID; a `cudaGraphLaunch` pairs with every node it replays), same CUDA API entry ↔ exit, kernel/memcpy/memset/graph start ↔ end, NVTX range kind and ID, same-thread syscall entry and exit, or same-thread CPython GC start and end |
 | `stack-nested` | Same-thread host function entry and return, innermost first |
 | `stream-order` | A GPU activity end with the next kernel, copy, or memset start on the same device, context, and stream |
 | `first-after`, `nearest` | By time across unrelated sources; always warned as heuristic |
@@ -149,6 +151,10 @@ xprobe measure --pid 4242 \
 xprobe measure --pid 4242 \
   --from 'cuda:nvtx_range_start:name~^forward$' \
   --to 'cuda:nvtx_range_end:name~^forward$' --match exact --samples 100 --max-events 1000
+
+# CUDA Graph replay time (target started with XPROBE_CUPTI_GRAPH_TRACE=1)
+xprobe measure --pid 4242 --from 'cuda:graph_start' --to 'cuda:graph_end' \
+  --match exact --duration-ms 2000
 
 # CPU callchain hotspot inventory
 xprobe measure --pid 4242 --cpu-sample --duration-ms 2000 \

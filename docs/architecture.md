@@ -81,6 +81,7 @@ CPU sampling, syscall aggregation, and measurement graphs each have their own va
 - Online injection uses Linux x86_64 ptrace (same mount namespace required) to remotely call `malloc`, `free`, `dlopen`, `dlsym`, and `xprobe_cupti_agent_start`, restoring registers and touched stack words on every path. `STOP`/`CLOSE` disable CUPTI logically without ever calling `dlclose`.
 - Activity timestamps normalize to `CLOCK_MONOTONIC` when runtime alignment is verified; otherwise GPU-only spans stay in the `cupti` clock and cross CPU/GPU subtraction fails with `CLOCK_ALIGNMENT_FAILED`.
 - NVTX requires `NVTX_INJECTION64_PATH` before the target's first NVTX call; see [CUPTI Agent](cupti-agent.md) for ABI and lifecycle details.
+- Whole-graph CUDA Graph tracing requires the Agent at startup with `XPROBE_CUPTI_GRAPH_TRACE=1`, so it can trace every graph the target instantiates; see [CUDA Graph tracing](cupti-agent.md#cuda-graph-tracing).
 
 ### Triage snapshot (`--triage`)
 Runs procfs `schedstat`, cgroup `cpu.stat`, CPU sampling, external Python sampling (when CPython), syscall aggregate, NVML device health, and CUDA kernel aggregate concurrently in one window. Each full inventory is written to its own artifact; rule-based `findings` in `xprobe/core/src/triage.rs` are optional hints over those summaries.

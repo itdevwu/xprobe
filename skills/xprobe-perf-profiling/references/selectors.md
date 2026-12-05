@@ -15,6 +15,7 @@ Prefer selector hints emitted by xprobe (`*_selector_hint` in inventories, `sele
 | CUDA Runtime / Driver API | `cuda:runtime_api\|driver_api:<name>:entry\|exit` |
 | Any kernel launch API | `cuda:launch_api:entry\|exit` (covers Runtime & Driver launches, including cuBLAS/Triton; uses 2 Agent filters) |
 | GPU activity | `cuda:kernel_start\|kernel_end[:name~REGEX]`, `cuda:memcpy_start\|memcpy_end[:kind=HtoD\|DtoH\|DtoD\|HtoH\|PtoP]`, `cuda:memset_start\|memset_end` |
+| CUDA Graph launch (whole replay) | `cuda:graph_start\|graph_end` (target started with `XPROBE_CUPTI_GRAPH_TRACE=1` and `CUDA_INJECTION64_PATH`) |
 | NVTX range | `cuda:nvtx_range_start\|nvtx_range_end:name~REGEX` |
 
 ### Resolving native symbols & offsets
@@ -39,7 +40,9 @@ Use file offsets (not runtime virtual addresses) for `+0x<offset>`. Re-validate 
 
 `validate` returns `policy_recommendation` with compatible alternatives; `measure` never overrides `--match` silently.
 
-**API ↔ GPU activity**: a kernel, copy, or memset carries the `correlation_id` of the outermost API call that issued it, so `cuda:runtime_api:cudaMemcpyAsync:entry` → `cuda:memcpy_start` pairs exactly. A Driver API endpoint matches only work issued through the Driver API directly (`validate` warns `DRIVER_API_CORRELATION`). One call that issues several activities, such as `cudaGraphLaunch` replaying a CUDA Graph, pairs with each of them.
+**API ↔ GPU activity**: a kernel, copy, or memset carries the `correlation_id` of the outermost API call that issued it, so `cuda:runtime_api:cudaMemcpyAsync:entry` → `cuda:memcpy_start` pairs exactly. A Driver API endpoint matches only work issued through the Driver API directly (`validate` warns `DRIVER_API_CORRELATION`). One call that issues several activities, such as `cudaGraphLaunch` replaying a CUDA Graph, pairs with each of them. With graph tracing, `cuda:runtime_api:cudaGraphLaunch:entry` → `cuda:graph_end` pairs once per replay.
+
+**CUDA Graph endpoints**: one record per replay, far cheaper than kernel tracing in decode loops. They cannot share a capture with `cuda:kernel_*` endpoints (CUPTI reports no graph kernels while graph tracing is on), and on CUDA 12 they take `--duration-ms` only (`--samples` and triggers fail with `CUPTI_NOT_AVAILABLE`).
 
 ## JSON specs & measurement graphs
 
