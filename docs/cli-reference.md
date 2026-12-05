@@ -19,7 +19,7 @@ A live `measure` first prints the defaults it used for options you did not set, 
 
 | Schema version | Documents |
 | --- | --- |
-| **`3.0`** | Measurement and measurement-graph (spec, validate, result), GPU `--aggregate`, `--python-sample`, `--triage`, and `--trigger-*` results |
+| **`3.0`** | Single-edge `measurement-result`, measurement-graph (`spec`, `validate`, `result`), GPU `--aggregate`, `--python-sample`, `--triage`, and `--trigger-*` results |
 | **`2.0`** | `doctor`, `discover`, single-edge `validate` and `MeasurementSpec`, `--cpu-sample`, `--syscall-aggregate`, errors, and Event JSONL lines |
 | **`1.0`** | Capture manifests (`<artifact>.manifest.json`) |
 
@@ -126,7 +126,7 @@ A read-only check of target identity, probe resolution, CUDA filters, correlatio
 
 ## `measure`
 
-A run reads from exactly one source: `--pid` (live), one or more `--input` files (offline), or `--spec`. Live runs need `--samples` or `--duration-ms`; a duration ends the capture even when an edge has no pair yet, and the result then reports `NO_MATCHED_SAMPLES`. Offline `--input` correlates every event when neither is set. Defaults: `--timeout-ms 30000`, `--max-events 100000`.
+A run reads from exactly one source: `--pid` (live), one or more `--input` files (offline), or `--spec`. Live runs need `--samples` or `--duration-ms`, except `--trigger-*` (which conflicts with both and bounds by `--windows` and `--timeout-ms`). A duration ends the capture even when an edge has no pair yet, and the result then reports `NO_MATCHED_SAMPLES`. Offline `--input` correlates every event when neither is set. Defaults: `--timeout-ms 30000`, `--max-events 100000`.
 
 ### Examples
 
@@ -206,7 +206,7 @@ Each inventory is a live mode that runs for `--duration-ms` and reports totals i
 
 `--syscall-aggregate` and `--aggregate` write no Event JSONL, so their output cannot be passed to `--input` or `--events-out`.
 
-**`--cpu-sample`** defaults to 999 Hz, depth 64, and 1,024 threads. Every sample is kept and written with its `CLOCK_MONOTONIC` time to `--events-out` (or a private file) as JSONL (`schemas/cpu-sample-record.schema.json`): each stack once, before the first sample that uses it, then samples that name it. `--max-groups` (default 256) sets how many stack groups and hotspots are listed; every sample is counted. Each group and hotspot gives `estimated_ns`, the on-CPU time summed from perf periods, and `collection.cpu_time_ns` the total. It resolves ELF symbols and `/tmp/perf-<pid>.map` Python frames separately; when `python_status` is `unsupported` (CPython <3.12) or `inactive` (no `-X perf`), use `--python-sample` instead.
+**`--cpu-sample`** defaults to 999 Hz, depth 64, and 1,024 threads. Every sample is kept and written with its `CLOCK_MONOTONIC` time to `--events-out` (or a private file) as JSONL (`schemas/cpu-sample-record.schema.json`): each frame once before the first stack that uses it, each stack once before the first sample that uses it, then samples that name it. `--max-groups` (default 256) sets how many stack groups and hotspots are listed; every sample is counted. Each stack group gives `estimated_ns` and each hotspot gives `inclusive_estimated_ns` and `exclusive_estimated_ns` (on-CPU time summed from perf periods), and `collection.cpu_time_ns` the total. It resolves ELF symbols and `/tmp/perf-<pid>.map` Python frames separately; when `python_status` is `unsupported` (CPython <3.12) or `inactive` (no `-X perf`), use `--python-sample` instead.
 
 **`--python-sample`** reads CPython 3.9–3.14 memory with `process_vm_readv`. It needs ptrace access but no perf events, eBPF, `-X perf`, or injection.
 
@@ -217,7 +217,7 @@ Each inventory is a live mode that runs for `--duration-ms` and reports totals i
 - For blocked threads it reports native waits from `/proc/<pid>/task/<tid>/syscall`.
 - Every sample is written with its `CLOCK_MONOTONIC` time to a JSONL artifact (`schemas/python-sample-record.schema.json`).
 - Frames report `first_line`, the line where the function starts, not the current line.
-- Every stack group, hotspot, and native wait has `estimated_ns`. A GIL sample counts one average GIL tick (wall time of the GIL holder); a sweep sample counts the interval of its own sweep (thread time summed over threads).
+- Every stack group and native wait has `estimated_ns`, and every hotspot has `inclusive_estimated_ns` and `exclusive_estimated_ns`. A GIL sample counts one average GIL tick (wall time of the GIL holder); a sweep sample counts the interval of its own sweep (thread time summed over threads).
 
 **`--syscall-aggregate`** filters by PID in BPF maps sized by `--max-inflight` and `--max-groups`. It reports each syscall's count, errors, min, mean, max, and total duration, with selector hints. It records no per-call events and no pointer values.
 
@@ -269,14 +269,14 @@ Results follow `schemas/trigger-result.schema.json` (schema `3.0`).
 ### Live capture and the CUDA Agent
 
 - Host endpoints attach every eBPF link before arming. A duration capture that reaches `--max-events` fails with `EVENT_RATE_TOO_HIGH`.
-- CUDA endpoints find the Agent from `--agent`, then `XPROBE_CUPTI_AGENT_PATH`, then `../lib/xprobe/cuda12|cuda13` and `../libexec/xprobe/cuda12|cuda13` next to the CLI, then the matching build path.
+- CUDA endpoints find the Agent from `--agent`, then `XPROBE_CUPTI_AGENT_PATH`, then `../lib/xprobe/cuda12|cuda13`, `../libexec/xprobe/cuda12|cuda13`, and `<exe_dir>/cuda12|cuda13` next to the CLI, then the matching build path. A preloaded `libxprobe-cupti.so` also reads `XPROBE_CUPTI_SOCKET` (control socket path) and, for standalone offline export, `XPROBE_CUPTI_OUTPUT` and `XPROBE_CUPTI_MAX_RECORDS`.
 - One xprobe session owns the Agent at a time. While it runs, another `measure` on the same target fails with `CUPTI_AGENT_BUSY` and leaves the capture alone; combine edges into one measurement graph instead. If torch.profiler or an Nsight tool holds the target's CUPTI subscriber, `measure` fails with `CUPTI_NOT_AVAILABLE` and a hint naming them.
-- Live injection needs Linux x86_64, the same mount namespace as the target, and ptrace permission. It prints a warning to stderr and emits `CUPTI_AGENT_INJECTED`. On stop it disables CUPTI and removes its private socket while leaving the `.so` mapped. On CUDA 12 it turns kernel tracing off between CUDA Graph launches to avoid a CUPTI deadlock; if it cannot, `measure` warns `CUPTI_KERNEL_ACTIVITY_LEFT_ON` (details in [CUPTI Agent](cupti-agent.md)). A later `measure` reuses the mapped Agent, even if its file was deleted. `validate` warns `CUPTI_AGENT_ALREADY_LOADED` with `agent_path` and `file_deleted` when a target holds an Agent; see [CUPTI Agent](cupti-agent.md) for what it keeps.
+- Live injection needs Linux x86_64, the same mount namespace as the target, and ptrace permission. It prints a warning to stderr and emits `CUPTI_AGENT_INJECTED`. On stop it disables CUPTI and removes its private socket while leaving the `.so` mapped. Before CUPTI 13.0.1 (CUDA 12 and 13.0.0) it turns kernel tracing off between CUDA Graph launches to avoid a CUPTI deadlock; if it cannot, `measure` warns `CUPTI_KERNEL_ACTIVITY_LEFT_ON` (details in [CUPTI Agent](cupti-agent.md)). A later `measure` reuses the mapped Agent, even if its file was deleted. `validate` warns `CUPTI_AGENT_ALREADY_LOADED` with `agent_path` and `file_deleted` when a target holds an Agent; see [CUPTI Agent](cupti-agent.md) for what it keeps.
 - NVTX thread ranges are tracked by `(tid, push_level)` and process ranges by `range_id` across threads (`start_tid`). ASCII `PushA`/`StartA` and the `Ex` forms are supported; wide and registered strings and CUPTI Range Profiling are not.
 
 ### Artifacts and offline input
 
-- A live capture always writes the full capture with mode `0600`, to `--events-out PATH` or a private mode-`0700` temporary directory. The default format is JSONL; `--format chrome` writes Chrome Trace Event Format.
+- A live capture always writes the full capture with mode `0600`, to `--events-out PATH` or a private mode-`0700` temporary directory. The default format is JSONL; `--format chrome` requires `--events-out` and writes Chrome Trace Event Format without a `.manifest.json`.
 - Beside every Event JSONL, xprobe writes `<artifact>.manifest.json` (`schemas/capture-manifest.schema.json`, schema `1.0`) with the target identity, the `CLOCK_MONOTONIC` window, selectors, `all_gpu_activity`, `peer_copies`, losses, `cuda_devices` UUIDs, `wall_clock` UTC start and end anchors (each between two monotonic reads, with `uncertainty_ns`), size, and SHA-256.
 - If correlation, clock, drop, or capacity checks fail after collection, the artifact is still written and its path is in the JSON error. `TRACE_EXPORT_FAILED` keeps the original error code in `details`.
 - `--input` accepts the CUPTI ABI binary, host-capture JSON, or Event JSONL. Several `--input` files are merged after rejecting mixed targets (one PID with different start times) and duplicate event content.

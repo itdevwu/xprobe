@@ -7,9 +7,9 @@ Work on a feature or fix branch, rebase-merge into `master`, then tag the merged
 Update the version in:
 - `Cargo.toml` and `CMakeLists.txt`
 - `install.sh` (default version)
-- Versioned links in `README.md` and `docs/installation.md`
+- Versioned links in `docs/installation.md`
 
-`just test-agent-contract` verifies these agree.
+`just test-agent-contract` checks `Cargo.toml >= install.sh` and the versioned links in `docs/installation.md`.
 
 Pre-releases use `X.Y.Z-dev.N` (CMake takes `X.Y.Z`, PyPI wheel uses PEP 440 `X.Y.Z.devN` so `pip install xprobe` skips them unless `--pre` or an exact version is requested). Tag pre-releases on the feature branch.
 
@@ -23,7 +23,7 @@ PYTORCH_ENV="$(mamba run -n xprobe-pytorch python -c 'import sys; print(sys.pref
   just test-release-live
 ```
 
-`environment-pytorch.yml` pins Python 3.11 + PyTorch + Triton + NumPy 1.x. `test-release-live` covers BPF/perf, CUDA 12 & 13 CUPTI, injection, NVTX, multi-source, triggers, external Python sampling, PyTorch, triage, and all release benchmarks.
+`environment-pytorch.yml` pins Python 3.11 + PyTorch + Triton + NumPy 1.x. `test-release-live` covers BPF/perf, CUDA 12 & 13 CUPTI, injection, NVTX, multi-source, triggers, external Python sampling, PyTorch, triage, and the GPU, aggregate, multiprocess, PyTorch, and CPU benchmarks (run `just benchmark-python-sampling` separately when Python sampling changed).
 
 ## 3. Package and test locally
 
