@@ -123,7 +123,7 @@ Because concurrent captures on one host share `CLOCK_MONOTONIC`, you can also jo
 | Platform | Linux x86_64, glibc 2.28+ (RHEL 8, Ubuntu 20.04, Debian 11, and newer), CUDA/CUPTI 12.x & 13.x |
 | Python | External CPython 3.9–3.14 stacks, GIL holder, blocked native waits, and GC USDT |
 | CPU & Linux | PID-scoped perf callchains (ELF + perf-map), uprobes (symbol/C++/offset), syscalls, tracepoints |
-| GPU & CUDA | Runtime/Driver APIs (`cuda:launch_api`), kernels, memcpy (`pageable`/`pinned`), memset, ASCII NVTX |
+| GPU & CUDA | Runtime/Driver APIs (`cuda:launch_api`), kernels, memcpy (`pageable`/`pinned`), memset, whole CUDA Graphs (`cuda:graph_start\|graph_end`), ASCII NVTX |
 | Modes | Exact pairs, 8-edge measurement graphs, coarse aggregates, triggered ring capture, `--triage` snapshot |
 | Correlation | `exact`, `stack-nested`, `stream-order`, `first-after`, `nearest` |
 
