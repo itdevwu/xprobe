@@ -44,7 +44,7 @@ Online attach cannot retrofit an already initialized NVTX dispatch table. Set `N
 
 ### CUDA Graph tracing
 
-`cuda:graph_start` / `cuda:graph_end` measure each CUDA Graph launch as a whole: one record per replay instead of one per node. Start the target with the Agent and graph tracing on, before it instantiates any graph:
+`cuda:graph_start` / `cuda:graph_end` measure each CUDA Graph launch as a whole: one record per replay instead of one per node. Start the target with the Agent and graph tracing on, before it instantiates any graph (Agent `.so` lives under `<env>/libexec/xprobe/cuda12|cuda13/` for pip or `~/.local/lib/xprobe/cuda12|cuda13/` for the archive; `NVTX_INJECTION64_PATH` can be set alongside it):
 
 ```bash
 XPROBE_CUPTI_GRAPH_TRACE=1 CUDA_INJECTION64_PATH=/path/to/libxprobe-cupti.so python serve.py
@@ -118,9 +118,22 @@ Defined in `cupti/include/xprobe/cupti_agent.h`:
 - Hot paths never allocate, perform file/socket I/O, symbolize names, or take blocking locks. Flushing and socket I/O run on the control thread.
 - CUPTI Range Profiling metrics and replay passes are out of scope for this timeline collector.
 
+## Upstream CUPTI behavior
+
+Several runtime safeguards in the Agent isolate upstream NVIDIA CUPTI behavior across CUDA 12, 13.0.0, and 13.0.1+:
+
+| Upstream CUPTI behavior | Affected versions | How xprobe handles it |
+| --- | --- | --- |
+| `cuptiActivityDisable(CONCURRENT_KERNEL)` deadlocks if another thread is inside `cuGraphLaunch` | CUDA 12.x, 13.0.0 (`CUPTI < 13.0.1`) | Agent counts in-flight `cuGraphLaunch`, briefly holds new graph launches at API entry during `STOP` until clear, then disables kernel activity (warns `CUPTI_KERNEL_ACTIVITY_LEFT_ON` after 1 s). Direct disable on 13.0.1+. |
+| `GRAPH_TRACE` only traces graphs instantiated while active; enabling it with an untraced graph crashes its next launch on CUDA 12 | All (crash on CUDA 12.x) | Startup `cuGraphInstantiate*` hook enables `GRAPH_TRACE` per instantiate call; late-injected Agents refuse `cuda:graph_*` with stop reason `8`. |
+| Forced flush while `GRAPH_TRACE` is active corrupts heap; normal flush stops returning graph buffers on CUDA 12 | Forced flush: 12.9 & 13.3; normal flush: CUDA 12.x | 128 KiB buffers + normal flush during capture, forced flush only at `STOP` after disabling. CUDA 12 rejects mid-capture snapshots (stop reason `9`); use `--duration-ms`. |
+| Periodic GPU-to-host timestamp normalization can drift from `CLOCK_MONOTONIC` (notably under WSL2/virtualization) | All | Exact cross-clock pairs where GPU start precedes host API entry are flagged as `CLOCK_INVERTED_PAIRS` (or `CLOCK_ALIGNMENT_FAILED` if none remain); GPU-only spans are unaffected. |
+
 ## Verification
 
 - `just test-cupti-live` / `just test-cupti-live-cuda12`: ABI and activity collection on CUDA 13 and 12.
+- `just test-cupti-graph-stress-live` / `just test-cupti-graph-stress-live-cuda12`: repeated kernel captures against a tight CUDA Graph replay loop.
+- `just test-cupti-graph-trace-live` / `just test-cupti-graph-trace-live-cuda12`: whole-graph tracing across re-instantiation APIs, 50 repeated captures, and CUDA 12 stop-only enforcement.
 - `just test-injection-live` / `just test-injection-live-cuda12`: first-load injection, reactivation, and a second session refused while the first captures.
 - `just test-multisource-live` / `just test-multisource-live-cuda12`: host + GPU orchestration and repeated `ARM`/`STOP`.
 - `just benchmark-gpu` & `just benchmark-aggregate`: callback overhead, timestamp precision, and aggregate vs raw resource use.

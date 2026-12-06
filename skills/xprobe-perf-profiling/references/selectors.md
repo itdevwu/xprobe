@@ -33,7 +33,7 @@ Use file offsets (not runtime virtual addresses) for `+0x<offset>`. Re-validate 
 
 | Policy | Pairs | Confidence |
 | --- | --- | --- |
-| `exact` | Same CUPTI `correlation_id` (any CUDA API ↔ the kernel, copy, or memset it issued), same CUDA API entry ↔ exit, kernel/memcpy/memset start ↔ end, NVTX range ID, syscall entry ↔ exit per thread, CPython GC start ↔ end | exact |
+| `exact` | Same CUPTI `correlation_id` (any CUDA API ↔ the kernel, copy, memset, or traced graph it issued), same CUDA API entry ↔ exit, kernel/memcpy/memset/graph start ↔ end, NVTX range ID, syscall entry ↔ exit per thread, CPython GC start ↔ end | exact |
 | `stack-nested` | Entry ↔ return of one host function per thread | high |
 | `stream-order` | Activity end ↔ next kernel/copy/memset start on the same stream (records **all** GPU activity; uses 6 of 8 Agent filters) | high |
 | `first-after`, `nearest` | Unrelated sources (e.g. host uprobe ↔ GPU kernel) | heuristic |
@@ -42,7 +42,9 @@ Use file offsets (not runtime virtual addresses) for `+0x<offset>`. Re-validate 
 
 **API ↔ GPU activity**: a kernel, copy, or memset carries the `correlation_id` of the outermost API call that issued it, so `cuda:runtime_api:cudaMemcpyAsync:entry` → `cuda:memcpy_start` pairs exactly. A Driver API endpoint matches only work issued through the Driver API directly (`validate` warns `DRIVER_API_CORRELATION`). One call that issues several activities, such as `cudaGraphLaunch` replaying a CUDA Graph, pairs with each of them. With graph tracing, `cuda:runtime_api:cudaGraphLaunch:entry` → `cuda:graph_end` pairs once per replay.
 
-**CUDA Graph endpoints**: one record per replay, far cheaper than kernel tracing in decode loops. They cannot share a capture with `cuda:kernel_*` endpoints or a `stream-order` edge (CUPTI reports no graph kernels while graph tracing is on; `validate` rejects the mix), and on CUDA 12 they take `--duration-ms` only (`validate` warns `GRAPH_RECORDS_AT_STOP_ONLY`; `--samples` and triggers fail with `CUPTI_NOT_AVAILABLE`). `analyze_trace.py` counts graph replays as busy time (`devices[].graph_ns`, `graphs.by_graph`).
+**CUDA Graph modes**:
+- **Per-kernel breakdown (`cuda:kernel_*`)**: attaches live with no startup env vars; records every kernel inside each replay.
+- **Whole-graph timing (`cuda:graph_start|graph_end`)**: one pair per replay with `attributes.graph_id`, much lower overhead in decode loops. Start the target with `XPROBE_CUPTI_GRAPH_TRACE=1` and `CUDA_INJECTION64_PATH` pointing to `libxprobe-cupti.so` (`<env>/libexec/xprobe/cuda12|cuda13/` for pip, `~/.local/lib/xprobe/cuda12|cuda13/` for the archive; can be set alongside `NVTX_INJECTION64_PATH`). Because CUPTI reports either whole-graph records or per-node kernels, capture `cuda:graph_*` separately from `cuda:kernel_*` and `stream-order` (`validate` rejects the mix). On CUDA 12, CUPTI delivers graph records at stop only — use `--duration-ms` (`validate` warns `GRAPH_RECORDS_AT_STOP_ONLY`; CUDA 13 also supports `--samples` and triggers). `--aggregate` covers `kernel`/`memcpy`/`memset` only; for per-graph summaries, pass the `--duration-ms` trace to `analyze_trace.py` (`devices[].graph_ns`, `graphs.by_graph`).
 
 ## JSON specs & measurement graphs
 
