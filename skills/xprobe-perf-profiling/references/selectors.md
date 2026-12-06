@@ -42,7 +42,7 @@ Use file offsets (not runtime virtual addresses) for `+0x<offset>`. Re-validate 
 
 **API ↔ GPU activity**: a kernel, copy, or memset carries the `correlation_id` of the outermost API call that issued it, so `cuda:runtime_api:cudaMemcpyAsync:entry` → `cuda:memcpy_start` pairs exactly. A Driver API endpoint matches only work issued through the Driver API directly (`validate` warns `DRIVER_API_CORRELATION`). One call that issues several activities, such as `cudaGraphLaunch` replaying a CUDA Graph, pairs with each of them. With graph tracing, `cuda:runtime_api:cudaGraphLaunch:entry` → `cuda:graph_end` pairs once per replay.
 
-**CUDA Graph endpoints**: one record per replay, far cheaper than kernel tracing in decode loops. They cannot share a capture with `cuda:kernel_*` endpoints (CUPTI reports no graph kernels while graph tracing is on), and on CUDA 12 they take `--duration-ms` only (`--samples` and triggers fail with `CUPTI_NOT_AVAILABLE`).
+**CUDA Graph endpoints**: one record per replay, far cheaper than kernel tracing in decode loops. They cannot share a capture with `cuda:kernel_*` endpoints or a `stream-order` edge (CUPTI reports no graph kernels while graph tracing is on; `validate` rejects the mix), and on CUDA 12 they take `--duration-ms` only (`validate` warns `GRAPH_RECORDS_AT_STOP_ONLY`; `--samples` and triggers fail with `CUPTI_NOT_AVAILABLE`). `analyze_trace.py` counts graph replays as busy time (`devices[].graph_ns`, `graphs.by_graph`).
 
 ## JSON specs & measurement graphs
 

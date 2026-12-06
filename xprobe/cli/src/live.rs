@@ -733,11 +733,11 @@ pub(crate) fn arm_cupti_capture(
     if capture.stop_reason == cupti::CuptiStopReason::GraphTraceUnavailable {
         let failure = CommandFailure::new(
             ErrorCode::CuptiNotAvailable,
-            "CUDA Graph tracing was not enabled when the target started",
+            "CUDA Graph tracing is unavailable in the target",
             true,
         )
         .with_hint(
-            "restart the target with CUDA_INJECTION64_PATH set to the xprobe CUPTI agent and XPROBE_CUPTI_GRAPH_TRACE=1",
+            "start the target with CUDA_INJECTION64_PATH set to the xprobe CUPTI agent and XPROBE_CUPTI_GRAPH_TRACE=1; if it was, the target's stderr says why the Agent could not trace a graph",
         );
         return cleanup_failed_arm(activation, request, failure);
     }
@@ -830,7 +830,15 @@ pub(crate) fn cupti_arm_config(
         // Unfiltered start and end filters for every family record both
         // boundaries of every kernel, copy, and memset and cover the
         // endpoints' own filters.
-        filters.retain(|filter| !filter.record_kind.is_activity());
+        // Graph filters stay, so a graph endpoint beside a stream-order edge
+        // is refused below instead of silently capturing kernels instead.
+        filters.retain(|filter| {
+            !filter.record_kind.is_activity()
+                || matches!(
+                    filter.record_kind,
+                    cupti::CuptiRecordKind::GpuGraphStart | cupti::CuptiRecordKind::GpuGraphEnd
+                )
+        });
         filters.extend(cupti::all_activity_filters());
     }
     if capture_mode != cupti::CuptiCaptureMode::Aggregate {

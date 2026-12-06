@@ -17,6 +17,9 @@ const TOP_HELP: &str = "Common measurements:
       --match exact --aggregate --duration-ms 2000 GPU kernel totals
   xprobe measure --pid PID --from cuda:kernel_end --to cuda:kernel_start \\
       --match stream-order --duration-ms 2000      every GPU activity, gaps, idle
+  xprobe measure --pid PID --from cuda:graph_start --to cuda:graph_end \\
+      --match exact --duration-ms 2000             CUDA Graph replay times (needs
+                                                   XPROBE_CUPTI_GRAPH_TRACE=1 at start)
   xprobe measure --pid PID --trigger-idle-ms 10 --events-out DIR
                                                    wait for a rare GPU idle span
   xprobe measure --pid PID --triage --duration-ms 2000
@@ -34,6 +37,8 @@ const MEASURE_HELP: &str = "Selectors (--from / --to):
   cuda:kernel_start|kernel_end[:name~REGEX] kernel activity
   cuda:memcpy_start|memcpy_end[:kind=HtoD|DtoH|DtoD|HtoH|PtoP]
   cuda:memset_start|memset_end
+  cuda:graph_start|graph_end                whole CUDA Graph replay (target started with
+                                            XPROBE_CUPTI_GRAPH_TRACE=1; see docs)
   cuda:nvtx_range_start|nvtx_range_end:name~REGEX
 
 Policies (--match):

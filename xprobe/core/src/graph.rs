@@ -7,10 +7,11 @@ use std::{
 };
 
 use xprobe_protocol::{
-    AgentActivation, ErrorCode, GRAPH_MAX_CUDA_FILTERS, GRAPH_MAX_EDGES, GRAPH_MAX_ENDPOINTS,
-    GRAPH_MAX_LINUX_ENDPOINTS, GraphEdgeValidation, GraphEndpointValidation, GraphIssueScope,
-    GraphValidationIssue, MatchPolicy, MeasurementGraphSpec, MeasurementGraphValidationResult,
-    ProcessReport, SchemaVersion3, ValidatedEndpoint, ValidationRequirements, activity_boundary,
+    AgentActivation, ErrorCode, EventType, GRAPH_MAX_CUDA_FILTERS, GRAPH_MAX_EDGES,
+    GRAPH_MAX_ENDPOINTS, GRAPH_MAX_LINUX_ENDPOINTS, GraphEdgeValidation, GraphEndpointValidation,
+    GraphIssueScope, GraphValidationIssue, MatchPolicy, MeasurementGraphSpec,
+    MeasurementGraphValidationResult, ProcessReport, SchemaVersion3, ValidatedEndpoint,
+    ValidationRequirements, activity_boundary,
 };
 
 use crate::{
@@ -157,6 +158,19 @@ pub fn run(
         .iter()
         .any(|edge| edge.match_policy == MatchPolicy::StreamOrder);
     issues.extend(slot_issues(&public, stream_order));
+    let has = |types: [EventType; 2]| {
+        public.iter().any(|endpoint| {
+            endpoint
+                .cuda
+                .as_ref()
+                .is_some_and(|cuda| types.contains(&cuda.event_type))
+        })
+    };
+    if has([EventType::GpuGraphStart, EventType::GpuGraphEnd])
+        && (stream_order || has([EventType::GpuKernelStart, EventType::GpuKernelEnd]))
+    {
+        issues.push(graph_issue(validate::GRAPH_KERNEL_MIX.to_owned()));
+    }
     warnings.dedup_by(|left, right| left.code == right.code && left.message == right.message);
     inspect::verify_target(&report.target)?;
     Ok(MeasurementGraphValidationResult {
@@ -423,6 +437,57 @@ mod tests {
             structural_issues(&report, &spec(&[("k", "a", "b", Some(10))])),
             []
         );
+    }
+
+    #[test]
+    fn refuses_graph_endpoints_beside_kernels_or_stream_order() {
+        let report = inspect::run(std::process::id()).unwrap();
+        let graph_issue = |endpoints: &[(&str, &str)], policies: &[MatchPolicy]| {
+            let mut graph = spec(&[
+                ("replay", "g0", "g1", Some(1)),
+                ("other", "o0", "o1", Some(1)),
+            ]);
+            graph.endpoints = endpoints
+                .iter()
+                .map(|(name, selector)| ((*name).to_owned(), (*selector).to_owned()))
+                .collect();
+            for (edge, policy) in graph.edges.iter_mut().zip(policies) {
+                edge.match_policy = *policy;
+            }
+            run(&report, &graph).unwrap().issues.iter().any(|issue| {
+                issue.scope == GraphIssueScope::Graph
+                    && issue.message == crate::validate::GRAPH_KERNEL_MIX
+            })
+        };
+        let graph = [("g0", "cuda:graph_start"), ("g1", "cuda:graph_end")];
+        let exact = [MatchPolicy::Exact, MatchPolicy::Exact];
+        assert!(graph_issue(
+            &[
+                graph[0],
+                graph[1],
+                ("o0", "cuda:kernel_start"),
+                ("o1", "cuda:kernel_end")
+            ],
+            &exact
+        ));
+        assert!(graph_issue(
+            &[
+                graph[0],
+                graph[1],
+                ("o0", "cuda:memcpy_end"),
+                ("o1", "cuda:memset_start")
+            ],
+            &[MatchPolicy::Exact, MatchPolicy::StreamOrder]
+        ));
+        assert!(!graph_issue(
+            &[
+                graph[0],
+                graph[1],
+                ("o0", "cuda:memcpy_start"),
+                ("o1", "cuda:memcpy_end")
+            ],
+            &exact
+        ));
     }
 
     #[test]

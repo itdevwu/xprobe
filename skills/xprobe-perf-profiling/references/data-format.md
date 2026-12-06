@@ -131,12 +131,13 @@ Concrete single-trace output shape:
 
 ```json
 {
-  "analysis_version": "1.6",
+  "analysis_version": "1.7",
   "capture": {"manifest": true, "all_gpu_activity": true, "window": {"start_ns": 1000, "end_ns": 3000}, "wall_clock_drift_ns": 0},
-  "devices": [{"pid": 4242, "device_id": 0, "uuid": "GPU-...", "span": {"start_ns": 1000, "end_ns": 3000, "ns": 2000}, "busy_ns": 1500, "idle_ns": 500, "compute_ns": 1200, "communication_ns": 300, "communication_only_ns": 200, "transfer_ns": 100, "top_idle_gaps": [{"start_ns": 1400, "end_ns": 1900, "gap_ns": 500}], "top_compute_gaps": []}],
+  "devices": [{"pid": 4242, "device_id": 0, "uuid": "GPU-...", "span": {"start_ns": 1000, "end_ns": 3000, "ns": 2000}, "busy_ns": 1500, "idle_ns": 500, "compute_ns": 1200, "communication_ns": 300, "communication_only_ns": 200, "transfer_ns": 100, "graph_ns": 0, "top_idle_gaps": [{"start_ns": 1400, "end_ns": 1900, "gap_ns": 500}], "top_compute_gaps": []}],
   "gpu": {"summed_activity_ns": 1600, "top_idle_gaps": [{"pid": 4242, "device_id": 0, "clock_domain": "cupti_normalized_to_host_monotonic", "start_ns": 1400, "end_ns": 1900, "gap_ns": 500, "after": "gemm", "before": "attn"}]},
   "kernels": {"duration": {"count": 10, "total_ns": 1200, "min_ns": 80, "p50_ns": 120, "p95_ns": 180, "max_ns": 200}, "busy_union_ns": 1200, "overlap_factor": 1.0, "by_name": [{"name": "gemm", "selector_hint": {}, "launch_variants": []}]},
   "memcpy": {"duration": {}, "total_bytes": 0, "bandwidth_gbps": null, "by_kind": []},
+  "graphs": {"duration": {"count": 0, "total_ns": 0}, "by_graph": []},
   "streams": [{"stream_id": 7, "gaps": {}, "top_gaps": []}],
   "slice": {"start_ns": 1400, "end_ns": 1900, "events": [], "total_events": 12, "truncated": false, "python": {"samples": 40, "gil_samples": 30, "gil_stacks": [], "threads": {}, "native_waits": []}, "cpu": {"samples": 12, "cpu_ns": 12012012, "stacks": [{"frames": ["spin (app)"], "samples": 12, "cpu_ns": 12012012, "proportion": 1.0}], "threads": {"4250": 12012012}}},
   "warnings": []
@@ -144,6 +145,7 @@ Concrete single-trace output shape:
 ```
 
 - `--slice-gap N` covers the **entire** N-th idle gap `[gap.start_ns - window_ms, gap.end_ns + window_ms]`; Event JSONL is capped by `--max-slice-events` (default 200), while `--python-samples` and `--cpu-samples` summarize every sample inside that full range (CPU stacks ranked by `cpu_ns`). To inspect one specific thread (`tid`) over a long gap, filter `py.jsonl` directly in Python.
+- Whole CUDA Graph replays (`gpu_graph_start|end`) count as busy time: `devices[].graph_ns` is their union, kept out of `compute_ns` and `transfer_ns` because graph tracing reports no kernels inside them, and `graphs.by_graph[]` gives `graph_id`, `count`, `total_ns`, `p50_ns`, `p95_ns` per graph.
 - Multi-trace mode adds `devices[].shares` (`busy`, `idle`, `compute`, `communication_only`) and `spread` (`compute_share`, `most_compute`, `most_communication_only`, `most_idle`).
 - `--comm-kernel` defaults to `nccl` (unanchored, matching mangled names such as `_Z40ncclDevKernel_AllReduce...`); extend it for custom collectives (vLLM, TRT-LLM, FlashInfer, NVSHMEM/DeepEP).
 
@@ -162,8 +164,8 @@ def load_gpu_intervals(jsonl_path):
         if not t.startswith("gpu_") or e.get("attributes", {}).get("start_unknown"):
             continue
         c = e["cuda"]
-        kind = t.split("_")[1]  # kernel | memcpy | memset
-        name = c.get("kernel_name") or c.get("memcpy_kind") or "memset"
+        kind = t.split("_")[1]  # kernel | memcpy | memset | graph
+        name = c.get("kernel_name") or c.get("memcpy_kind") or kind
         key = (kind, e["pid"], c["device_id"], c["context_id"], c["stream_id"], c["correlation_id"], name)
         if t.endswith("_start"):
             starts[key].append(e)
