@@ -106,6 +106,14 @@ pub(crate) fn measurement_failure(
                     "use endpoints in one clock domain or a CUPTI capture normalized to host monotonic time",
                 );
         }
+        MeasureError::ClockInverted { pairs, max_ns } => {
+            failure = failure
+                .with_detail("inverted_pairs", *pairs)
+                .with_detail("max_inversion_ns", *max_ns)
+                .with_hint(
+                    "the GPU and host clocks drifted apart; measure GPU-only spans (both endpoints GPU activity), or retry a shorter capture",
+                );
+        }
         MeasureError::NoMatchedSamples => {
             let host_events = events
                 .iter()

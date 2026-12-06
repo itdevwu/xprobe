@@ -106,6 +106,7 @@ One line per sample at `result["artifact"]["path"]`:
 
 - **`inconsistent_reads`** (`--python-sample`): stack reads discarded because the GIL holder or innermost frame changed mid-read. A few percent of ticks is normal; only investigate if it rivals kept `gil_samples`.
 - **`AMBIGUOUS_PAIRS` / `UNMATCHED_EVENTS`**: under `stream-order`, overlapping activities on a stream or capture-edge boundaries commonly trigger these (`UNMATCHED_EVENTS` is `info` when unmatched `<= matched`, `caution` when `> matched`). Check `measurement.samples` counts to see if they are tiny edge artifacts or a real selector mismatch.
+- **`CLOCK_INVERTED_PAIRS`** (warning and `caution` quality issue): `exact` pairs that share a correlation ID but whose GPU end precedes the host start, with `details.{inverted_pairs, max_inversion_ns}`. CUPTI's GPU timestamps drifted from `CLOCK_MONOTONIC` (observed up to about 1 ms per second); those pairs count as unmatched, and every cross-clock latency in the result carries at least `max_inversion_ns` of error. If every pair is inverted, `measure` fails with `CLOCK_ALIGNMENT_FAILED`. GPU-only spans (kernel or graph start → end) are unaffected.
 - **`CLOCK_ERROR_UNAVAILABLE`**: informational (`info`, does not make `quality.verdict` `caution`). CUPTI reports no numeric interpolation error bound for `cupti_normalized_to_host_monotonic`.
 
 ## Bundled analyzer (`scripts/analyze_trace.py`)

@@ -82,8 +82,24 @@ def main() -> None:
             pair["start"]["attributes"]["graph_id"] for pair in duration["evidence"]["pairs"]
         }
 
+        # Every launch pairs with its graph, or is reported as inverted when
+        # the GPU clock drifted behind the host clock; only the launches in
+        # flight at ARM or STOP stay unmatched.
         launch = json.loads(read("graph-trace-launch.json"))
-        check_pairs(launch)
+        assert launch["ok"] is True, launch
+        assert launch["correlation"]["confidence"] == "exact", launch["correlation"]
+        samples = launch["measurement"]["samples"]
+        inverted = next(
+            (
+                warning["details"]["inverted_pairs"]
+                for warning in launch["warnings"]
+                if warning["code"] == "CLOCK_INVERTED_PAIRS"
+            ),
+            0,
+        )
+        assert samples["matched"] > 100, samples
+        assert 0 <= samples["unmatched_end"] - inverted <= 5, (samples, inverted)
+        assert samples["unmatched_start"] - inverted <= 5, (samples, inverted)
 
         kernels = json.loads(read("graph-trace-kernels.json"))
         assert kernels["ok"] is True, kernels
@@ -108,6 +124,8 @@ def main() -> None:
                 "cuda_major": cuda_major,
                 "rounds": done,
                 "duration_pairs": duration["measurement"]["samples"]["matched"],
+                "launch_pairs": samples["matched"],
+                "launch_inverted": inverted,
                 "replays": replays,
                 "graph_ids_in_duration_capture": len(graph_ids),
                 "kernel_activities": kernels["collection"]["observed_activities"],

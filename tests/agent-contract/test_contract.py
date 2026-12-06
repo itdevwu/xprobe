@@ -102,6 +102,8 @@ def check_documented_flags(
 # Backticked tokens in data-format.md that are values, tools, or flags rather
 # than schema property names.
 DATA_FORMAT_VALUES = {
+    "inverted_pairs",
+    "max_inversion_ns",
     "jq",
     "xprobe",
     "measure",

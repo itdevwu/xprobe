@@ -1608,7 +1608,14 @@ pub(crate) fn evaluate_live_result<E: LiveEvaluator>(
     }
     let mut outcome = match evaluator.evaluate(host, collection, false) {
         Ok(outcome) => outcome,
-        Err(error) if error.code == ErrorCode::NoMatchedSamples => return Ok(None),
+        // Pairs may still arrive; only the final evaluation reports their
+        // absence, including every pair so far being clock-inverted.
+        Err(error)
+            if error.code == ErrorCode::NoMatchedSamples
+                || error.details.contains_key("inverted_pairs") =>
+        {
+            return Ok(None);
+        }
         Err(error) => return Err(error),
     };
     let reached_duration = collection.collection_end.is_some_and(|end| now >= end);

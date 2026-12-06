@@ -77,8 +77,11 @@ else
 fi
 measure --from cuda:graph_start --to cuda:graph_end --match exact "${window[@]}" --evidence full \
   --max-events 100000 --timeout-ms 20000 >"${output}/graph-trace-duration.json" || true
+# The launch and the graph are on different clocks; CUPTI's GPU timestamps
+# can drift from the host clock, so a fixed sample count may never be
+# reached. Measure a window and count inverted pairs too.
 measure --from cuda:runtime_api:cudaGraphLaunch:entry --to cuda:graph_start \
-  --match exact "${window[@]}" --max-events 100000 --timeout-ms 20000 \
+  --match exact --duration-ms 300 --max-events 100000 --timeout-ms 20000 \
   >"${output}/graph-trace-launch.json" || true
 # With graph tracing off between graph captures, kernels of graph launches
 # are recorded one by one.
@@ -94,6 +97,7 @@ for round in $(seq 1 "${rounds}"); do
       --duration-ms 50 --max-events 100000 --timeout-ms 20000 \
       >"${output}/graph-trace-round.json"; then
     echo "round ${round}: measure failed" >>"${output}/graph-trace-failure"
+    cat "${output}/graph-trace-round.json" >>"${output}/graph-trace-failure"
     break
   fi
   # A crashed or deadlocked target never beats again.

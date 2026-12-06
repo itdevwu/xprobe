@@ -52,6 +52,11 @@ pub enum MeasureError {
         end: ClockDomain,
     },
     NoMatchedSamples,
+    /// Every exact pair ended before it started.
+    ClockInverted {
+        pairs: u64,
+        max_ns: u64,
+    },
 }
 
 impl MeasureError {
@@ -63,7 +68,9 @@ impl MeasureError {
             Self::InvalidLimit(_) => ErrorCode::SessionLimitExceeded,
             Self::EventLimitExceeded { .. } => ErrorCode::EventRateTooHigh,
             Self::EventsDropped { .. } => ErrorCode::EventsDropped,
-            Self::ClockDomainsDiffer { .. } => ErrorCode::ClockAlignmentFailed,
+            Self::ClockDomainsDiffer { .. } | Self::ClockInverted { .. } => {
+                ErrorCode::ClockAlignmentFailed
+            }
             Self::NoMatchedSamples => ErrorCode::NoMatchedSamples,
         }
     }
@@ -95,6 +102,10 @@ impl fmt::Display for MeasureError {
                 "cannot subtract unaligned {start:?} and {end:?} timestamps"
             ),
             Self::NoMatchedSamples => formatter.write_str("no event pairs matched the selectors"),
+            Self::ClockInverted { pairs, max_ns } => write!(
+                formatter,
+                "{pairs} pairs share a correlation key but each ends before it starts, by up to {max_ns} ns: the GPU timestamps drifted from the host clock"
+            ),
         }
     }
 }
@@ -791,6 +802,17 @@ struct Outcome<'a> {
     ambiguous: u64,
     /// Matched pairs beyond the samples limit; counted in the score only.
     beyond_limit: u64,
+    /// CUDA API entries paired with GPU activity that starts before them,
+    /// counted in `unmatched_start` and `unmatched_end` too.
+    inverted: Inversions,
+}
+
+/// Exact pairs whose end precedes their start: the GPU timestamps drifted
+/// from the host clock they were normalized to.
+#[derive(Debug, Clone, Copy, Default)]
+struct Inversions {
+    pairs: u64,
+    max_ns: u64,
 }
 
 /// The capture and the endpoints selected from it.
@@ -854,7 +876,7 @@ pub fn measure(
         lifecycles,
     );
     if outcome.pairs.is_empty() {
-        return Err(MeasureError::NoMatchedSamples);
+        return Err(no_pairs(outcome.inverted));
     }
 
     let matched = outcome.pairs.len() as u64;
@@ -869,7 +891,8 @@ pub fn measure(
         + outcome.unmatched_end
         + outcome.ambiguous;
     let (method, confidence) = correlation_metadata(options.match_policy, lifecycles);
-    let warnings = measurement_warnings(options, &starts, &ends);
+    let mut warnings = measurement_warnings(options, &starts, &ends);
+    warnings.extend(inverted_pairs_warning(outcome.inverted));
 
     let (host_events, cuda_events) = collection_event_counts(events);
     let estimated_error_ns = maximum_timestamp_error(&outcome.pairs);
@@ -1104,6 +1127,7 @@ fn correlate_thread_lifecycle<'a>(starts: &[&'a Event], ends: &[&'a Event]) -> O
         unmatched_end,
         ambiguous,
         beyond_limit: 0,
+        inverted: Inversions::default(),
     }
 }
 
@@ -1155,6 +1179,7 @@ fn correlate_nvtx_lifecycle<'a>(starts: &[&'a Event], ends: &[&'a Event]) -> Out
         unmatched_end,
         ambiguous,
         beyond_limit: 0,
+        inverted: Inversions::default(),
     }
 }
 
@@ -1182,6 +1207,40 @@ fn validate_options(options: &MeasureOptions) -> Result<(), MeasureError> {
         ));
     }
     Ok(())
+}
+
+/// Why no pair is left: every exact pair inverted, or none matched.
+const fn no_pairs(inverted: Inversions) -> MeasureError {
+    if inverted.pairs == 0 {
+        MeasureError::NoMatchedSamples
+    } else {
+        MeasureError::ClockInverted {
+            pairs: inverted.pairs,
+            max_ns: inverted.max_ns,
+        }
+    }
+}
+
+fn inverted_pairs_warning(inverted: Inversions) -> Option<Warning> {
+    if inverted.pairs == 0 {
+        return None;
+    }
+    let mut inverted_warning = warning(
+        "CLOCK_INVERTED_PAIRS",
+        &format!(
+            "{} pairs share a correlation key but end up to {} ns before they start; the GPU timestamps drifted from the host clock, so these pairs count as unmatched and cross-clock latencies carry that error",
+            inverted.pairs, inverted.max_ns
+        ),
+    );
+    for (name, value) in [
+        ("inverted_pairs", inverted.pairs),
+        ("max_inversion_ns", inverted.max_ns),
+    ] {
+        inverted_warning
+            .details
+            .insert(name.to_owned(), serde_json::Value::from(value));
+    }
+    Some(inverted_warning)
 }
 
 fn measurement_warnings(
@@ -1293,6 +1352,7 @@ fn correlate_exact<'a>(starts: &[&'a Event], ends: &[&'a Event]) -> Outcome<'a> 
 
     let mut pairs = Vec::new();
     let mut ambiguous = 0_u64;
+    let mut inverted = Inversions::default();
     for (key, group) in &start_groups {
         let Some(end_group) = end_groups.remove(key) else {
             unmatched_start += group.len() as u64;
@@ -1319,6 +1379,17 @@ fn correlate_exact<'a>(starts: &[&'a Event], ends: &[&'a Event]) -> Outcome<'a> 
             } else {
                 unmatched_start += 1;
                 unmatched_end += 1;
+                // GPU work cannot start before the API call that issued it,
+                // so only there, across the host and GPU clocks, does an
+                // inverted pair mean clock drift. An API exit may follow its
+                // kernel's start.
+                if start.event_type == EventType::CudaApiEntry
+                    && is_gpu_activity(end)
+                    && start.clock_domain != end.clock_domain
+                {
+                    inverted.pairs += 1;
+                    inverted.max_ns = inverted.max_ns.max(start.timestamp_ns - end.timestamp_ns);
+                }
             }
         }
     }
@@ -1330,6 +1401,7 @@ fn correlate_exact<'a>(starts: &[&'a Event], ends: &[&'a Event]) -> Outcome<'a> 
         unmatched_end,
         ambiguous,
         beyond_limit: 0,
+        inverted,
     }
 }
 
@@ -1362,6 +1434,7 @@ fn correlate_first_after<'a>(starts: &[&'a Event], ends: &[&'a Event]) -> Outcom
         unmatched_end,
         ambiguous: 0,
         beyond_limit: 0,
+        inverted: Inversions::default(),
     }
 }
 
@@ -1414,6 +1487,7 @@ fn correlate_nearest<'a>(starts: &[&'a Event], ends: &[&'a Event]) -> Outcome<'a
         unmatched_end: available.values().map(Vec::len).sum::<usize>() as u64,
         ambiguous: 0,
         beyond_limit: 0,
+        inverted: Inversions::default(),
     }
 }
 
@@ -1448,6 +1522,7 @@ fn correlate_stack_nested<'a>(starts: &[&'a Event], ends: &[&'a Event]) -> Outco
         unmatched_end,
         ambiguous: 0,
         beyond_limit: 0,
+        inverted: Inversions::default(),
     }
 }
 
@@ -1546,6 +1621,7 @@ fn correlate_stream_order<'a>(selected: &Selected<'_, 'a>) -> Outcome<'a> {
         unmatched_start,
         ambiguous,
         beyond_limit: 0,
+        inverted: Inversions::default(),
     }
 }
 
@@ -1999,6 +2075,106 @@ mod tests {
         assert_eq!(result.measurement.samples.ambiguous, 0);
         assert_eq!(result.measurement.latency_ns.min, 50);
         assert_eq!(result.measurement.latency_ns.max, 120);
+    }
+
+    #[test]
+    fn exact_matching_reports_pairs_whose_gpu_clock_ran_behind() {
+        let launch = |timestamp, correlation_id| {
+            let mut launch = event(EventType::CudaApiEntry, timestamp, correlation_id);
+            launch.source = EventSource::CuptiCallback;
+            launch.clock_domain = ClockDomain::HostMonotonic;
+            launch.attributes.insert(
+                "cuda_api_domain".to_owned(),
+                serde_json::Value::String("runtime_api".to_owned()),
+            );
+            launch.attributes.insert(
+                "cuda_api_name".to_owned(),
+                serde_json::Value::String("cudaLaunchKernel".to_owned()),
+            );
+            launch
+        };
+        let kernel = |timestamp, correlation_id| {
+            let mut event = event(EventType::GpuKernelStart, timestamp, correlation_id);
+            event.clock_domain = ClockDomain::CuptiNormalizedToHostMonotonic;
+            event
+        };
+        let mut options = options(MatchPolicy::Exact);
+        options.start_selector = "cuda:runtime_api:cudaLaunchKernel:entry".to_owned();
+        options.end_selector = "cuda:kernel_start:name~test.*".to_owned();
+        options.samples = None;
+        options.duration = Some(Duration::from_secs(1));
+
+        // The second kernel's normalized start lands 30 ns before its launch.
+        let events = vec![
+            launch(100, 1),
+            kernel(150, 1),
+            launch(200, 2),
+            kernel(170, 2),
+        ];
+        let result = measure(&events, &options).unwrap();
+        assert_eq!(result.measurement.samples.matched, 1);
+        assert_eq!(result.measurement.samples.unmatched_start, 1);
+        let inverted = result
+            .warnings
+            .iter()
+            .find(|warning| warning.code == "CLOCK_INVERTED_PAIRS")
+            .unwrap();
+        assert_eq!(inverted.details["inverted_pairs"], 1);
+        assert_eq!(inverted.details["max_inversion_ns"], 30);
+        assert!(
+            result
+                .quality
+                .issues
+                .iter()
+                .any(|issue| issue.code == "CLOCK_INVERTED_PAIRS")
+        );
+        assert_eq!(
+            result.quality.verdict,
+            xprobe_protocol::QualityVerdict::Caution
+        );
+
+        // An API exit may follow the kernel it issued; that is no drift.
+        let mut exit = launch(200, 2);
+        exit.event_type = EventType::CudaApiExit;
+        let mut exit_options = options.clone();
+        exit_options.start_selector = "cuda:runtime_api:cudaLaunchKernel:exit".to_owned();
+        let early = measure(
+            &[launch(100, 1), exit.clone(), kernel(150, 1), kernel(170, 2)],
+            &exit_options,
+        );
+        assert!(
+            matches!(early, Err(MeasureError::NoMatchedSamples)),
+            "{early:?}"
+        );
+        // Reversed endpoints on one clock are no drift either.
+        let mut reversed = options.clone();
+        reversed.start_selector = "cuda:kernel_end:name~test.*".to_owned();
+        reversed.end_selector = "cuda:kernel_start:name~test.*".to_owned();
+        let mut kernel_end = kernel(190, 2);
+        kernel_end.event_type = EventType::GpuKernelEnd;
+        let same_clock = measure(&[kernel(170, 2), kernel_end], &reversed);
+        assert!(
+            matches!(same_clock, Err(MeasureError::NoMatchedSamples)),
+            "{same_clock:?}"
+        );
+
+        // On one clock, an entry after its kernel is a reversed pair.
+        let mut host_kernel = kernel(170, 2);
+        host_kernel.clock_domain = ClockDomain::HostMonotonic;
+        let one_clock = measure(&[launch(200, 2), host_kernel], &options);
+        assert!(
+            matches!(one_clock, Err(MeasureError::NoMatchedSamples)),
+            "{one_clock:?}"
+        );
+
+        let all_inverted = vec![launch(200, 2), kernel(170, 2)];
+        assert!(matches!(
+            measure(&all_inverted, &options),
+            Err(MeasureError::ClockInverted {
+                pairs: 1,
+                max_ns: 30
+            })
+        ));
     }
 
     #[test]
