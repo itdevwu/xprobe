@@ -108,6 +108,7 @@ Defined in `cupti/include/xprobe/cupti_agent.h`:
 ### Record semantics & clock normalization
 - **Peer-to-peer copies**: collected via CUPTI `MEMCPY2` records (`XPROBE_CUPTI_FEATURE_PEER_MEMCPY`); they carry `stream_id` and no runtime correlation ID.
 - **NVTX records**: carry 64-bit range ID, thread/process kind, `start_tid`, and `name_complete`. Thread ranges key on `(tid, push_level)`; process ranges key on `range_id` and may end on another thread.
+- **Clock drift**: CUPTI's GPU timestamps can drift from `CLOCK_MONOTONIC` between its own calibrations; on an RTX 3060 Laptop GPU under WSL2 a GPU start fell up to 2.3 ms before its launch call after 2.7 s of capture. An `exact` pair whose GPU end precedes its host start is reported as `CLOCK_INVERTED_PAIRS` instead of a latency; GPU-only durations are unaffected.
 - **Clock alignment**: activity timestamps normalize to `CLOCK_MONOTONIC` via the CUPTI timestamp callback or CUDA 12 clock calibration. The Agent sets `XPROBE_CUPTI_FEATURE_HOST_MONOTONIC_TIMESTAMPS` only after verifying an activity ended between `ARM` and the check, or a kernel started no earlier than its launch call. If alignment cannot be proven, GPU-only durations remain usable in raw `cupti` time and cross CPU/GPU subtraction returns `CLOCK_ALIGNMENT_FAILED`. Because CUPTI provides no numeric error bound, normalized results emit `CLOCK_ERROR_UNAVAILABLE`.
 
 ## Hot-path rules

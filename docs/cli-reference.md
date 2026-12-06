@@ -126,6 +126,8 @@ A read-only check of target identity, probe resolution, CUDA filters, correlatio
 
 `stream-order` records all GPU activity, uses 6 of the 8 Agent filters, and warns `STREAM_ORDER_CAPTURES_ALL_ACTIVITY`. Overlapping ends, tied successors, and names too truncated to decide the selector are marked ambiguous.
 
+`exact` never pairs an end that precedes its start. When a CUDA API call and its GPU activity share a correlation ID but the GPU clock drifted behind the host clock, the pair counts as unmatched and the result warns `CLOCK_INVERTED_PAIRS` with the count and the largest inversion; if no pair is left, `measure` fails with `CLOCK_ALIGNMENT_FAILED`.
+
 ## `measure`
 
 A run reads from exactly one source: `--pid` (live), one or more `--input` files (offline), or `--spec`. Live runs need `--samples` or `--duration-ms`, except `--trigger-*` (which conflicts with both and bounds by `--windows` and `--timeout-ms`). A duration ends the capture even when an edge has no pair yet, and the result then reports `NO_MATCHED_SAMPLES`. Offline `--input` correlates every event when neither is set. Defaults: `--timeout-ms 30000`, `--max-events 100000`.

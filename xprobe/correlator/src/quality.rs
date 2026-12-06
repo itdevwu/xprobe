@@ -145,6 +145,20 @@ pub fn assess(result: &MeasurementResult) -> ResultQuality {
             info("UNMATCHED_EVENTS", message)
         });
     }
+    if let Some(inverted) = result
+        .warnings
+        .iter()
+        .find(|warning| warning.code == "CLOCK_INVERTED_PAIRS")
+    {
+        issues.push(caution(
+            "CLOCK_INVERTED_PAIRS",
+            format!(
+                "{} pairs ended before they started by up to {} ns; GPU and host clocks drifted apart, so cross-clock latencies carry at least that error",
+                inverted.details.get("inverted_pairs").cloned().unwrap_or_default(),
+                inverted.details.get("max_inversion_ns").cloned().unwrap_or_default()
+            ),
+        ));
+    }
     match result.clock.estimated_error_ns {
         None => issues.push(info(
             "CLOCK_ERROR_UNAVAILABLE",
