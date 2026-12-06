@@ -38,7 +38,13 @@ def main() -> None:
             sys.stderr.write(completed.stderr)
             raise SystemExit(completed.returncode)
         failure = output / "graph-stress-failure"
-        assert not failure.exists(), failure.read_text()
+        if failure.exists():
+            failed_round = output / "graph-stress-failed-round.json"
+            raise AssertionError(
+                failure.read_text()
+                + (failed_round.read_text() if failed_round.exists() else "")
+                + (output / "graph-stress-target.stderr").read_text()[-2000:]
+            )
         done = int((output / "graph-stress-completed").read_text())
         assert done == rounds, (done, rounds)
         last = json.loads((output / "graph-stress-round.json").read_text())
