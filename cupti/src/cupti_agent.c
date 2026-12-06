@@ -174,6 +174,9 @@ static _Atomic int stop_reason = XPROBE_CUPTI_STOP_NONE;
 /* Set when STOP starts, so API and NVTX calls made while the activity
  * buffers flush stay out of the capture; cleared on ARM. */
 static _Atomic int callbacks_stopped;
+/* Callbacks that may be writing capture storage. ARM waits for none after
+ * leaving the active state, before it frees and reallocates that storage. */
+static _Atomic int capture_writers;
 /* CUPTI before 13.0.1 can deadlock disabling kernel activity while another
  * thread is inside cuGraphLaunch (NVIDIA bug 5350647). Graph launches pass a
  * gate in their API ENTER callback: STOP closes it, waits for the launches
@@ -230,6 +233,8 @@ static _Atomic int graph_trace_startup;
 static _Atomic int graph_trace_broken;
 static int graph_trace_users;
 static int graph_trace_capture;
+/* Disabling graph tracing failed: it may still be on with no users. */
+static int graph_trace_stuck_on;
 static pthread_mutex_t graph_trace_mutex = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local int graph_trace_instantiating;
 /* A forced flush with graph tracing on corrupted the target's heap (CUDA
@@ -240,6 +245,8 @@ static _Thread_local int graph_trace_instantiating;
  * running graph; graph captures use small buffers that fill within about
  * 0.1 s, so a snapshot's default flush returns them. */
 static _Atomic int small_activity_buffers;
+/* This capture asked for kernel records; set at ARM, kept through STOP. */
+static _Atomic int capture_wants_kernels;
 static char output_path[PATH_MAX];
 static char snapshot_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 /* The xprobe process that armed the current capture, by PID and start time,
@@ -293,8 +300,9 @@ static int disable_activities(int allow_kernel);
 static int disable_kernel_activity_between_graph_launches(void);
 static void read_device_table(void);
 static int activate_capture(void);
+static int quiesce_capture_writers(void);
 static int capture_needs_record_kind(uint32_t first_kind, uint32_t second_kind);
-static int wait_for_graph_trace_off(void);
+static int flush_forced_with_graph_tracing_off(CUptiResult *result, int mark_forced);
 
 static int allocate_capture(uint64_t capacity, int needs_nvtx)
 {
@@ -1328,6 +1336,11 @@ static CUptiResult graph_trace_use_locked(int delta)
         result = cuptiActivityEnable(CUPTI_ACTIVITY_KIND_GRAPH_TRACE);
     } else if (delta < 0 && graph_trace_users == 1) {
         result = cuptiActivityDisable(CUPTI_ACTIVITY_KIND_GRAPH_TRACE);
+        /* The user is gone either way; a failed disable leaves tracing on,
+         * which blocks forced flushes until a later disable succeeds. */
+        graph_trace_stuck_on = result != CUPTI_SUCCESS;
+        graph_trace_users = 0;
+        return result;
     }
     if (result == CUPTI_SUCCESS) {
         graph_trace_users += delta;
@@ -1414,14 +1427,13 @@ static void track_graph_launch(const void *callback_data)
     }
 }
 
+static void record_api_callback(CUpti_CallbackDomain domain, CUpti_CallbackId callback_id,
+                                const void *callback_data);
+
 static void CUPTIAPI api_callback(void *userdata, CUpti_CallbackDomain domain,
                                   CUpti_CallbackId callback_id,
                                   const void *callback_data)
 {
-    const CUpti_CallbackData *data;
-    uint32_t kind;
-    uint64_t timestamp_ns;
-
     (void)userdata;
     if (domain == CUPTI_CB_DOMAIN_DRIVER_API &&
         (callback_id == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch ||
@@ -1434,6 +1446,22 @@ static void CUPTIAPI api_callback(void *userdata, CUpti_CallbackDomain domain,
     }
     if (agent_driver_call != 0 ||
         atomic_load_explicit(&callbacks_stopped, memory_order_relaxed) != 0) {
+        return;
+    }
+    atomic_fetch_add_explicit(&capture_writers, 1, memory_order_seq_cst);
+    record_api_callback(domain, callback_id, callback_data);
+    atomic_fetch_sub_explicit(&capture_writers, 1, memory_order_seq_cst);
+}
+
+static void record_api_callback(CUpti_CallbackDomain domain, CUpti_CallbackId callback_id,
+                                const void *callback_data)
+{
+    const CUpti_CallbackData *data;
+    uint32_t kind;
+    uint64_t timestamp_ns;
+
+    if (atomic_load_explicit(&capture_state, memory_order_seq_cst) !=
+        XPROBE_CUPTI_CAPTURE_ACTIVE) {
         return;
     }
     if (domain == CUPTI_CB_DOMAIN_NVTX) {
@@ -1552,18 +1580,19 @@ static void check_activity_clock(uint64_t end_ns)
  * dropping it would leave its stream and device looking idle. */
 enum { XPROBE_ACTIVITY_RUNNING = 2 };
 
-static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
+static int activity_in_capture_of(uint64_t start_ns, uint64_t end_ns, int graph)
 {
     uint64_t stop_ns = atomic_load_explicit(&stop_timestamp_ns, memory_order_relaxed);
+    /* Only for graph records: STOP's disable hands over the graph still
+     * running even in a default flush on CUPTI before 13.0.1. */
+    int stopping_graph = graph != 0 && stop_ns != 0U;
 
     /* CUPTI hands over an activity still running at a forced flush with no
-     * end, and on current drivers no start either. After STOP disabled
-     * graph tracing, CUPTI before 13.0.1 hands over the graph still running
-     * even in a default flush. */
+     * end, and on current drivers no start either. */
     if (end_ns == 0U &&
         capture_mode != XPROBE_CUPTI_CAPTURE_AGGREGATE &&
         (atomic_load_explicit(&forced_flush_active, memory_order_acquire) != 0 ||
-         stop_ns != 0U)) {
+         stopping_graph != 0)) {
         if (stop_ns != 0U) {
             atomic_fetch_add_explicit(&kept_while_stopping, 1U, memory_order_relaxed);
         }
@@ -1572,7 +1601,7 @@ static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
     if (start_ns == 0U || end_ns == 0U || end_ns < start_ns) {
         if (atomic_load_explicit(&forced_flush_active, memory_order_acquire) ==
                 0 &&
-            stop_ns == 0U &&
+            stopping_graph == 0 &&
             atomic_load_explicit(&capture_has_timed_activity,
                                  memory_order_relaxed) != 0) {
             atomic_fetch_add_explicit(&cupti_dropped_records, 1U,
@@ -1605,6 +1634,11 @@ static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
     atomic_store_explicit(&capture_has_timed_activity, 1, memory_order_relaxed);
     check_activity_clock(normalize_activity_timestamp(end_ns));
     return 1;
+}
+
+static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
+{
+    return activity_in_capture_of(start_ns, end_ns, 0);
 }
 
 #define ENQUEUE_KERNEL_RECORDS(kernel)                                             \
@@ -1798,9 +1832,16 @@ static void enqueue_graph_activity(const CUpti_Activity *activity)
 
     if (values_match_capture(XPROBE_CUPTI_GPU_GRAPH_START,
                              XPROBE_CUPTI_GPU_GRAPH_END, 0U, 0U, NULL) == 0) {
+        /* An instantiate call turned graph tracing on during a kernel
+         * capture: CUPTI reported this replay instead of its kernels. */
+        if (atomic_load_explicit(&capture_wants_kernels, memory_order_relaxed) != 0 &&
+            graph->end != 0U &&
+            normalize_activity_timestamp(graph->end) >= capture_start_timestamp_ns) {
+            atomic_fetch_add_explicit(&cupti_dropped_records, 1U, memory_order_relaxed);
+        }
         return;
     }
-    in_capture = activity_in_capture(graph->start, graph->end);
+    in_capture = activity_in_capture_of(graph->start, graph->end, 1);
     if (in_capture == 0) {
         return;
     }
@@ -1812,18 +1853,32 @@ static void enqueue_graph_activity(const CUpti_Activity *activity)
     enqueue_graph_record(graph, XPROBE_CUPTI_GPU_GRAPH_END, graph->end, 0);
 }
 
+static void read_activity_buffer(CUcontext context, uint32_t stream_id, uint8_t *buffer,
+                                 size_t valid_size);
+
 static void CUPTIAPI activity_buffer_completed(CUcontext context, uint32_t stream_id,
                                                uint8_t *buffer, size_t size,
                                                size_t valid_size)
 {
+    (void)size;
+    atomic_fetch_add_explicit(&capture_writers, 1, memory_order_seq_cst);
+    read_activity_buffer(context, stream_id, buffer, valid_size);
+    atomic_fetch_sub_explicit(&capture_writers, 1, memory_order_seq_cst);
+    free(buffer);
+    atomic_fetch_add_explicit(&completed_buffers, 1U, memory_order_release);
+}
+
+static void read_activity_buffer(CUcontext context, uint32_t stream_id, uint8_t *buffer,
+                                 size_t valid_size)
+{
     CUpti_Activity *activity = NULL;
     CUptiResult result;
 
-    (void)size;
     for (;;) {
         /* Nothing more is recorded once the capture stopped or filled, and
-         * kernel activity that stays enabled between captures is not read. */
-        if (atomic_load_explicit(&capture_state, memory_order_relaxed) !=
+         * kernel activity that stays enabled between captures is not read.
+         * Sequentially consistent with capture_writers; see ARM. */
+        if (atomic_load_explicit(&capture_state, memory_order_seq_cst) !=
             XPROBE_CUPTI_CAPTURE_ACTIVE) {
             break;
         }
@@ -1932,8 +1987,6 @@ static void CUPTIAPI activity_buffer_completed(CUcontext context, uint32_t strea
                                       memory_order_relaxed);
         }
     }
-    free(buffer);
-    atomic_fetch_add_explicit(&completed_buffers, 1U, memory_order_release);
 }
 
 /*
@@ -2457,10 +2510,15 @@ static int flush_activity_pass(int forced, int allow_empty_flush)
     uint64_t completed_before_flush = atomic_load_explicit(progress, memory_order_acquire);
 
     if (forced != 0) {
-        atomic_store_explicit(&forced_flush_active, 1, memory_order_release);
+        if (flush_forced_with_graph_tracing_off(&result, 1) == 0) {
+            fprintf(stderr, "xprobe CUPTI: graph tracing stayed on for a graph being "
+                            "instantiated; activity still running at STOP is not "
+                            "recorded\n");
+            return XPROBE_CUPTI_AGENT_READY;
+        }
+    } else {
+        result = cuptiActivityFlushAll(0U);
     }
-    result = cuptiActivityFlushAll(forced != 0 ? CUPTI_ACTIVITY_FLAG_FLUSH_FORCED
-                                               : 0U);
     if (result != CUPTI_SUCCESS) {
         atomic_store_explicit(&forced_flush_active, 0, memory_order_release);
         report_cupti_error("cuptiActivityFlushAll", result);
@@ -2509,16 +2567,6 @@ static int deliver_completed_buffers(void)
     return xprobe_cupti_agent_status();
 }
 
-static int forced_flush_allowed(void)
-{
-    if (wait_for_graph_trace_off() != 0) {
-        return 1;
-    }
-    fprintf(stderr, "xprobe CUPTI: graph tracing stayed on for a graph being "
-                    "instantiated; activity still running at STOP is not recorded\n");
-    return 0;
-}
-
 static int flush_activity_buffers(int final_flush, int allow_empty_flush)
 {
     CUptiResult result;
@@ -2534,8 +2582,7 @@ static int flush_activity_buffers(int final_flush, int allow_empty_flush)
      * at STOP is not recorded. A default flush never returns the buffer a
      * busy target is writing. */
     if (status == XPROBE_CUPTI_AGENT_READY && final_flush != 0 &&
-        (enabled_activity_mask & XPROBE_CUPTI_ACTIVITY_KERNEL) == 0U &&
-        forced_flush_allowed() != 0) {
+        (enabled_activity_mask & XPROBE_CUPTI_ACTIVITY_KERNEL) == 0U) {
         /* A caller that requires a delivered buffer is satisfied by either
          * pass; the forced pass may legitimately find nothing left. */
         int delivered = atomic_load_explicit(&completed_buffers,
@@ -2599,6 +2646,36 @@ static int valid_aggregate_filters(
                   XPROBE_CUPTI_NAME_LENGTH) == 0;
 }
 
+/* Leave the active state and wait until no callback can still be writing
+ * capture storage: a session that exited without STOP left the capture
+ * active, and ARM frees that storage next. */
+static int quiesce_capture_writers(void)
+{
+    uint64_t now_ns = 0U;
+    uint64_t deadline_ns;
+
+    if (atomic_load_explicit(&capture_state, memory_order_seq_cst) ==
+        XPROBE_CUPTI_CAPTURE_ACTIVE) {
+        atomic_store_explicit(&capture_state, XPROBE_CUPTI_CAPTURE_STOPPED,
+                              memory_order_seq_cst);
+    }
+    if (monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY) {
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
+    deadline_ns = now_ns + 1000000000U;
+    while (atomic_load_explicit(&capture_writers, memory_order_seq_cst) != 0) {
+        if (monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY ||
+            now_ns > deadline_ns) {
+            fprintf(stderr, "xprobe CUPTI: a callback kept writing the previous "
+                            "capture for 1 s; ARM refused\n");
+            remember_output_error();
+            return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+        }
+        sched_yield();
+    }
+    return XPROBE_CUPTI_AGENT_READY;
+}
+
 static int arm_capture(const struct xprobe_cupti_control_request *request)
 {
     int status;
@@ -2638,6 +2715,9 @@ static int arm_capture(const struct xprobe_cupti_control_request *request)
         if (status != XPROBE_CUPTI_AGENT_READY) {
             return status;
         }
+    }
+    if (quiesce_capture_writers() != XPROBE_CUPTI_AGENT_READY) {
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
     }
     capture_mode = request->capture_mode;
     if (allocate_capture(request->record_capacity, needs_nvtx) !=
@@ -3122,10 +3202,8 @@ static int stop_graph_trace_capture(void)
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
     }
     result = graph_trace_use_locked(-1);
-    if (result == CUPTI_SUCCESS) {
-        graph_trace_capture = 0;
-        atomic_store_explicit(&small_activity_buffers, 0, memory_order_relaxed);
-    }
+    graph_trace_capture = 0;
+    atomic_store_explicit(&small_activity_buffers, 0, memory_order_relaxed);
     (void)pthread_mutex_unlock(&graph_trace_mutex);
     if (result != CUPTI_SUCCESS) {
         report_cupti_error("cuptiActivityDisable(GRAPH_TRACE)", result);
@@ -3134,14 +3212,20 @@ static int stop_graph_trace_capture(void)
     return XPROBE_CUPTI_AGENT_READY;
 }
 
-/* Whether graph tracing is off now; waits up to 1 s for instantiate calls
- * that hold it on. */
-static int wait_for_graph_trace_off(void)
+/* Force a flush with graph tracing off, holding graph_trace_mutex so no
+ * instantiate call turns it on meanwhile: a forced flush with graph tracing
+ * on corrupts memory. Waits up to 1 s for instantiate calls in progress;
+ * returns 0 without flushing if they keep tracing on. */
+static int flush_forced_with_graph_tracing_off(CUptiResult *result, int mark_forced)
 {
     uint64_t now_ns = 0U;
     uint64_t deadline_ns;
 
+    /* Marked only once the forced flush runs: buffers delivered while
+     * waiting are ordinary ones. The caller clears the mark. */
     if (atomic_load_explicit(&graph_trace_startup, memory_order_acquire) == 0) {
+        atomic_store_explicit(&forced_flush_active, mark_forced, memory_order_release);
+        *result = cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
         return 1;
     }
     if (monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY) {
@@ -3149,16 +3233,16 @@ static int wait_for_graph_trace_off(void)
     }
     deadline_ns = now_ns + 1000000000U;
     for (;;) {
-        int users;
-
         if (pthread_mutex_lock(&graph_trace_mutex) != 0) {
             return 0;
         }
-        users = graph_trace_users;
-        (void)pthread_mutex_unlock(&graph_trace_mutex);
-        if (users == 0) {
+        if (graph_trace_users == 0 && graph_trace_stuck_on == 0) {
+            atomic_store_explicit(&forced_flush_active, mark_forced, memory_order_release);
+            *result = cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
+            (void)pthread_mutex_unlock(&graph_trace_mutex);
             return 1;
         }
+        (void)pthread_mutex_unlock(&graph_trace_mutex);
         if (monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY ||
             now_ns > deadline_ns) {
             return 0;
@@ -3221,6 +3305,34 @@ static int enable_graph_instantiate_hook(void)
     return XPROBE_CUPTI_AGENT_READY;
 }
 
+/* Turn off every driver API callback except the instantiate hook. */
+static int disable_driver_callbacks_but_instantiate(void)
+{
+    for (uint32_t callback_id = 1U; callback_id < CUPTI_DRIVER_TRACE_CBID_SIZE;
+         ++callback_id) {
+        const char *callback_name = NULL;
+        CUptiResult result;
+
+        if (is_graph_instantiate(callback_id) != 0) {
+            continue;
+        }
+        result = cuptiGetCallbackName(CUPTI_CB_DOMAIN_DRIVER_API, callback_id,
+                                      &callback_name);
+        if (result == CUPTI_ERROR_INVALID_PARAMETER) {
+            continue;
+        }
+        if (result == CUPTI_SUCCESS) {
+            result = cuptiEnableCallback(0U, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
+                                         callback_id);
+        }
+        if (result != CUPTI_SUCCESS) {
+            report_cupti_error("cuptiEnableCallback(disable)", result);
+            return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+        }
+    }
+    return XPROBE_CUPTI_AGENT_READY;
+}
+
 static int shutdown_agent(void)
 {
     CUptiResult result;
@@ -3244,15 +3356,21 @@ static int shutdown_agent(void)
 
             for (size_t index = 0U;
                  index < sizeof(domains) / sizeof(domains[0]); ++index) {
+                /* The instantiate hook must never go quiet: a graph
+                 * instantiated meanwhile would be untraced. */
+                if (domains[index] == CUPTI_CB_DOMAIN_DRIVER_API &&
+                    atomic_load_explicit(&graph_trace_startup, memory_order_acquire) != 0) {
+                    if (disable_driver_callbacks_but_instantiate() !=
+                        XPROBE_CUPTI_AGENT_READY) {
+                        status = XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+                    }
+                    continue;
+                }
                 result = cuptiEnableDomain(0U, subscriber, domains[index]);
                 if (result != CUPTI_SUCCESS) {
                     report_cupti_error("cuptiEnableDomain(disable)", result);
                     status = XPROBE_CUPTI_AGENT_CUPTI_ERROR;
                 }
-            }
-            if (atomic_load_explicit(&graph_trace_startup, memory_order_acquire) != 0 &&
-                enable_graph_instantiate_hook() != XPROBE_CUPTI_AGENT_READY) {
-                status = XPROBE_CUPTI_AGENT_CUPTI_ERROR;
             }
         } else {
             result = cuptiUnsubscribe(subscriber);
@@ -3547,12 +3665,10 @@ static int start_graph_trace_capture(void)
 
     atomic_store_explicit(&small_activity_buffers, 1, memory_order_relaxed);
     /* Hand back the buffers CUPTI already holds, which may be large, so
-     * graph records go to small ones. Forcing is safe only with tracing off
-     * and no kernel activity left on. The lock is not held across the flush:
-     * an instantiate callback waiting on it could hold what the flush needs. */
+     * graph records go to small ones. Forcing is safe only with graph tracing
+     * and kernel activity off. */
     if ((enabled_activity_mask & XPROBE_CUPTI_ACTIVITY_KERNEL) == 0U &&
-        wait_for_graph_trace_off() != 0) {
-        result = cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
+        flush_forced_with_graph_tracing_off(&result, 0) != 0) {
         if (result != CUPTI_SUCCESS) {
             report_cupti_error("cuptiActivityFlushAll", result);
             return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
@@ -3676,6 +3792,7 @@ static int activate_capture(void)
             return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
         }
     }
+    atomic_store_explicit(&capture_wants_kernels, needs_kernel != 0, memory_order_relaxed);
     if (needs_kernel != 0 &&
         enable_activity(XPROBE_CUPTI_ACTIVITY_KERNEL,
                         CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) !=
@@ -3823,6 +3940,9 @@ static int restart_agent(const char *configured_socket, uint64_t capacity)
     atomic_store_explicit(&agent_status, XPROBE_CUPTI_AGENT_UNAVAILABLE,
                           memory_order_release);
     snapshot_socket_path[0] = '\0';
+    if (quiesce_capture_writers() != XPROBE_CUPTI_AGENT_READY) {
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
     if (allocate_capture(capacity, 0) != XPROBE_CUPTI_AGENT_READY) {
         remember_output_error();
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
