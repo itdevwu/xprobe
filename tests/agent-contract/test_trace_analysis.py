@@ -150,6 +150,42 @@ def main() -> None:
     check_rank_comparison(script)
     check_capture_edges(script)
     check_running_marker(script)
+    check_graph_replays(script)
+
+
+def graph_replay(sequence: int, start: int, end: int, correlation_id: int, graph_id: int) -> list[dict]:
+    replay = pair(sequence, "graph", start, end, stream_id=7, correlation_id=correlation_id)
+    for item in replay:
+        item["attributes"] = {"graph_id": graph_id}
+    return replay
+
+
+def check_graph_replays(script: pathlib.Path) -> None:
+    """Whole CUDA Graph replays keep the device busy, count apart from
+    copies and kernels, and summarize per graph_id."""
+    events = [
+        *graph_replay(1, 1000, 1100, 1, graph_id=2),
+        *graph_replay(3, 1200, 1260, 2, graph_id=5),
+        *graph_replay(5, 1300, 1400, 3, graph_id=2),
+        *pair(7, "memcpy", 1400, 1450, stream_id=9, correlation_id=4, memcpy_kind="DtoH", bytes_count=4),
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        trace = pathlib.Path(directory) / "graphs.jsonl"
+        trace.write_text("".join(json.dumps(item) + "\n" for item in events))
+        completed = subprocess.run([script, trace], check=True, capture_output=True, text=True)
+    report = json.loads(completed.stdout)
+    assert report["events"]["paired_activities"] == 4, report["events"]
+    device = report["devices"][0]
+    assert (device["busy_ns"], device["idle_ns"]) == (310, 140), device
+    assert (device["graph_ns"], device["transfer_ns"], device["compute_ns"]) == (260, 50, 0), device
+    graphs = report["graphs"]
+    assert graphs["duration"]["count"] == 3, graphs
+    assert [(item["graph_id"], item["count"], item["total_ns"]) for item in graphs["by_graph"]] == [
+        (2, 2, 200),
+        (5, 1, 60),
+    ], graphs
+    assert report["kernels"]["duration"]["count"] == 0
+    assert report["memcpy"]["total_bytes"] == 4
 
 
 EPOCH_2023 = 1_700_000_000_000_000_000

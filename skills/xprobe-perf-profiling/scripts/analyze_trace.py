@@ -29,6 +29,9 @@ ACTIVITY_TYPES = {
     "gpu_memcpy_end": ("memcpy", "end"),
     "gpu_memset_start": ("memset", "start"),
     "gpu_memset_end": ("memset", "end"),
+    # A whole CUDA Graph replay under graph tracing (cuda:graph_*).
+    "gpu_graph_start": ("graph", "start"),
+    "gpu_graph_end": ("graph", "end"),
 }
 
 
@@ -87,6 +90,8 @@ def activity_name(kind: str, cuda: dict) -> str:
         return cuda.get("kernel_name") or "<unknown>"
     if kind == "memcpy":
         return cuda.get("memcpy_kind") or "unknown"
+    if kind == "graph":
+        return "graph"
     return "memset"
 
 
@@ -162,6 +167,7 @@ def pair_activities(events: list[dict]) -> tuple[list[dict], int, int]:
                 "grid": dimensions(cuda, "grid"),
                 "block": dimensions(cuda, "block"),
                 "bytes": cuda.get("bytes"),
+                "graph_id": (start.get("attributes") or {}).get("graph_id"),
             }
         )
     unmatched_starts = sum(len(queue) for queue in starts.values())
@@ -272,10 +278,12 @@ def device_budgets(
 ) -> list[dict]:
     """Each GPU's time budget per process and clock domain.
 
-    `busy` is the union of every kernel, copy, and memset; `compute` of
-    kernels that are not communication; `communication_only` is time when
-    only communication kernels ran, which on a collective is often a rank
-    waiting for its peers. Inside `window` the budgets are clipped to it.
+    `busy` is the union of every kernel, copy, memset, and whole CUDA Graph
+    replay; `compute` of kernels that are not communication; `graph` of
+    graph replays, whose kernels graph tracing does not report;
+    `communication_only` is time when only communication kernels ran, which
+    on a collective is often a rank waiting for its peers. Inside `window`
+    the budgets are clipped to it.
     """
     grouped = collections.defaultdict(list)
     for interval in intervals:
@@ -290,7 +298,8 @@ def device_budgets(
         busy = merged(lambda item: True)
         compute = merged(lambda item: item["kind"] == "kernel" and not comm_kernel.search(item["name"]))
         communication = merged(lambda item: item["kind"] == "kernel" and comm_kernel.search(item["name"]))
-        transfer = merged(lambda item: item["kind"] != "kernel")
+        transfer = merged(lambda item: item["kind"] in ("memcpy", "memset"))
+        graph = merged(lambda item: item["kind"] == "graph")
         if window is not None:
             span = window
         elif busy:
@@ -318,6 +327,7 @@ def device_budgets(
                     )
                 ),
                 "transfer_ns": covered_ns(transfer),
+                "graph_ns": covered_ns(graph),
                 "partial_activities": sum(1 for item in group if item.get("partial")),
                 "top_idle_gaps": gaps_between(busy, limit),
                 "top_compute_gaps": gaps_between(compute, limit),
@@ -417,6 +427,21 @@ def bandwidth(group: list[dict]) -> dict:
         "total_bytes": total_bytes,
         "avg_bytes": round(total_bytes / len(group), 1) if group else None,
         "bandwidth_gbps": round(total_bytes / total_ns, 3) if total_ns else None,
+    }
+
+
+def graph_report(intervals: list[dict]) -> dict:
+    """Whole CUDA Graph replays per graph_id (graph tracing only)."""
+    by_graph = collections.defaultdict(list)
+    for item in intervals:
+        if item["kind"] == "graph":
+            by_graph[item["graph_id"]].append(item["duration_ns"])
+    return {
+        "duration": duration_summary([value for values in by_graph.values() for value in values]),
+        "by_graph": [
+            {"graph_id": graph_id, **duration_summary(durations)}
+            for graph_id, durations in sorted(by_graph.items(), key=lambda item: -sum(item[1]))
+        ],
     }
 
 
@@ -1045,7 +1070,7 @@ def analyze(
             }
         )
     report = {
-        "analysis_version": "1.6",
+        "analysis_version": "1.7",
         "input": str(path),
         "events": {
             "total": len(events),
@@ -1070,6 +1095,7 @@ def analyze(
         },
         "kernels": kernel_report(intervals),
         "memcpy": memcpy_report(intervals),
+        "graphs": graph_report(intervals),
         "memset": {
             "duration": duration_summary(
                 [
@@ -1172,7 +1198,7 @@ def compare(paths: list[pathlib.Path], *, top_gaps: int, comm_kernel: re.Pattern
                 "uuid": row["uuid"], "share": row["shares"][key]}
     computes = [row["shares"]["compute"] for row in rows if row["shares"]["compute"] is not None]
     return {
-        "analysis_version": "1.6",
+        "analysis_version": "1.7",
         "inputs": [str(path) for path in paths],
         "window": {"start_ns": common[0], "end_ns": common[1]} if common else None,
         "communication_kernels": comm_kernel.pattern,

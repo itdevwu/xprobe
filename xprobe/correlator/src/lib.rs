@@ -1020,6 +1020,13 @@ fn validate_policy(
             Some("stack-nested requires entry and return selectors for the same host function")
         }
         MatchPolicy::StreamOrder
+            if matches!(start, Selector::Graph { .. }) || matches!(end, Selector::Graph { .. }) =>
+        {
+            Some(
+                "stream-order pairs kernels, copies, and memsets on a stream; a whole CUDA Graph replay hides the kernels inside it, so use exact for graph durations",
+            )
+        }
+        MatchPolicy::StreamOrder
             if start.activity_boundary() != Some(ActivityBoundary::End)
                 || end.activity_boundary() != Some(ActivityBoundary::Start) =>
         {
@@ -1992,6 +1999,23 @@ mod tests {
         assert_eq!(result.measurement.samples.ambiguous, 0);
         assert_eq!(result.measurement.latency_ns.min, 50);
         assert_eq!(result.measurement.latency_ns.max, 120);
+    }
+
+    #[test]
+    fn stream_order_refuses_graph_endpoints() {
+        let mut options = options(MatchPolicy::StreamOrder);
+        options.start_selector = "cuda:graph_end".to_owned();
+        options.end_selector = "cuda:graph_start".to_owned();
+        assert!(matches!(
+            measure(
+                &[
+                    event(EventType::GpuGraphEnd, 100, 1),
+                    event(EventType::GpuGraphStart, 150, 2)
+                ],
+                &options
+            ),
+            Err(MeasureError::InvalidPolicy(_))
+        ));
     }
 
     #[test]

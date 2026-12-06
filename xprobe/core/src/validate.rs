@@ -223,7 +223,14 @@ pub fn run(
         &mut issues,
         &mut warnings,
     );
-    check_cupti_compatibility(report, &requirements, &mut issues, &mut warnings);
+    check_cupti_compatibility(
+        report,
+        &requirements,
+        needs_graph_trace,
+        &mut issues,
+        &mut warnings,
+    );
+    check_graph_mix(&start, &end, &mut issues);
     if requirements.agent_activation == AgentActivation::AlreadyLoaded {
         warnings.extend(loaded_agent(report));
     }
@@ -294,6 +301,7 @@ fn recommend_policy(start: &Endpoint, end: &Endpoint) -> PolicyRecommendation {
 fn check_cupti_compatibility(
     report: &ProcessReport,
     requirements: &ValidationRequirements,
+    needs_graph_trace: bool,
     issues: &mut Vec<ValidationIssue>,
     warnings: &mut Vec<Warning>,
 ) {
@@ -303,6 +311,12 @@ fn check_cupti_compatibility(
     match cupti_compat::target_major(report) {
         Err(error) => issues.push(issue(error.code(), error.to_string())),
         Ok(Some(major)) => {
+            if needs_graph_trace && major < 13 {
+                warnings.push(warning(
+                    "GRAPH_RECORDS_AT_STOP_ONLY",
+                    "CUDA 12 delivers CUDA Graph records only at STOP: measure cuda:graph_* endpoints with --duration-ms; --samples and triggers fail with CUPTI_NOT_AVAILABLE",
+                ));
+            }
             let others = match cupti_compat::other_runtime_majors(report) {
                 Ok(others) => others,
                 Err(error) => return issues.push(issue(error.code(), error.to_string())),
@@ -1058,6 +1072,23 @@ fn check_capabilities(
     }
 }
 
+/// With graph tracing on, CUPTI reports no kernels of graph launches, so the
+/// Agent refuses a capture that asks for both.
+fn check_graph_mix(start: &Endpoint, end: &Endpoint, issues: &mut Vec<ValidationIssue>) {
+    let graph = start.kind.needs_graph_trace() || end.kind.needs_graph_trace();
+    let kernel =
+        matches!(start.kind, EndpointKind::Kernel) || matches!(end.kind, EndpointKind::Kernel);
+    if graph && kernel {
+        issues.push(issue(
+            ErrorCode::InvalidEventSelector,
+            GRAPH_KERNEL_MIX.to_owned(),
+        ));
+    }
+}
+
+/// Why `cuda:graph_*` endpoints cannot share a capture with kernel records.
+pub const GRAPH_KERNEL_MIX: &str = "cuda:graph_* endpoints cannot share a capture with cuda:kernel_* endpoints or stream-order edges: with graph tracing on, CUPTI reports no kernels of graph launches; measure them in separate runs";
+
 fn check_policy(
     start: &Endpoint,
     end: &Endpoint,
@@ -1090,6 +1121,11 @@ fn check_policy(
             "stack-nested matching requires entry and return probes for the same host function"
                 .to_owned(),
         )),
+        MatchPolicy::StreamOrder
+            if start.kind.needs_graph_trace() || end.kind.needs_graph_trace() =>
+        {
+            issues.push(issue(ErrorCode::InvalidCorrelationPolicy, GRAPH_KERNEL_MIX.to_owned()));
+        }
         MatchPolicy::StreamOrder if !supports_stream_order(start, end) => {
             issues.push(issue(
                 ErrorCode::InvalidCorrelationPolicy,
@@ -1201,6 +1237,8 @@ fn supports_stream_order(start: &Endpoint, end: &Endpoint) -> bool {
     };
     start.kind.needs_activity()
         && end.kind.needs_activity()
+        && !start.kind.needs_graph_trace()
+        && !end.kind.needs_graph_trace()
         && boundary(start) == Some(ActivityBoundary::End)
         && boundary(end) == Some(ActivityBoundary::Start)
 }
@@ -1568,6 +1606,92 @@ mod tests {
         assert_eq!(
             extra.details["other_runtime_majors"],
             serde_json::json!([12])
+        );
+    }
+
+    /// A target with the Agent loaded and the given CUDA major's libcupti.
+    fn loaded_cuda_report(major: u32) -> xprobe_protocol::ProcessReport {
+        let mut report = inspect::run(std::process::id()).unwrap();
+        report.cuda.xprobe_cupti_loaded = true;
+        report.capabilities.cuda_callback = true;
+        report.capabilities.cuda_activity = true;
+        report
+            .loaded_libraries
+            .push(format!("/usr/local/cuda/lib64/libcupti.so.{major}"));
+        report
+    }
+
+    fn codes(result: &xprobe_protocol::ValidationResult) -> Vec<xprobe_protocol::ErrorCode> {
+        result.issues.iter().map(|issue| issue.code).collect()
+    }
+
+    #[test]
+    fn graph_endpoints_need_their_own_capture() {
+        let report = loaded_cuda_report(13);
+        let graph = run(&report, "cuda:graph_start", "cuda:graph_end", "exact").unwrap();
+        assert!(graph.valid, "{:?}", graph.issues);
+        let launch = run(
+            &report,
+            "cuda:runtime_api:cudaGraphLaunch:entry",
+            "cuda:graph_end",
+            "exact",
+        )
+        .unwrap();
+        assert!(launch.valid, "{:?}", launch.issues);
+
+        let mixed = run(
+            &report,
+            "cuda:graph_start",
+            "cuda:kernel_end",
+            "first-after",
+        )
+        .unwrap();
+        assert!(!mixed.valid);
+        assert!(codes(&mixed).contains(&xprobe_protocol::ErrorCode::InvalidEventSelector));
+
+        // Stream order records every kernel instead of graph replays.
+        let stream_order = run(
+            &report,
+            "cuda:graph_end",
+            "cuda:graph_start",
+            "stream-order",
+        )
+        .unwrap();
+        assert!(!stream_order.valid);
+        assert_eq!(
+            codes(&stream_order),
+            vec![xprobe_protocol::ErrorCode::InvalidCorrelationPolicy]
+        );
+    }
+
+    #[test]
+    fn warns_that_cuda_12_delivers_graph_records_at_stop() {
+        let warned = |major| {
+            run(
+                &loaded_cuda_report(major),
+                "cuda:graph_start",
+                "cuda:graph_end",
+                "exact",
+            )
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "GRAPH_RECORDS_AT_STOP_ONLY")
+        };
+        assert!(warned(12));
+        assert!(!warned(13));
+        let kernels = run(
+            &loaded_cuda_report(12),
+            "cuda:kernel_start",
+            "cuda:kernel_end",
+            "exact",
+        )
+        .unwrap();
+        assert!(
+            kernels
+                .warnings
+                .iter()
+                .all(|warning| warning.code != "GRAPH_RECORDS_AT_STOP_ONLY")
         );
     }
 
