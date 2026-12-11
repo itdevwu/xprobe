@@ -1052,6 +1052,16 @@ fn check_capabilities(
         )),
         AgentActivation::NotRequired | AgentActivation::AlreadyLoaded => {}
     }
+    for selector in [&start.public.selector, &end.public.selector] {
+        for found in kernel_selector_warnings(selector) {
+            if !warnings
+                .iter()
+                .any(|existing: &Warning| existing.message == found.message)
+            {
+                warnings.push(found);
+            }
+        }
+    }
     if requirements.needs_nvtx
         && matches!(
             requirements.agent_activation,
@@ -1303,6 +1313,33 @@ fn loaded_agent(report: &ProcessReport) -> Option<Warning> {
         serde_json::Value::from(mapped.ends_with(" (deleted)")),
     );
     Some(warning)
+}
+
+/// Warnings for a kernel `name~` selector that may match nothing: CUPTI
+/// reports the mangled symbol cut at 127 bytes, so a demangled name or an
+/// end anchor usually misses. Hints from a kernel `--aggregate` avoid both.
+#[must_use]
+pub fn kernel_selector_warnings(selector: &str) -> Vec<Warning> {
+    let Some(pattern) = selector
+        .strip_prefix("cuda:kernel_start:name~")
+        .or_else(|| selector.strip_prefix("cuda:kernel_end:name~"))
+    else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    if pattern.contains("::") || pattern.contains(' ') {
+        warnings.push(warning(
+            "KERNEL_SELECTOR_MAY_NOT_MATCH",
+            "kernel names are mangled symbols (_ZN...), which contain no '::' or spaces, so a regex written from a demangled name may match nothing; start_selector_hint from a kernel --aggregate matches the recorded name",
+        ));
+    }
+    if pattern.ends_with('$') && !pattern.ends_with("\\$") && !pattern.starts_with('^') {
+        warnings.push(warning(
+            "KERNEL_SELECTOR_MAY_NOT_MATCH",
+            "kernel names longer than 127 bytes are cut, so a regex anchored at the end of the name matches only names that fit; start_selector_hint from a kernel --aggregate anchors at the start",
+        ));
+    }
+    warnings
 }
 
 fn warning(code: &str, message: &str) -> Warning {
@@ -1721,6 +1758,43 @@ mod tests {
                 .warnings
                 .iter()
                 .all(|warning| warning.code != "GRAPH_RECORDS_AT_STOP_ONLY")
+        );
+    }
+
+    #[test]
+    fn warns_about_kernel_selectors_that_may_match_nothing() {
+        let codes = |selector: &str| {
+            super::kernel_selector_warnings(selector)
+                .into_iter()
+                .map(|warning| warning.code)
+                .collect::<Vec<_>>()
+        };
+        // Demangled names and end anchors usually miss the recorded name.
+        assert_eq!(
+            codes("cuda:kernel_start:name~at::native::vectorized_elementwise_kernel"),
+            ["KERNEL_SELECTOR_MAY_NOT_MATCH"]
+        );
+        assert_eq!(
+            codes("cuda:kernel_end:name~gemm_kernel$"),
+            ["KERNEL_SELECTOR_MAY_NOT_MATCH"]
+        );
+        // Hints from --aggregate, prefixes, and other endpoints pass.
+        assert_eq!(
+            codes("cuda:kernel_start:name~^_ZN2at6native29vectorized$"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            codes("cuda:kernel_start:name~^_ZN2at6native"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            codes("cuda:kernel_start:name~price\\$"),
+            Vec::<String>::new()
+        );
+        assert_eq!(codes("cuda:kernel_start"), Vec::<String>::new());
+        assert_eq!(
+            codes("cuda:nvtx_range_start:name~aten::mm"),
+            Vec::<String>::new()
         );
     }
 
