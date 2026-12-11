@@ -32,7 +32,7 @@ Traditional profilers are built for human eyes and GUIs: bulky traces, slow expo
 | Multi-process & multi-GPU timeline alignment / rank budgets | ✅ | ⚠️ | ❌ | ✅ | ⚠️ |
 | Visual GUI / kernel roofline & hardware counters | ❌<sup>2</sup> | ❌ | ❌ | ✅ | ✅ |
 
-<sub>1. CPU, CPython stacks/GIL, syscalls, uprobes, and CUDA kernels/copies/APIs attach live; NVTX ranges require `NVTX_INJECTION64_PATH` before the first NVTX call, and whole-graph CUDA Graph timing requires the Agent at startup.<br>2. Once a bottleneck is isolated inside a single GPU kernel or needs GUI inspection, hand off to `ncu` or `nsys`.</sub>
+<sub>1. CPU, CPython stacks/GIL, syscalls, uprobes, CUDA kernels/copies/APIs, and NVTX ranges attach live (NVTX strings and domains registered before the attach stay unnamed); whole-graph CUDA Graph timing requires the Agent at startup.<br>2. Once a bottleneck is isolated inside a single GPU kernel or needs GUI inspection, hand off to `ncu` or `nsys`.</sub>
 
 ## 📦 Install
 
@@ -112,7 +112,7 @@ Because concurrent captures on one host share `CLOCK_MONOTONIC`, you can also jo
 | `measure` | Capture latency pairs, measurement graphs, inventories, triggers, or offline `--input` traces |
 
 - **Live CUDA attach**: `measure --pid` automatically loads the matching CUDA 12 or 13 CUPTI Agent via ptrace (requires same mount namespace and ptrace permission), reports the injection on stderr and in JSON, disables collection on stop, and leaves the `.so` mapped for safe reuse.
-- **NVTX ranges**: set `NVTX_INJECTION64_PATH` before the target's first NVTX call (CUDA's NVTX dispatch cannot be retrofitted after initialization).
+- **NVTX ranges**: `measure` attaches to a running target's NVTX libraries, so `torch.cuda.nvtx` and ASCII names work without a restart. Strings registered (the Python `nvtx` package, NVTX3 `registered_string`) and domains created before the attach have no name; to name them, start the target with `NVTX_INJECTION64_PATH` set to the Agent.
 - **CUDA Graph replays**: `cuda:graph_start|graph_end` time each replay as a whole at a fraction of kernel tracing's cost; start the target with `XPROBE_CUPTI_GRAPH_TRACE=1` and `CUDA_INJECTION64_PATH` set to the Agent, since CUPTI traces only graphs instantiated after it starts.
 - **Clock safety**: GPU-only durations work on all supported CUDA majors; cross CPU/GPU subtraction enforces runtime clock alignment and returns `CLOCK_ALIGNMENT_FAILED` instead of silently mixing unaligned clocks.
 
@@ -123,7 +123,7 @@ Because concurrent captures on one host share `CLOCK_MONOTONIC`, you can also jo
 | Platform | Linux x86_64, glibc 2.28+ (RHEL 8, Ubuntu 20.04, Debian 11, and newer), CUDA/CUPTI 12.x & 13.x |
 | Python | External CPython 3.9–3.14 stacks, GIL holder, blocked native waits, and GC USDT |
 | CPU & Linux | PID-scoped perf callchains (ELF + perf-map), uprobes (symbol/C++/offset), syscalls, tracepoints |
-| GPU & CUDA | Runtime/Driver APIs (`cuda:launch_api`), kernels, memcpy (`pageable`/`pinned`), memset, whole CUDA Graphs (`cuda:graph_start\|graph_end`), ASCII NVTX |
+| GPU & CUDA | Runtime/Driver APIs (`cuda:launch_api`), kernels, memcpy (`pageable`/`pinned`), memset, whole CUDA Graphs (`cuda:graph_start\|graph_end`), NVTX v2/v3 ranges with domains |
 | Modes | Exact pairs, 8-edge measurement graphs, coarse aggregates, triggered ring capture, `--triage` snapshot |
 | Correlation | `exact`, `stack-nested`, `stream-order`, `first-after`, `nearest` |
 

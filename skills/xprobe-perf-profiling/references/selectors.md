@@ -16,7 +16,7 @@ Prefer selector hints emitted by xprobe (`*_selector_hint` in inventories, `sele
 | Any kernel launch API | `cuda:launch_api:entry\|exit` (covers Runtime & Driver launches, including cuBLAS/Triton; uses 2 Agent filters) |
 | GPU activity | `cuda:kernel_start\|kernel_end[:name~REGEX]`, `cuda:memcpy_start\|memcpy_end[:kind=HtoD\|DtoH\|DtoD\|HtoH\|PtoP]`, `cuda:memset_start\|memset_end` |
 | CUDA Graph launch (whole replay) | `cuda:graph_start\|graph_end` (target started with `XPROBE_CUPTI_GRAPH_TRACE=1` and `CUDA_INJECTION64_PATH`) |
-| NVTX range | `cuda:nvtx_range_start\|nvtx_range_end:name~REGEX` |
+| NVTX range | `cuda:nvtx_range_start\|nvtx_range_end:[domain=NAME:]name~REGEX` (`domain=` keeps one NVTX domain; default-domain ranges have no `nvtx.domain`) |
 
 ### Resolving native symbols & offsets
 
