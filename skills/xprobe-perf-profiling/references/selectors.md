@@ -20,7 +20,7 @@ Prefer selector hints emitted by xprobe (`*_selector_hint` in inventories, `sele
 
 ### Kernel names
 
-`cuda.kernel_name` is the mangled symbol, cut at 127 bytes. A `name~` regex typed from a profiler's demangled name (`at::native::...`) never matches it, and one anchored at the end (`gemm$`) misses every name that was cut; `validate` and `measure` warn `KERNEL_SELECTOR_MAY_NOT_MATCH` for both. `start_selector_hint` from a kernel `--aggregate` is anchored at the start of the recorded name, so it matches cut names too. When a kernel selector matches nothing, the error lists `kernel_selector_hints` for the kernels that ran, if any did. Kernels whose names share the first 127 bytes share one hint; `cuda.grid` and `cuda.block` in Event JSONL, or NVTX ranges around them (`emit_nvtx` in [pytorch.md](pytorch.md)), tell them apart.
+`cuda.kernel_name` is the mangled symbol, cut at 127 bytes. A `name~` regex typed from a profiler's demangled name (`at::native::...`) usually matches nothing, and one anchored at the end (`gemm$`, `^.*gemm$`) misses every name that was cut; `validate` and `measure` (live, `--spec`, and `--input`) warn `KERNEL_SELECTOR_MAY_NOT_MATCH` for both. `start_selector_hint` from a kernel `--aggregate` is anchored at the start of the recorded name, so it matches cut names too. When a kernel selector matches nothing, the error lists `kernel_selector_hints` for the kernels that ran, if any did. Kernels whose names share the first 127 bytes share one hint; `cuda.grid` and `cuda.block` in Event JSONL, or NVTX ranges around them (`emit_nvtx` in [pytorch.md](pytorch.md)), tell them apart.
 
 ### Resolving native symbols & offsets
 
