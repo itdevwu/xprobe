@@ -32,7 +32,7 @@ Run `just --list` for the complete list. Key suites:
 | `just test-python-sample-live` | External CPython 3.9–3.14 stack/GIL/native-wait sampler | Docker (`python:3.9`–`3.14`) + ptrace access |
 | `just gpu-smoke` | Docker + NVIDIA runtime check (pinned CUDA 13.3 base image) | Needs GPU |
 | `just test-cupti-live` / `-cuda12` / `-cuda12-min` | Live CUPTI ABI, kernel/memcpy/memset, and CUDA 12.0 min-compat | Pinned CUDA 13.3 / 12.9 / 12.0 images |
-| `just test-nvtx-live` / `-cuda12` | Startup NVTX injection, nested/process ranges, truncation, logical stop reuse | Pinned CUDA 13 / 12 images |
+| `just test-nvtx-live` / `-cuda12` | NVTX from startup injection and from online attach: nested/process ranges, registered strings, domains and `domain=`, truncation, logical stop reuse | Pinned CUDA 13 / 12 images + ptrace access |
 | `just test-injection-live` / `-cuda12` | Live ptrace injection, stop, and reactivation twice | Adds `SYS_PTRACE`, no `--privileged` |
 | `just test-cupti-graph-stress-live` / `-cuda12` | Repeated kernel captures against a tight CUDA Graph replay loop; the target must keep running | Pinned CUDA 13.3 / 12.9 images |
 | `just test-cupti-graph-trace-live` / `-cuda12` | Whole-graph captures against a replay loop that instantiates new graphs between captures: exact graph and launch pairs, a kernel capture on the same target, 50 repeated captures, CUDA 12 refusing snapshots, and an untraced target refused | Pinned CUDA 13.3 / 12.9 images |
@@ -40,7 +40,7 @@ Run `just --list` for the complete list. Key suites:
 | `just test-trigger-live` | Live ring capture for stream gap and device idle triggers (duration/latency covered by unit tests) | Needs GPU |
 | `just test-pytorch-symbols` | Real CPython / native extension / `libtorch` C++ symbol resolution | Set `PYTORCH_PYTHON=/path/to/python` |
 | `just test-pytorch-profiler-live` | xprobe and torch.profiler take turns on one target: captures work again after torch.profiler releases CUPTI and fail with `CUPTI_NOT_AVAILABLE` while it holds the subscriber | Pinned PyTorch image |
-| `just test-pytorch-live` / `test-pytorch-cuda-live` / `test-triage-live` | Live PyTorch eager, compiled Triton, transfers, NVTX, and triage | Uses pinned PyTorch image, or set `PYTORCH_ENV` to mount local env |
+| `just test-pytorch-live` / `test-pytorch-cuda-live` / `test-triage-live` | Live PyTorch eager, compiled Triton, transfers, NVTX (startup and online attach), and triage | Uses pinned PyTorch image, or set `PYTORCH_ENV` to mount local env |
 
 Benchmark recipes (`benchmark-cpu`, `benchmark-cpu-host`, `benchmark-python-sampling`, `benchmark-gpu`, `benchmark-aggregate`, `benchmark-multiprocess`, `benchmark-pytorch`) are documented in [Benchmarks](benchmarks.md).
 

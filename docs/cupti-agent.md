@@ -1,6 +1,6 @@
 # CUPTI Agent and online injection
 
-`libxprobe-cupti.so` runs inside a CUDA target process to collect Runtime/Driver API callbacks, kernel/memcpy/memset activity, and ASCII NVTX range boundaries. Users normally drive it through `xprobe measure --pid`; it is not a daemon or persistent profiling session.
+`libxprobe-cupti.so` runs inside a CUDA target process to collect Runtime/Driver API callbacks, kernel/memcpy/memset activity, and NVTX range boundaries. Users normally drive it through `xprobe measure --pid`; it is not a daemon or persistent profiling session.
 
 Release packages ship separate builds linked to `libcupti.so.12` and `libcupti.so.13`. `measure` takes the major from the target's loaded `libcupti` (its file name, or its SONAME for a toolkit's calendar-versioned `libcupti.so.2025.x`), else from its `libcudart`, else from the single installed CUPTI major. It fails before ptrace attach when that library is mapped in two majors, when the major is unsupported, or when the `.so` is missing.
 
@@ -31,16 +31,28 @@ The Agent serves one xprobe session at a time. The session that sends `ARM` owns
 - If the owner exited without `STOP`, the next session takes over and the Agent logs it on the target's stderr.
 - If the owner's PID is not visible in the target's PID namespace, the Agent cannot track it and does not refuse other sessions.
 
-CUPTI allows one subscriber per process. If torch.profiler, Nsight Systems, Nsight Compute, or cuda-gdb holds it, `ARM` fails with stop reason `7` (`XPROBE_CUPTI_STOP_SUBSCRIBER_CONFLICT`), and the CLI names those tools in its hint. Nsight tools and cuda-gdb hold the subscriber while attached. torch.profiler keeps it after its first run until the process exits, unless the target runs with `TEARDOWN_CUPTI=1`. After a normal `STOP` the Agent unsubscribes, so those tools work again, and every `ARM` registers the Agent's activity buffer callbacks and activity kinds again, so a capture after another profiler released CUPTI still receives records. A target started with `NVTX_INJECTION64_PATH` keeps the Agent's subscriber for its lifetime (see below).
+CUPTI allows one subscriber per process. If torch.profiler, Nsight Systems, Nsight Compute, or cuda-gdb holds it, `ARM` fails with stop reason `7` (`XPROBE_CUPTI_STOP_SUBSCRIBER_CONFLICT`), and the CLI names those tools in its hint. Nsight tools and cuda-gdb hold the subscriber while attached. torch.profiler keeps it after its first run until the process exits, unless the target runs with `TEARDOWN_CUPTI=1`. After a normal `STOP` the Agent unsubscribes, so those tools work again, and every `ARM` registers the Agent's activity buffer callbacks and activity kinds again, so a capture after another profiler released CUPTI still receives records. A target whose NVTX the Agent routes, from startup or after an online attach, keeps the Agent's subscriber for its lifetime (see below).
 
 ### NVTX ranges
 
-Online attach cannot retrofit an already initialized NVTX dispatch table. Set `NVTX_INJECTION64_PATH` to the matching Agent `.so` before the target's first NVTX call.
+Every library that embeds the NVTX v3 headers (PyTorch 2.8, NVTX3 C++, the Python `nvtx` package) has its own NVTX dispatch table; builds that link the NVTX v2 `libnvToolsExt.so.1` (PyTorch 2.3, for example) share that library's table. The Agent routes them to CUPTI in one of two ways:
 
-- Startup installs NVTX routing and a dormant CUPTI subscriber kept alive for the process lifetime (CUDA 13 continues referencing it across captures).
-- `ARM` enables only the six ASCII/Ex range callbacks (`StartA`/`StartEx`/`End`, `PushA`/`PushEx`/`Pop`) with name matching before timestamping or table insertion; `STOP` disables those callbacks without unsubscribing.
-- Only ASCII range names, IDs, kind, and thread IDs are copied (no payload, color, category, registered strings, wide strings, or env vars).
-- Because CUPTI tracks push levels only while callbacks are enabled, a pop of a range pushed before `ARM` reports no level and is ignored.
+- **Startup**: set `NVTX_INJECTION64_PATH` to the matching Agent `.so` before the target's first NVTX call. Each copy loads the Agent at its first NVTX call, including libraries loaded later.
+- **Online attach**: at `ARM`, the Agent goes through the objects the dynamic loader lists, looks for `nvtxGetExportTable_v3` (in `.symtab` or `.dynsym`) or the v2 `nvtxGetExportTable`, and hands each table to `cuptiNvtxInitialize2` or `cuptiNvtxInitialize`, skipping tables `NVTX_INJECTION64_PATH` already routed. The CLI warns `NVTX_ATTACHED_AFTER_START`.
+  - Each object is pinned with `dlopen(RTLD_NOLOAD)` and stays loaded once attached. The Agent reads the file the kernel mapped (from `/proc/self/maps`, so a library opened by a relative name works), uses it only when it is the mapped inode or has the same build ID and the same program headers, and uses a symbol only inside an executable segment whose code matches memory.
+  - A v3 copy runs its own initializer first: initializing after the attach, with no injection library, would clear its routing. This runs before `ARM` takes the Agent's capture lock, since with `NVTX_INJECTION64_PATH` set the initializer loads that library, which may be this Agent.
+  - Each object is handled once; later `ARM`s pick up objects loaded since, and retry one whose attach failed. NVTX v3 copies in libraries whose symbol tables were stripped cannot be found.
+  - `ARM` fails with stop reason `10` (`XPROBE_CUPTI_STOP_NVTX_UNAVAILABLE`) when no NVTX library is routed or attachable, `11` (`XPROBE_CUPTI_STOP_NVTX_ATTACH_FAILED`) when CUPTI refuses one, and `12` (`XPROBE_CUPTI_STOP_NVTX_OTHER_TOOL`) when `NVTX_INJECTION64_PATH` names an existing library other than this Agent: that tool owns the target's NVTX, and the Agent does not attach over it.
+
+In both modes:
+
+- The Agent subscribes to CUPTI before routing any NVTX copy (an NVTX call reaching CUPTI with no subscriber crashed the target), under the same lock `STOP` takes to unsubscribe and every callback configuration call takes (CUPTI needs one subscriber's configuration serialized), and keeps the subscriber and routing for the process lifetime: torch.profiler and Nsight cannot attach to the target afterwards.
+- Between captures only `nvtxDomainCreateA` and `nvtxDomainRegisterStringA` stay enabled, so the Agent can name later ranges. `ARM` enables the range callbacks (`StartA`/`StartEx`/`End`, `PushA`/`PushEx`/`Pop`, and the `Domain` forms of each) with name matching before timestamping or table insertion; `STOP` disables them without unsubscribing.
+- A registered string (`NVTX_MESSAGE_TYPE_REGISTERED`, used by the Python `nvtx` package and NVTX3 `registered_string`) is resolved through the strings the Agent saw registered. One registered before the Agent routed its copy has no name: such ranges and wide-string ranges are counted, not recorded, and the CLI warns `NVTX_RANGES_UNNAMED`.
+- Domains are kept once per name (up to 255 names of at most 127 bytes). CUPTI returns a new handle on every `nvtxDomainCreateA` call, even for the same name, so the Agent maps up to 4096 handles to them; each handle keeps its own push stack. A range in a domain created before the Agent routed its copy reports the default domain. A range whose domain handle the Agent did not record is counted, not recorded, and the CLI warns `NVTX_DOMAIN_UNKNOWN`. On CUDA 12 every `nvtxDomainRegisterStringA` call also returns a new handle; the string table holds 4096.
+- Registration runs on the application's thread. It waits only briefly for the Agent's name lock; a registration dropped under contention leaves later ranges with that handle counted as unnamed or in an unrecorded domain.
+- Only names, range IDs, kind, domain, and thread IDs are copied (no payload, color, category, or environment variables).
+- CUPTI tracks push levels only while callbacks are enabled, so the pop of a range pushed before `ARM` reports no level and is ignored. Levels above 65535 are not recorded. Marks (`nvtxMark*`) are not recorded.
 
 ### CUDA Graph tracing
 
@@ -99,15 +111,17 @@ Defined in `cupti/include/xprobe/cupti_agent.h`:
 
 ### Capture ABI v4 (`xprobe_cupti_output_header`, 88 bytes)
 - Followed by an optional device table (`XPROBE_CUPTI_FEATURE_DEVICE_TABLE`): count, entry size, and 48-byte `xprobe_cupti_device_entry` records mapping each CUDA ordinal to its GPU or MIG UUID. The Agent reads UUIDs from the driver outside CUDA init and Agent locks without recording its own driver calls.
+- Followed by an NVTX table when NVTX is routed (`XPROBE_CUPTI_FEATURE_NVTX_TABLE`): a 24-byte header with the domain count, entry size, and counts of unnamed and unknown-domain ranges, then 136-byte `xprobe_cupti_nvtx_domain_entry` records (domain ID, `name_complete`, name). `XPROBE_CUPTI_FEATURE_NVTX_ATTACHED` marks an online attach.
+- Followed by a 16-byte clock table (`XPROBE_CUPTI_FEATURE_CLOCK_TABLE`): activity left out before `ARM` and after `STOP`.
 - Followed by 200-byte exact records (`xprobe_cupti_record`) or aggregate records (`xprobe_cupti_aggregate_record`).
 - Header tracks capture state, stop reason, capacity, observed/retained counts, Agent and CUPTI drops, unknown records, record sizes, feature flags, and payload offset (so the CLI rejects gaps, replays, or counter rollback).
 - Capacity comes directly from `--max-events` / `--max-groups` (no `2^16` cap). Reaching the limit freezes capture and fails explicitly.
 - If `STOP` fails to disable every callback/activity kind, it reports stop reason `5` (`XPROBE_CUPTI_STOP_CLEANUP_ERROR`) and keeps the socket open so the CLI returns `CLEANUP_FAILED` and retries `CLOSE`.
-- Stop reasons `6` (another session owns the capture) and `7` (another CUPTI client holds the subscriber) are described in [One session at a time](#one-session-at-a-time); `8` and `9` in [CUDA Graph tracing](#cuda-graph-tracing).
+- Stop reasons `6` (another session owns the capture) and `7` (another CUPTI client holds the subscriber) are described in [One session at a time](#one-session-at-a-time); `8` and `9` in [CUDA Graph tracing](#cuda-graph-tracing); `10` to `12` in [NVTX ranges](#nvtx-ranges).
 
 ### Record semantics & clock normalization
 - **Peer-to-peer copies**: collected via CUPTI `MEMCPY2` records (`XPROBE_CUPTI_FEATURE_PEER_MEMCPY`); they carry `stream_id` and no runtime correlation ID.
-- **NVTX records**: carry 64-bit range ID, thread/process kind, `start_tid`, and `name_complete`. Thread ranges key on `(tid, push_level)`; process ranges key on `range_id` and may end on another thread.
+- **NVTX records**: carry 64-bit range ID, thread/process kind, `start_tid`, `name_complete`, and the domain ID in `block_z` (0 for the default domain). Thread ranges key on `(tid, domain handle, push_level)`, since each domain handle keeps its own push stack; process ranges key on `range_id` and may end on another thread.
 - **Clock drift**: CUPTI's GPU timestamps can drift from `CLOCK_MONOTONIC` between its own calibrations; on an RTX 3060 Laptop GPU under WSL2 a GPU start fell up to 2.3 ms before its launch call after 2.7 s of capture. An `exact` pair whose GPU end precedes its host start is reported as `CLOCK_INVERTED_PAIRS` instead of a latency; GPU-only durations are unaffected.
 - **Clock alignment**: activity timestamps normalize to `CLOCK_MONOTONIC` via the CUPTI timestamp callback or CUDA 12 clock calibration. The Agent sets `XPROBE_CUPTI_FEATURE_HOST_MONOTONIC_TIMESTAMPS` only after verifying an activity ended between `ARM` and the check, or a kernel started no earlier than its launch call. If alignment cannot be proven, GPU-only durations remain usable in raw `cupti` time and cross CPU/GPU subtraction returns `CLOCK_ALIGNMENT_FAILED`. Because CUPTI provides no numeric error bound, normalized results emit `CLOCK_ERROR_UNAVAILABLE`.
 

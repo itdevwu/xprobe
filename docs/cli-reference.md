@@ -82,7 +82,7 @@ cuda:kernel_start|kernel_end[:name~REGEX]
 cuda:memcpy_start|memcpy_end[:kind=HtoD|DtoH|DtoD|HtoH|PtoP]
 cuda:memset_start|memset_end
 cuda:graph_start|graph_end
-cuda:nvtx_range_start|nvtx_range_end:name~REGEX
+cuda:nvtx_range_start|nvtx_range_end:[domain=NAME:]name~REGEX
 ```
 
 - **Host C/C++**: `symbol=` takes a full demangled C++ signature, including `::` and punctuation. Validation returns the mangled ELF name to attach (`symbol`) and `symbol_demangled`. Uprobes do not resolve Python frames.
@@ -99,6 +99,8 @@ cuda:nvtx_range_start|nvtx_range_end:name~REGEX
 
   For `CUDA_INJECTION64_PATH` and `NVTX_INJECTION64_PATH` (both can be set together on one target), the Agent `.so` lives at `<env>/libexec/xprobe/cuda12|cuda13/libxprobe-cupti.so` (pip) or `~/.local/lib/xprobe/cuda12|cuda13/libxprobe-cupti.so` (archive). `--aggregate` covers `kernel`, `memcpy`, and `memset`; for per-graph summaries, capture with `--duration-ms` and pass the trace to `analyze_trace.py` (`graphs.by_graph`). See [CUDA Graph tracing](cupti-agent.md#cuda-graph-tracing).
 - **NVTX and kernel names**: an NVTX `name~REGEX` must reduce to one nonempty exact, prefix, suffix, or contains literal shorter than 128 bytes. A kernel regex that reduces the same way is filtered in the CUPTI Agent's hot path; a more complex one is filtered in Rust after a broader capture.
+- **NVTX domains**: `domain=NAME:` before `name~` keeps ranges of one NVTX domain (`nvtxDomainCreateA`, NVTX3 C++ `domain`, the Python `nvtx` package's `domain=`); the domain name is shorter than 128 bytes and contains no `:`. Without it, ranges of every domain match. Ranges in the default domain have no `nvtx.domain`. The Agent filters by name only, so `--max-events` also counts ranges of that name in other domains.
+- **NVTX without a restart**: `measure` attaches to a running target's NVTX libraries at `ARM`. Ranges opened before then are not paired, strings registered and domains created before then have no name (their ranges are counted under `NVTX_RANGES_UNNAMED` or report the default domain), and NVTX v3 copies in libraries without a symbol table are not found. Start the target with `NVTX_INJECTION64_PATH` set to the Agent to avoid all of this. See [NVTX ranges](cupti-agent.md#nvtx-ranges).
 
 ## `validate`
 
@@ -119,7 +121,8 @@ A read-only check of target identity, probe resolution, CUDA filters, correlatio
   - `not_required`
   - `already_loaded`
   - `injection_required`: `measure` will inject the Agent; sets `target_mutation: true` and warns `TARGET_PROCESS_WILL_BE_MODIFIED`.
-  - `startup_required`: an NVTX or CUDA Graph selector needs the Agent loaded at startup; `valid: false`. With the Agent already loaded, a graph selector warns `GRAPH_TRACE_REQUIRED_AT_STARTUP`.
+  - `startup_required`: a CUDA Graph selector needs the Agent loaded at startup; `valid: false`. With the Agent already loaded, a graph selector warns `GRAPH_TRACE_REQUIRED_AT_STARTUP`.
+- An NVTX selector on a target that may not have started with `NVTX_INJECTION64_PATH` (the Agent is not loaded, or was injected) warns `NVTX_ATTACHED_AFTER_START`.
 - The CUDA major comes from the target's loaded `libcupti` (by file name, or by SONAME for calendar-versioned files), or from its `libcudart` when no CUPTI is loaded. A `libcudart` of another major beside a loaded `libcupti` gives the warning `EXTRA_CUDA_RUNTIME`. A major other than 12 or 13, or two majors of the deciding library, returns `UNSUPPORTED_CUDA_VERSION`.
 
 ## Correlation policies
@@ -133,7 +136,7 @@ A read-only check of target identity, probe resolution, CUDA filters, correlatio
 
 `stream-order` records all GPU activity, uses 6 of the 8 Agent filters, and warns `STREAM_ORDER_CAPTURES_ALL_ACTIVITY`. Overlapping ends, tied successors, and names too truncated to decide the selector are marked ambiguous.
 
-`exact` never pairs an end that precedes its start. When a CUDA API call and its GPU activity share a correlation ID but the GPU clock drifted behind the host clock, the pair counts as unmatched and the result warns `CLOCK_INVERTED_PAIRS` with the count and the largest inversion; if no pair is left, `measure` fails with `CLOCK_ALIGNMENT_FAILED`.
+`exact` never pairs an end that precedes its start. When a CUDA API call and its GPU activity share a correlation ID but the GPU clock drifted behind the host clock, the pair counts as unmatched and the result warns `CLOCK_INVERTED_PAIRS` with the count and the largest inversion; if no pair is left, `measure` fails with `CLOCK_ALIGNMENT_FAILED`. Activity CUPTI's clock places before the capture is left out and warned as `CUPTI_RECORDS_BEFORE_ARM`; if nothing else is left, `measure` fails with `CLOCK_ALIGNMENT_FAILED`.
 
 ## `measure`
 
@@ -156,10 +159,15 @@ xprobe measure --pid 4242 \
 xprobe measure --pid 4242 \
   --from python:gc_start --to python:gc_end --match exact --samples 100 --max-events 1000
 
-# NVTX range (target started with NVTX_INJECTION64_PATH)
+# NVTX range (torch.cuda.nvtx.range_push("forward") / range_pop())
 xprobe measure --pid 4242 \
   --from 'cuda:nvtx_range_start:name~^forward$' \
   --to 'cuda:nvtx_range_end:name~^forward$' --match exact --samples 100 --max-events 1000
+
+# NVTX range in one domain (nvtx.annotate("step", domain="serving"))
+xprobe measure --pid 4242 \
+  --from 'cuda:nvtx_range_start:domain=serving:name~^step$' \
+  --to 'cuda:nvtx_range_end:domain=serving:name~^step$' --match exact --samples 100 --max-events 1000
 
 # CUDA Graph replay time (target started with XPROBE_CUPTI_GRAPH_TRACE=1)
 xprobe measure --pid 4242 --from 'cuda:graph_start' --to 'cuda:graph_end' \
@@ -287,7 +295,8 @@ Results follow `schemas/trigger-result.schema.json` (schema `3.0`).
 - CUDA endpoints find the Agent from `--agent`, then `XPROBE_CUPTI_AGENT_PATH`, then `../lib/xprobe/cuda12|cuda13`, `../libexec/xprobe/cuda12|cuda13`, and `<exe_dir>/cuda12|cuda13` next to the CLI, then the matching build path. A preloaded `libxprobe-cupti.so` also reads `XPROBE_CUPTI_SOCKET` (control socket path) and, for standalone offline export, `XPROBE_CUPTI_OUTPUT` and `XPROBE_CUPTI_MAX_RECORDS`.
 - One xprobe session owns the Agent at a time. While it runs, another `measure` on the same target fails with `CUPTI_AGENT_BUSY` and leaves the capture alone; combine edges into one measurement graph instead. If torch.profiler or an Nsight tool holds the target's CUPTI subscriber, `measure` fails with `CUPTI_NOT_AVAILABLE` and a hint naming them.
 - Live injection needs Linux x86_64, the same mount namespace as the target, and ptrace permission. It prints a warning to stderr and emits `CUPTI_AGENT_INJECTED`. On stop it disables CUPTI and removes its private socket while leaving the `.so` mapped (on CUPTI < 13.0.1 it briefly quiesces `cuGraphLaunch` while disabling kernel activity; see [Upstream CUPTI behavior](cupti-agent.md#upstream-cupti-behavior)). A later `measure` reuses the mapped Agent, even if its file was deleted. `validate` warns `CUPTI_AGENT_ALREADY_LOADED` with `agent_path` and `file_deleted` when a target holds an Agent; see [CUPTI Agent](cupti-agent.md) for what it keeps.
-- NVTX thread ranges are tracked by `(tid, push_level)` and process ranges by `range_id` across threads (`start_tid`). ASCII `PushA`/`StartA` and the `Ex` forms are supported; wide and registered strings and CUPTI Range Profiling are not.
+- NVTX thread ranges are tracked by `(tid, domain handle, push_level)` and process ranges by `range_id` across threads (`start_tid`). `PushA`/`StartA`, the `Ex` forms, and their `Domain` forms are supported, with ASCII or registered-string names; wide-string names, marks, and CUPTI Range Profiling are not.
+- `NVTX_ATTACHED_AFTER_START`: the Agent attached the target's NVTX libraries at `ARM` (see above). `NVTX_RANGES_UNNAMED` (`details.unnamed_ranges`): ranges whose name the Agent could not read, never matched by a name selector. `NVTX_DOMAIN_UNKNOWN` (`details.unknown_domain_ranges`): ranges the Agent did not record because it did not record their domain (more than 255 domain names, a name over 127 bytes, or more than 4096 domain handles, as in a target that calls `nvtxDomainCreateA` for every range).
 
 ### Artifacts and offline input
 
