@@ -48,7 +48,8 @@ use inventory::{
 };
 use live::{
     LiveMeasureRequest, apply_collection_summary, collect_live_aggregate, collect_live_measurement,
-    match_policy_name, reject_incomplete_capture,
+    kernel_selector_clues, kernel_selector_warning_set, match_policy_name,
+    reject_incomplete_capture,
 };
 use render::{
     print_check, print_discovery_result, print_human_report, print_measurement_result,
@@ -951,9 +952,18 @@ fn measure_completed_inputs(
         ..options.clone()
     };
     let mut result = measure(&capture.events, &options).map_err(|error| {
-        measurement_failure(&error, &options, &capture.events, true)
-            .with_artifact_capture(record.clone())
+        let failure = measurement_failure(&error, &options, &capture.events, true)
+            .with_artifact_capture(record.clone());
+        if failure.code == ErrorCode::NoMatchedSamples {
+            kernel_selector_clues(failure, &capture.events, None)
+        } else {
+            failure
+        }
     })?;
+    result.warnings.extend(kernel_selector_warning_set([
+        options.start_selector.as_str(),
+        options.end_selector.as_str(),
+    ]));
     apply_collection_summary(&mut result, &capture);
     xprobe_correlator::apply_coverage(&mut result, coverage);
     result.collection.wall_clock = record.as_ref().and_then(|record| record.wall_clock);
