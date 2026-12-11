@@ -160,7 +160,7 @@ def assert_triage(triage: dict, pid: int) -> None:
     statuses = {source["source"]: source["status"] for source in triage["sources"]}
     assert set(statuses) == EXPECTED_SOURCES, statuses
     collected = {name for name, status in statuses.items() if status == "collected"}
-    assert collected >= EXPECTED_SOURCES - {"cgroup"}, statuses
+    assert collected >= EXPECTED_SOURCES - {"cgroup"}, triage["sources"]
     # The PyTorch workload is CPython: its GIL holder is sampled externally.
     assert triage["python_hotspots"], triage["python_hotspots"]
     assert triage["gil_released_proportion"] is not None
