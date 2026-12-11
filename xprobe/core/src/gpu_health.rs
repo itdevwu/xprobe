@@ -121,7 +121,7 @@ fn parse_row(line: &str) -> Result<DeviceSample, GpuHealthError> {
         utilization_pct: optional(fields[2]).map_err(|()| invalid())?,
         memory_utilization_pct: optional(fields[3]).map_err(|()| invalid())?,
         clock_event_reasons: optional_hex(fields[4]).map_err(|()| invalid())?,
-        temperature_c: optional(fields[5]).map_err(|()| invalid())?,
+        temperature_c: optional_degrees(fields[5]).map_err(|()| invalid())?,
         power_w: optional(fields[6]).map_err(|()| invalid())?,
         pcie_generation: pair(
             optional(fields[7]).map_err(|()| invalid())?,
@@ -140,6 +140,19 @@ fn optional<T: std::str::FromStr>(field: &str) -> Result<Option<T>, ()> {
         return Ok(None);
     }
     field.parse().map(Some).map_err(|_| ())
+}
+
+/// Whole degrees: driver 621.47 prints `temperature.gpu` with two decimals
+/// ("50.00"), earlier drivers an integer.
+fn optional_degrees(field: &str) -> Result<Option<u32>, ()> {
+    let Some(degrees) = optional::<f64>(field)? else {
+        return Ok(None);
+    };
+    if !degrees.is_finite() || !(0.0..=1000.0).contains(&degrees) {
+        return Err(());
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(Some(degrees.round() as u32))
 }
 
 fn optional_hex(field: &str) -> Result<Option<u64>, ()> {
@@ -244,6 +257,10 @@ mod tests {
         assert_eq!(partial.clock_event_reasons, None);
         assert_eq!(partial.power_w, None);
         assert!(parse_row("0, GPU-a, high, 0, 0x0, 1, 1, 1, 1, 1, 1").is_err());
+        let decimal =
+            parse_row("0, GPU-a, 48, 3, 0x0000000000000000, 50.50, 48.93, 4, 4, 8, 16").unwrap();
+        assert_eq!(decimal.temperature_c, Some(51));
+        assert!(parse_row("0, GPU-a, 48, 3, 0x0, -5.0, 48.93, 4, 4, 8, 16").is_err());
         assert!(parse_row("0, GPU-a, 1").is_err());
     }
 
