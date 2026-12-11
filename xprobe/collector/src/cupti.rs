@@ -46,6 +46,15 @@ const FEATURE_RING_RECORDS: u32 = 1 << 6;
 const FEATURE_DEVICE_TABLE: u32 = 1 << 7;
 const FEATURE_GRAPH_TRACE: u32 = 1 << 8;
 const FEATURE_KERNEL_ACTIVITY_ON: u32 = 1 << 9;
+const FEATURE_NVTX_TABLE: u32 = 1 << 10;
+const FEATURE_NVTX_ATTACHED: u32 = 1 << 11;
+const FEATURE_CLOCK_TABLE: u32 = 1 << 12;
+const CLOCK_TABLE_SIZE: usize = 16;
+/// NVTX table: domain count, entry size, unnamed-range count, then entries.
+const NVTX_TABLE_HEADER: usize = 24;
+const NVTX_DOMAIN_ENTRY_SIZE: usize = 136;
+const MAX_NVTX_DOMAINS: usize = 255;
+/// Domain ID of a range whose domain the Agent's table never saw.
 /// Device table: count and entry size, then 32-byte entries.
 const DEVICE_TABLE_HEADER: usize = 8;
 const DEVICE_ENTRY_SIZE: usize = 48;
@@ -134,7 +143,10 @@ const SUPPORTED_FEATURES: u32 = FEATURE_DEVICE_TABLE
     | FEATURE_PEER_MEMCPY
     | FEATURE_RING_RECORDS
     | FEATURE_GRAPH_TRACE
-    | FEATURE_KERNEL_ACTIVITY_ON;
+    | FEATURE_KERNEL_ACTIVITY_ON
+    | FEATURE_NVTX_TABLE
+    | FEATURE_NVTX_ATTACHED
+    | FEATURE_CLOCK_TABLE;
 const UNKNOWN_U32: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,11 +287,40 @@ pub enum KernelActivityAfterStop {
     LeftOn,
 }
 
+/// Activity the capture left out because CUPTI's clock placed it before ARM
+/// or after STOP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CuptiClockReport {
+    pub records_before_arm: u64,
+    pub records_after_stop: u64,
+}
+
+/// How NVTX calls reach the Agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvtxRouting {
+    /// The Agent records no NVTX ranges.
+    Inactive,
+    /// The target started with `NVTX_INJECTION64_PATH` set to the Agent.
+    Startup,
+    /// The Agent attached the target's NVTX libraries at ARM: ranges opened,
+    /// strings registered, and domains created before then are missing or
+    /// unnamed.
+    AttachedAfterStart,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CuptiCapture {
-    pub nvtx_callbacks_active: bool,
+    pub nvtx_routing: NvtxRouting,
     /// Whether kernel activity is still enabled after this capture stopped.
     pub kernel_activity_after_stop: KernelActivityAfterStop,
+    /// NVTX ranges the capture saw without a readable name: a registered
+    /// string registered before the Agent saw it, or a wide-character name.
+    pub nvtx_unnamed_ranges: u64,
+    /// NVTX ranges the Agent did not record because it did not record their
+    /// domain (too many domains or handles, or a name over 127 bytes).
+    pub nvtx_unknown_domain_ranges: u64,
+    /// Activity left out by time.
+    pub clock: CuptiClockReport,
     /// Peer-to-peer copies (CUPTI `MEMCPY2`) were captured with other copies.
     pub peer_memcpy_captured: bool,
     /// Records came from a ring; a larger `record_offset` than requested
@@ -329,6 +370,13 @@ pub enum CuptiStopReason {
     /// A CUDA Graph capture on CUDA 12 was asked for a snapshot; there graph
     /// records arrive only at STOP.
     GraphSnapshotUnsupported,
+    /// NVTX ranges were asked for, but no NVTX library is routed to the Agent
+    /// and none it could attach is loaded.
+    NvtxUnavailable,
+    /// CUPTI refused to attach a loaded NVTX library.
+    NvtxAttachFailed,
+    /// `NVTX_INJECTION64_PATH` loads another NVTX tool.
+    NvtxOtherTool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,6 +394,8 @@ pub enum CuptiDecodeError {
     },
     InvalidRecordSize(u32),
     InvalidDeviceTable(&'static str),
+    InvalidNvtxTable(&'static str),
+    InvalidClockTable,
     CaptureLengthOverflow,
     InvalidCaptureLength {
         expected: usize,
@@ -417,6 +467,12 @@ impl fmt::Display for CuptiDecodeError {
                     formatter,
                     "CUPTI capture device table is invalid: {problem}"
                 )
+            }
+            Self::InvalidNvtxTable(problem) => {
+                write!(formatter, "CUPTI capture NVTX table is invalid: {problem}")
+            }
+            Self::InvalidClockTable => {
+                write!(formatter, "CUPTI capture clock table is truncated")
             }
             Self::InvalidRecordSize(size) => {
                 write!(
@@ -733,6 +789,21 @@ pub fn decode_capture(bytes: &[u8], session_id: &str) -> Result<CuptiCapture, Cu
     } else {
         (Vec::new(), HEADER_SIZE)
     };
+    let nvtx = if feature_flags & FEATURE_NVTX_TABLE != 0 {
+        decode_nvtx_table(bytes, payload_start)?
+    } else {
+        NvtxTable {
+            domains: BTreeMap::new(),
+            unnamed_ranges: 0,
+            unknown_domain_ranges: 0,
+            end: payload_start,
+        }
+    };
+    let (clock, payload_start) = if feature_flags & FEATURE_CLOCK_TABLE != 0 {
+        decode_clock_table(bytes, nvtx.end)?
+    } else {
+        (CuptiClockReport::default(), nvtx.end)
+    };
     let payload_size = record_count
         .checked_mul(RECORD_SIZE)
         .ok_or(CuptiDecodeError::CaptureLengthOverflow)?;
@@ -761,6 +832,7 @@ pub fn decode_capture(bytes: &[u8], session_id: &str) -> Result<CuptiCapture, Cu
         record_offset,
         session_id,
         feature_flags,
+        &nvtx.domains,
     )?;
 
     let agent_dropped_records = read_u64(bytes, 56);
@@ -769,7 +841,10 @@ pub fn decode_capture(bytes: &[u8], session_id: &str) -> Result<CuptiCapture, Cu
         .checked_add(cupti_dropped_records)
         .ok_or(CuptiDecodeError::CounterOverflow)?;
     Ok(CuptiCapture {
-        nvtx_callbacks_active: feature_flags & FEATURE_NVTX_RECORDS != 0,
+        nvtx_routing: nvtx_routing(feature_flags),
+        nvtx_unnamed_ranges: nvtx.unnamed_ranges,
+        nvtx_unknown_domain_ranges: nvtx.unknown_domain_ranges,
+        clock,
         kernel_activity_after_stop: if feature_flags & FEATURE_KERNEL_ACTIVITY_ON != 0 {
             KernelActivityAfterStop::LeftOn
         } else {
@@ -858,6 +933,91 @@ fn decode_device_table(
     Ok((devices, end))
 }
 
+const fn nvtx_routing(feature_flags: u32) -> NvtxRouting {
+    if feature_flags & FEATURE_NVTX_RECORDS == 0 {
+        NvtxRouting::Inactive
+    } else if feature_flags & FEATURE_NVTX_ATTACHED != 0 {
+        NvtxRouting::AttachedAfterStart
+    } else {
+        NvtxRouting::Startup
+    }
+}
+
+/// The clock table at `start`, and where the records begin.
+fn decode_clock_table(
+    bytes: &[u8],
+    start: usize,
+) -> Result<(CuptiClockReport, usize), CuptiDecodeError> {
+    let table = bytes
+        .get(start..start + CLOCK_TABLE_SIZE)
+        .ok_or(CuptiDecodeError::InvalidClockTable)?;
+    Ok((
+        CuptiClockReport {
+            records_before_arm: read_u64(table, 0),
+            records_after_stop: read_u64(table, 8),
+        },
+        start + CLOCK_TABLE_SIZE,
+    ))
+}
+
+/// The NVTX table after the device table.
+struct NvtxTable {
+    domains: BTreeMap<u32, String>,
+    unnamed_ranges: u64,
+    unknown_domain_ranges: u64,
+    /// Where the records begin.
+    end: usize,
+}
+
+fn decode_nvtx_table(bytes: &[u8], start: usize) -> Result<NvtxTable, CuptiDecodeError> {
+    let table = bytes
+        .get(start..start + NVTX_TABLE_HEADER)
+        .ok_or(CuptiDecodeError::InvalidNvtxTable("truncated table header"))?;
+    let count = read_u32(table, 0) as usize;
+    if read_u32(table, 4) as usize != NVTX_DOMAIN_ENTRY_SIZE {
+        return Err(CuptiDecodeError::InvalidNvtxTable("unexpected entry size"));
+    }
+    if count > MAX_NVTX_DOMAINS {
+        return Err(CuptiDecodeError::InvalidNvtxTable(
+            "domain count out of range",
+        ));
+    }
+    let unnamed_ranges = read_u64(table, 8);
+    let unknown_domain_ranges = read_u64(table, 16);
+    let entries_start = start + NVTX_TABLE_HEADER;
+    let end = entries_start + count * NVTX_DOMAIN_ENTRY_SIZE;
+    let entries = bytes
+        .get(entries_start..end)
+        .ok_or(CuptiDecodeError::InvalidNvtxTable("truncated entries"))?;
+    let mut domains = BTreeMap::new();
+    for (entry, expected_id) in entries.chunks_exact(NVTX_DOMAIN_ENTRY_SIZE).zip(1..) {
+        if read_u32(entry, 0) != expected_id {
+            return Err(CuptiDecodeError::InvalidNvtxTable(
+                "domain IDs are not 1..count",
+            ));
+        }
+        // The Agent records only domains whose whole name fits.
+        if read_u32(entry, 4) != 1 {
+            return Err(CuptiDecodeError::InvalidNvtxTable(
+                "domain name is incomplete",
+            ));
+        }
+        let name_bytes = &entry[8..];
+        let length = name_bytes.iter().position(|byte| *byte == 0).ok_or(
+            CuptiDecodeError::InvalidNvtxTable("domain name is not terminated"),
+        )?;
+        let name = str::from_utf8(&name_bytes[..length])
+            .map_err(|_| CuptiDecodeError::InvalidNvtxTable("domain name is not UTF-8"))?;
+        domains.insert(expected_id, name.to_owned());
+    }
+    Ok(NvtxTable {
+        domains,
+        unnamed_ranges,
+        unknown_domain_ranges,
+        end,
+    })
+}
+
 /// The magic, ABI, sizes, and feature flags of a capture header.
 fn check_header(bytes: &[u8]) -> Result<u32, CuptiDecodeError> {
     if bytes.len() < HEADER_SIZE {
@@ -925,6 +1085,7 @@ fn decode_payload(
     record_offset: u64,
     session_id: &str,
     feature_flags: u32,
+    nvtx_domains: &BTreeMap<u32, String>,
 ) -> Result<(Vec<Event>, Vec<CuptiAggregateGroup>), CuptiDecodeError> {
     if feature_flags & FEATURE_AGGREGATE_RECORDS != 0 {
         let mut groups = Vec::with_capacity(record_count);
@@ -936,7 +1097,13 @@ fn decode_payload(
 
     let mut events = Vec::with_capacity(record_count);
     for (index, record) in records.chunks_exact(RECORD_SIZE).enumerate() {
-        events.push(decode_record(record, index, session_id, feature_flags)?);
+        events.push(decode_record(
+            record,
+            index,
+            session_id,
+            feature_flags,
+            nvtx_domains,
+        )?);
     }
     events.sort_by_key(|event| event.timestamp_ns);
     let mut sequence = record_offset;
@@ -1067,6 +1234,9 @@ fn decode_stop_reason(value: u32) -> Result<CuptiStopReason, CuptiDecodeError> {
         7 => Ok(CuptiStopReason::SubscriberConflict),
         8 => Ok(CuptiStopReason::GraphTraceUnavailable),
         9 => Ok(CuptiStopReason::GraphSnapshotUnsupported),
+        10 => Ok(CuptiStopReason::NvtxUnavailable),
+        11 => Ok(CuptiStopReason::NvtxAttachFailed),
+        12 => Ok(CuptiStopReason::NvtxOtherTool),
         _ => Err(CuptiDecodeError::InvalidStopReason(value)),
     }
 }
@@ -1125,6 +1295,7 @@ fn decode_record(
     index: usize,
     session_id: &str,
     feature_flags: u32,
+    nvtx_domains: &BTreeMap<u32, String>,
 ) -> Result<Event, CuptiDecodeError> {
     let kind = read_u32(record, 8);
     let (source, event_type) = decode_record_kind(kind, index, feature_flags)?;
@@ -1160,7 +1331,7 @@ fn decode_record(
         (timestamp_raw, ClockDomain::Cupti, None)
     };
     let attributes = record_attributes(record, index, kind, name, feature_flags, unknown_start)?;
-    let nvtx = decode_nvtx_event(record, index, is_nvtx, name)?;
+    let nvtx = decode_nvtx_event(record, index, is_nvtx, name, nvtx_domains)?;
 
     Ok(Event {
         schema_version: SchemaVersion::current(),
@@ -1264,6 +1435,7 @@ fn decode_nvtx_event(
     index: usize,
     is_nvtx: bool,
     name: &str,
+    nvtx_domains: &BTreeMap<u32, String>,
 ) -> Result<Option<NvtxEvent>, CuptiDecodeError> {
     if !is_nvtx {
         return Ok(None);
@@ -1299,12 +1471,23 @@ fn decode_nvtx_event(
             message: "name completeness flag is not boolean",
         });
     }
+    let domain =
+        match read_u32(record, 64) {
+            0 => None,
+            id => Some(nvtx_domains.get(&id).cloned().ok_or(
+                CuptiDecodeError::InvalidNvtxRecord {
+                    index,
+                    message: "domain ID is missing from the NVTX table",
+                },
+            )?),
+        };
     Ok(Some(NvtxEvent {
         name: name.to_owned(),
         name_complete: name_complete != 0,
         range_kind,
         range_id,
         start_tid,
+        domain,
     }))
 }
 
@@ -1506,7 +1689,93 @@ mod tests {
         record[52..56].copy_from_slice(&range_kind.to_le_bytes());
         record[56..60].copy_from_slice(&start_tid.to_le_bytes());
         record[60..64].copy_from_slice(&name_complete.to_le_bytes());
+        // The default NVTX domain.
+        record[64..68].copy_from_slice(&0_u32.to_le_bytes());
         record
+    }
+
+    /// An NVTX capture with an NVTX table of `domains` (IDs 1..) and
+    /// `unnamed` ranges.
+    fn nvtx_table_capture(
+        records: &[[u8; RECORD_SIZE]],
+        domains: &[&str],
+        unnamed: u64,
+        unknown_domain: u64,
+    ) -> Vec<u8> {
+        let plain = capture(records);
+        let mut bytes = plain[..HEADER_SIZE].to_vec();
+        let flags = super::FEATURE_NVTX_RECORDS | super::FEATURE_NVTX_TABLE;
+        bytes[20..24].copy_from_slice(&flags.to_le_bytes());
+        bytes.extend_from_slice(&u32::try_from(domains.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(&136_u32.to_le_bytes());
+        bytes.extend_from_slice(&unnamed.to_le_bytes());
+        bytes.extend_from_slice(&unknown_domain.to_le_bytes());
+        for (domain, id) in domains.iter().zip(1_u32..) {
+            let mut entry = [0_u8; 136];
+            entry[0..4].copy_from_slice(&id.to_le_bytes());
+            entry[4..8].copy_from_slice(&1_u32.to_le_bytes());
+            entry[8..8 + domain.len()].copy_from_slice(domain.as_bytes());
+            bytes.extend_from_slice(&entry);
+        }
+        bytes.extend_from_slice(&plain[HEADER_SIZE..]);
+        bytes
+    }
+
+    #[test]
+    fn decodes_the_clock_table() {
+        let plain = capture(&[]);
+        let mut bytes = plain[..HEADER_SIZE].to_vec();
+        bytes[20..24].copy_from_slice(&super::FEATURE_CLOCK_TABLE.to_le_bytes());
+        bytes.extend_from_slice(&7_u64.to_le_bytes());
+        bytes.extend_from_slice(&2_u64.to_le_bytes());
+        let decoded = decode_capture(&bytes, "xp_test").unwrap();
+        assert_eq!(
+            decoded.clock,
+            super::CuptiClockReport {
+                records_before_arm: 7,
+                records_after_stop: 2,
+            }
+        );
+        assert!(matches!(
+            decode_capture(&bytes[..bytes.len() - 1], "xp_test"),
+            Err(CuptiDecodeError::InvalidClockTable)
+        ));
+    }
+
+    #[test]
+    fn decodes_nvtx_domains_and_unnamed_ranges() {
+        let thread_id = (1235_u64 << 32) | (1 << 16);
+        let mut start = nvtx_record(9, 100, thread_id, 1, 1235, 1, "step");
+        start[64..68].copy_from_slice(&1_u32.to_le_bytes());
+        let mut end = nvtx_record(10, 180, thread_id, 1, 1235, 1, "step");
+        end[64..68].copy_from_slice(&1_u32.to_le_bytes());
+        let plain = nvtx_record(9, 200, 1235_u64 << 32, 1, 1235, 1, "other");
+        let decoded = decode_capture(
+            &nvtx_table_capture(&[start, end, plain], &["serving"], 3, 4),
+            "xp_test",
+        )
+        .unwrap();
+        assert_eq!(decoded.nvtx_unnamed_ranges, 3);
+        assert_eq!(decoded.nvtx_unknown_domain_ranges, 4);
+        let domains = decoded
+            .events
+            .iter()
+            .map(|event| event.nvtx.as_ref().unwrap().domain.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(domains, [Some("serving"), Some("serving"), None]);
+
+        // A domain ID the table does not list is malformed.
+        let mut stray = nvtx_record(9, 100, thread_id, 1, 1235, 1, "step");
+        stray[64..68].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(matches!(
+            decode_capture(&nvtx_table_capture(&[stray], &["serving"], 0, 0), "xp_test"),
+            Err(CuptiDecodeError::InvalidNvtxRecord { .. })
+        ));
+        let truncated = nvtx_table_capture(&[], &["serving"], 0, 0);
+        assert!(matches!(
+            decode_capture(&truncated[..truncated.len() - 1], "xp_test"),
+            Err(CuptiDecodeError::InvalidNvtxTable(_))
+        ));
     }
 
     #[test]
@@ -1648,7 +1917,7 @@ mod tests {
         )
         .expect("NVTX capture must decode");
 
-        assert!(decoded.nvtx_callbacks_active);
+        assert_eq!(decoded.nvtx_routing, super::NvtxRouting::Startup);
         assert_eq!(decoded.events[0].event_type, EventType::NvtxRangeStart);
         assert_eq!(decoded.events[0].clock_domain, ClockDomain::HostMonotonic);
         assert!(decoded.events[0].cuda.is_none());
@@ -1823,10 +2092,10 @@ mod tests {
     #[test]
     fn rejects_unknown_feature_flags() {
         let mut bytes = capture(&[]);
-        bytes[20..24].copy_from_slice(&1024_u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&8192_u32.to_le_bytes());
         assert_eq!(
             decode_capture(&bytes, "xp_test"),
-            Err(CuptiDecodeError::UnsupportedFeatureFlags(1024))
+            Err(CuptiDecodeError::UnsupportedFeatureFlags(8192))
         );
     }
 

@@ -38,7 +38,17 @@ enum xprobe_cupti_feature {
     /* Kernel activity is still enabled after this capture stopped: CUPTI
      * before 13.0.1 could not turn it off safely (see the Agent docs), so
      * CUPTI keeps tracing kernels until the next capture turns it off. */
-    XPROBE_CUPTI_FEATURE_KERNEL_ACTIVITY_ON = 1U << 9
+    XPROBE_CUPTI_FEATURE_KERNEL_ACTIVITY_ON = 1U << 9,
+    /* An NVTX table follows the device table (or the header without one):
+     * the NVTX domains NVTX records name by ID, and how many ranges the
+     * capture saw without a readable name. */
+    XPROBE_CUPTI_FEATURE_NVTX_TABLE = 1U << 10,
+    /* The Agent attached NVTX after the target started (no
+     * NVTX_INJECTION64_PATH): ranges opened, strings registered, and domains
+     * created before the attach are missing or unnamed. */
+    XPROBE_CUPTI_FEATURE_NVTX_ATTACHED = 1U << 11,
+    /* A clock table follows the NVTX table (or the tables before it). */
+    XPROBE_CUPTI_FEATURE_CLOCK_TABLE = 1U << 12
 };
 
 enum xprobe_cupti_capture_mode {
@@ -90,7 +100,16 @@ enum xprobe_cupti_stop_reason {
     /* A CUDA Graph capture was asked for a snapshot on CUPTI before 13.0:
      * its default flush stops returning graph records, and a forced flush
      * with graph tracing on corrupts memory, so only STOP delivers them. */
-    XPROBE_CUPTI_STOP_GRAPH_SNAPSHOT_UNSUPPORTED = 9
+    XPROBE_CUPTI_STOP_GRAPH_SNAPSHOT_UNSUPPORTED = 9,
+    /* ARM asked for NVTX ranges, but no NVTX library is routed to the Agent
+     * and none it could attach is loaded. */
+    XPROBE_CUPTI_STOP_NVTX_UNAVAILABLE = 10,
+    /* CUPTI refused to attach a loaded NVTX library; the target's stderr
+     * names it. */
+    XPROBE_CUPTI_STOP_NVTX_ATTACH_FAILED = 11,
+    /* NVTX_INJECTION64_PATH loads another NVTX tool, which owns the target's
+     * NVTX: the Agent does not attach over it. */
+    XPROBE_CUPTI_STOP_NVTX_OTHER_TOOL = 12
 };
 
 enum xprobe_cupti_control_command {
@@ -235,11 +254,43 @@ struct xprobe_cupti_aggregate_record {
  *
  * For NVTX records, grid_x/grid_y hold the low/high halves of the range ID,
  * grid_z is 1 for a thread range or 2 for a process range, block_x is the
- * thread that started the range, and block_y reports whether name is complete.
+ * thread that started the range, block_y reports whether name is complete,
+ * and block_z is the range's NVTX domain ID: 0 for the default domain, an ID
+ * from the NVTX table otherwise. A thread range ID is the thread ID in the
+ * high 32 bits, then the Agent's key for the domain handle in bits 16-31 (0
+ * for the default domain) and the push level below: each domain handle keeps
+ * its own push stack.
  *
  * For CUDA Graph records, grid_x holds the graph ID; correlation_id is the
  * graph launch's.
  */
+
+/* With XPROBE_CUPTI_FEATURE_NVTX_TABLE, the table header and domain_count
+ * entries follow the device table, before the records. */
+struct xprobe_cupti_nvtx_table {
+    uint32_t domain_count;
+    uint32_t entry_size;
+    /* Ranges the capture saw whose name it could not read: a registered
+     * string registered before the Agent saw it, or a wide-character name. */
+    uint64_t unnamed_ranges;
+    /* Ranges the capture did not record because the Agent did not record
+     * their domain handle: more than 255 domain names, a name longer than
+     * 127 bytes, or a full handle table. */
+    uint64_t unknown_domain_ranges;
+};
+
+/* With XPROBE_CUPTI_FEATURE_CLOCK_TABLE, after the NVTX table: activity the
+ * capture left out because CUPTI's clock placed it before ARM or after STOP. */
+struct xprobe_cupti_clock_table {
+    uint64_t records_before_arm;
+    uint64_t records_after_stop;
+};
+
+struct xprobe_cupti_nvtx_domain_entry {
+    uint32_t domain_id;
+    uint32_t name_complete;
+    char name[XPROBE_CUPTI_NAME_LENGTH];
+};
 
 unsigned int xprobe_cupti_agent_abi_version(void);
 int xprobe_cupti_agent_initialize(void);

@@ -72,9 +72,10 @@ def read_capture(path: pathlib.Path) -> tuple[dict[str, int], list[dict[str, int
     assert header["abi_version"] == 4
     assert header["header_size"] == HEADER.size
     assert header["record_size"] == RECORD.size
-    # Transfer records (2) and the device table (128) are always present;
-    # host-monotonic time (1) and peer copies (32) depend on the capture.
-    assert header["feature_flags"] & ~(1 | 32) == 2 | 16 | 128, header
+    # Transfer records (2), memory kinds (16), the device table (128), and
+    # the clock table (4096) are always present; host-monotonic time (1) and
+    # peer copies (32) depend on the capture.
+    assert header["feature_flags"] & ~(1 | 32) == 2 | 16 | 128 | 4096, header
     count, entry_size = struct.unpack_from("<2I", data, HEADER.size)
     assert entry_size == 48 and 0 < count <= 64, (count, entry_size)
     header["device_uuids"] = [
@@ -82,6 +83,11 @@ def read_capture(path: pathlib.Path) -> tuple[dict[str, int], list[dict[str, int
         for index in range(count)
     ]
     start = HEADER.size + 8 + count * 48
+    # The clock table: records left out before ARM and after STOP.
+    before_arm, after_stop = struct.unpack_from("<QQ", data, start)
+    header["records_before_arm"] = before_arm
+    header["records_after_stop"] = after_stop
+    start += 16
     assert len(data) == start + header["record_count"] * RECORD.size
     records = [
         decode_record(data[offset : offset + RECORD.size])
