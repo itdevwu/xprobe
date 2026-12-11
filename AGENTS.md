@@ -39,9 +39,9 @@
 - `validate` is read-only. `measure` injects CUPTI only after validation
   reports `injection_required`, logs the mutation, and emits a JSON warning.
 - Stop CUPTI logically after collection; never `dlclose` the injected agent.
-- Initialize NVTX dispatch before the target's first NVTX call. Once
-  initialized, keep the CUPTI subscriber mapped and registered; logical stop
-  disables callback domains instead of unsubscribing.
+- Once NVTX dispatch is routed (at startup via `NVTX_INJECTION64_PATH` or
+  online when capture starts), keep the CUPTI subscriber mapped and registered;
+  logical stop disables callback domains instead of unsubscribing.
 - Correlate NVTX IDs in order: thread range keys reuse push levels, and a
   capture may end with one range open — keep earlier closed pairs and report
   only the trailing start as unmatched.

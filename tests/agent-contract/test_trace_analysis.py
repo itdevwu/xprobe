@@ -151,6 +151,9 @@ def main() -> None:
     check_capture_edges(script)
     check_running_marker(script)
     check_graph_replays(script)
+    check_busy_metrics_and_cross_stream_gaps(script)
+    check_nvtx_summary(script)
+    check_two_trace_diff(script)
 
 
 def graph_replay(sequence: int, start: int, end: int, correlation_id: int, graph_id: int) -> list[dict]:
@@ -534,6 +537,241 @@ def check_gaps_outliers_and_slices(script: pathlib.Path) -> None:
     assert "PYTHON_CLOCK_UNALIGNED" not in codes
     assert {"PYTHON_SAMPLES_OTHER_PROCESS", "CPU_SAMPLES_OTHER_PROCESS"} <= codes
     assert unsliced_python.returncode != 0 and "requires --slice-gap" in unsliced_python.stderr
+
+
+def nvtx_event(
+    sequence: int,
+    event_type: str,
+    timestamp_ns: int,
+    *,
+    name: str,
+    range_kind: str,
+    range_id: int,
+    tid: int,
+    start_tid: int | None = None,
+    domain: str | None = None,
+) -> dict:
+    payload = {
+        "name": name,
+        "name_complete": True,
+        "range_kind": range_kind,
+        "range_id": range_id,
+        "start_tid": tid if start_tid is None else start_tid,
+    }
+    if domain is not None:
+        payload["domain"] = domain
+    return {
+        "schema_version": "2.0",
+        "event_id": f"nvtx-{sequence}",
+        "sequence": sequence,
+        "event_type": event_type,
+        "pid": 1234,
+        "tid": tid,
+        "timestamp_ns": timestamp_ns,
+        "clock_domain": "host_monotonic",
+        "cuda": None,
+        "nvtx": payload,
+    }
+
+
+def check_busy_metrics_and_cross_stream_gaps(script: pathlib.Path) -> None:
+    """Short kernels, under-SM grids, small/pageable copies, and stream gaps
+    that overlap a competing kernel on another stream."""
+    pageable_copy = pair(
+        7,
+        "memcpy",
+        300_000,
+        320_000,
+        stream_id=7,
+        correlation_id=4,
+        memcpy_kind="HtoD",
+        bytes_count=64,
+    )
+    for item in pageable_copy:
+        item["attributes"] = {"src_memory": "pageable", "dst_memory": "device"}
+    pinned_copy = pair(
+        9,
+        "memcpy",
+        330_000,
+        350_000,
+        stream_id=7,
+        correlation_id=5,
+        memcpy_kind="HtoD",
+        bytes_count=65_536,
+    )
+    for item in pinned_copy:
+        item["attributes"] = {"src_memory": "pinned", "dst_memory": "device"}
+    events = [
+        # Stream 7 runs a short small-grid kernel, stalls 200 us while stream 9
+        # runs a large-grid kernel, then resumes with a full-SM kernel.
+        *pair(
+            1,
+            "kernel",
+            0,
+            4_000,
+            stream_id=7,
+            correlation_id=1,
+            kernel_name="tiny_prep",
+            grid=(4, 1, 1),
+            block=(128, 1, 1),
+        ),
+        *pair(
+            3,
+            "kernel",
+            204_000,
+            254_000,
+            stream_id=7,
+            correlation_id=2,
+            kernel_name="main_gemm",
+            grid=(256, 1, 1),
+            block=(128, 1, 1),
+        ),
+        *pair(
+            5,
+            "kernel",
+            2_000,
+            200_000,
+            stream_id=9,
+            correlation_id=3,
+            kernel_name="aux_work",
+            grid=(1024, 1, 1),
+            block=(128, 1, 1),
+        ),
+        *pageable_copy,
+        *pinned_copy,
+    ]
+    with tempfile.TemporaryDirectory(prefix="xprobe-trace-busy-") as directory:
+        trace = pathlib.Path(directory) / "busy.jsonl"
+        trace.write_text("".join(json.dumps(item) + "\n" for item in events))
+        without_sm = json.loads(
+            subprocess.run([script, trace], check=True, capture_output=True, text=True).stdout
+        )
+        with_sm = json.loads(
+            subprocess.run(
+                [script, trace, "--sm-count", "80", "--tiny-kernel-us", "10", "--small-memcpy-bytes", "1024"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
+    assert without_sm["kernels"]["under_sm_grid"] is None
+    short = with_sm["kernels"]["short_kernels"]
+    assert (short["count"], short["total_ns"], short["threshold_ns"]) == (1, 4_000, 10_000), short
+    under_sm = with_sm["kernels"]["under_sm_grid"]
+    assert (under_sm["sm_count"], under_sm["count"], under_sm["total_ns"], under_sm["with_grid_count"]) == (
+        80,
+        1,
+        4_000,
+        3,
+    ), under_sm
+    tiny = next(item for item in with_sm["kernels"]["by_name"] if item["name"] == "tiny_prep")
+    assert tiny["launch_variants"][0]["grid_blocks"] == 4
+    assert tiny["launch_variants"][0]["threads_per_block"] == 128
+
+    small_copies = with_sm["memcpy"]["small_copies"]
+    assert (small_copies["count"], small_copies["total_bytes"], small_copies["total_ns"]) == (
+        1,
+        64,
+        20_000,
+    ), small_copies
+    by_memory = {(item["kind"], item["src_memory"], item["dst_memory"]): item for item in with_sm["memcpy"]["by_memory"]}
+    assert by_memory[("HtoD", "pageable", "device")]["total_bytes"] == 64
+    assert by_memory[("HtoD", "pinned", "device")]["total_bytes"] == 65_536
+
+    stream7 = next(item for item in with_sm["streams"] if item["stream_id"] == 7)
+    biggest_gap = stream7["top_gaps"][0]
+    assert biggest_gap["gap_ns"] == 200_000
+    assert biggest_gap["other_streams_busy_ns"] == 196_000, biggest_gap
+    assert biggest_gap["concurrent_other_streams"][0] == {
+        "stream_id": 9,
+        "kind": "kernel",
+        "name": "aux_work",
+        "grid_blocks": 1024,
+        "overlap_ns": 196_000,
+    }, biggest_gap
+
+
+def check_nvtx_summary(script: pathlib.Path) -> None:
+    """NVTX thread and process ranges pair in order and group by (domain, name, kind)."""
+    events = [
+        nvtx_event(1, "nvtx_range_start", 100, name="step", range_kind="thread", range_id=1, tid=10),
+        nvtx_event(2, "nvtx_range_end", 180, name="step", range_kind="thread", range_id=1, tid=10),
+        # Reused thread range_id for a second step, plus a trailing open range.
+        nvtx_event(3, "nvtx_range_start", 200, name="step", range_kind="thread", range_id=1, tid=10),
+        nvtx_event(4, "nvtx_range_end", 250, name="step", range_kind="thread", range_id=1, tid=10),
+        nvtx_event(5, "nvtx_range_start", 300, name="step", range_kind="thread", range_id=1, tid=10),
+        # Process range in a named domain ending on a different thread.
+        nvtx_event(6, "nvtx_range_start", 110, name="req", range_kind="process", range_id=7, tid=20, domain="serving"),
+        nvtx_event(7, "nvtx_range_end", 310, name="req", range_kind="process", range_id=7, tid=30, start_tid=20, domain="serving"),
+    ]
+    with tempfile.TemporaryDirectory(prefix="xprobe-trace-nvtx-") as directory:
+        trace = pathlib.Path(directory) / "nvtx.jsonl"
+        trace.write_text("".join(json.dumps(item) + "\n" for item in events))
+        report = json.loads(
+            subprocess.run([script, trace], check=True, capture_output=True, text=True).stdout
+        )
+    nvtx = report["nvtx"]
+    assert (nvtx["paired_ranges"], nvtx["unmatched_starts"], nvtx["unmatched_ends"]) == (3, 1, 0), nvtx
+    assert nvtx["duration"]["total_ns"] == 330
+    assert [(item["domain"], item["name"], item["range_kind"], item["duration"]["total_ns"]) for item in nvtx["by_name"]] == [
+        ("serving", "req", "process", 200),
+        (None, "step", "thread", 130),
+    ], nvtx["by_name"]
+
+
+def check_two_trace_diff(script: pathlib.Path) -> None:
+    """--diff compares two separate captures across added, removed, and changed kernels,
+    copies, and NVTX ranges without requiring overlapping clocks."""
+    base_events = [
+        *pair(1, "kernel", 0, 1000, stream_id=7, correlation_id=1, kernel_name="gemm", grid=(64, 1, 1), block=(128, 1, 1)),
+        *pair(3, "kernel", 1000, 1500, stream_id=7, correlation_id=2, kernel_name="old_only", grid=(8, 1, 1), block=(64, 1, 1)),
+        nvtx_event(5, "nvtx_range_start", 0, name="step", range_kind="thread", range_id=1, tid=10),
+        nvtx_event(6, "nvtx_range_end", 1500, name="step", range_kind="thread", range_id=1, tid=10),
+    ]
+    cand_copy = pair(5, "memcpy", 10_002_600, 10_003_000, stream_id=7, correlation_id=3, memcpy_kind="DtoD", bytes_count=512)
+    for item in cand_copy:
+        item["attributes"] = {"src_memory": "device", "dst_memory": "device"}
+    cand_events = [
+        *pair(1, "kernel", 10_000_000, 10_002_000, stream_id=7, correlation_id=1, kernel_name="gemm", grid=(128, 1, 1), block=(128, 1, 1)),
+        *pair(3, "kernel", 10_002_000, 10_002_600, stream_id=7, correlation_id=2, kernel_name="new_kernel", grid=(32, 1, 1), block=(128, 1, 1)),
+        *cand_copy,
+        nvtx_event(7, "nvtx_range_start", 10_000_000, name="step", range_kind="thread", range_id=1, tid=10),
+        nvtx_event(8, "nvtx_range_end", 10_003_000, name="step", range_kind="thread", range_id=1, tid=10),
+        nvtx_event(9, "nvtx_range_start", 10_002_000, name="extra_phase", range_kind="thread", range_id=2, tid=10, domain="serving"),
+        nvtx_event(10, "nvtx_range_end", 10_002_600, name="extra_phase", range_kind="thread", range_id=2, tid=10, domain="serving"),
+    ]
+    with tempfile.TemporaryDirectory(prefix="xprobe-trace-diff-") as directory:
+        base_path = pathlib.Path(directory) / "base.jsonl"
+        cand_path = pathlib.Path(directory) / "cand.jsonl"
+        base_path.write_text("".join(json.dumps(item) + "\n" for item in base_events))
+        cand_path.write_text("".join(json.dumps(item) + "\n" for item in cand_events))
+        diff = json.loads(
+            subprocess.run(
+                [script, "--diff", base_path, cand_path, "--sm-count", "80"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
+        bad_arity = subprocess.run([script, "--diff", base_path], check=False, capture_output=True, text=True)
+        bad_combo = subprocess.run(
+            [script, "--diff", base_path, cand_path, "--slice-gap", "1"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    assert [item["name"] for item in diff["kernels"]["added"]] == ["new_kernel"], diff["kernels"]
+    assert [item["name"] for item in diff["kernels"]["removed"]] == ["old_only"], diff["kernels"]
+    assert diff["kernels"]["changed"][0]["name"] == "gemm"
+    assert diff["kernels"]["changed"][0]["delta_ns"] == 1000
+    assert diff["kernels"]["changed"][0]["ratio"] == 2.0
+    assert diff["summary"]["small_memcpy_count"]["delta"] == 1
+    assert diff["summary"]["under_sm_grid_time_share"]["base"] == 1.0
+    assert diff["memcpy"]["by_memory"][0]["delta_bytes"] == 512
+    assert [item["name"] for item in diff["nvtx"]["added"]] == ["extra_phase"]
+    assert diff["nvtx"]["changed"][0]["delta_ns"] == 1500
+    assert bad_arity.returncode != 0 and "exactly two traces" in bad_arity.stderr
+    assert bad_combo.returncode != 0 and "cannot be combined" in bad_combo.stderr
 
 
 if __name__ == "__main__":

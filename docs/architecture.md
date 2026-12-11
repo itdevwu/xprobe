@@ -57,7 +57,7 @@ xprobe has no daemon and no persistent session API. Each foreground `measure` ow
 - `injection_required` — valid when semantic checks pass; sets `target_mutation: true` and emits `TARGET_PROCESS_WILL_BE_MODIFIED`.
 - `startup_required` — a `cuda:graph_*` selector on a process that did not start with the Agent and graph tracing on; validation fails with an explicit issue because the Agent cannot trace graphs instantiated before it.
 
-An NVTX selector needs no restart: validation warns `NVTX_ATTACHED_AFTER_START` because, unless the target started with `NVTX_INJECTION64_PATH`, the Agent attaches to its NVTX libraries at `ARM`.
+An NVTX selector needs no restart: validation warns `NVTX_ATTACHED_AFTER_START` because, unless the target started with `NVTX_INJECTION64_PATH`, the Agent attaches to its NVTX libraries when capture starts.
 
 CPU sampling, syscall aggregation, and measurement graphs each have their own validation response shapes without attaching.
 
@@ -82,7 +82,7 @@ CPU sampling, syscall aggregation, and measurement graphs each have their own va
   - **Ring (`--trigger-*`)**: keeps the newest `--max-events` records in a ring protected by per-slot CAS ownership bits while the CLI evaluates device idle, stream gap, activity duration, or CUDA edge latency spans on each snapshot and writes `--pre-ms`/`--post-ms` windows around firing spans.
 - Online injection uses Linux x86_64 ptrace (same mount namespace required) to remotely call `malloc`, `free`, `dlopen`, `dlsym`, and `xprobe_cupti_agent_start`, restoring registers and touched stack words on every path. `STOP`/`CLOSE` disable CUPTI logically without ever calling `dlclose`.
 - Activity timestamps normalize to `CLOCK_MONOTONIC` when runtime alignment is verified; otherwise GPU-only spans stay in the `cupti` clock and cross CPU/GPU subtraction fails with `CLOCK_ALIGNMENT_FAILED`.
-- NVTX ranges are routed either from startup (`NVTX_INJECTION64_PATH`) or by attaching the target's NVTX libraries at `ARM`, which cannot name strings or domains registered before then; see [NVTX ranges](cupti-agent.md#nvtx-ranges).
+- NVTX ranges are routed either from startup (`NVTX_INJECTION64_PATH`) or by attaching the target's NVTX libraries when capture starts, which cannot name strings or domains registered before then; see [NVTX ranges](cupti-agent.md#nvtx-ranges).
 - Whole-graph CUDA Graph tracing requires the Agent at startup with `XPROBE_CUPTI_GRAPH_TRACE=1`, so it can trace every graph the target instantiates; see [CUDA Graph tracing](cupti-agent.md#cuda-graph-tracing).
 
 ### Triage snapshot (`--triage`)

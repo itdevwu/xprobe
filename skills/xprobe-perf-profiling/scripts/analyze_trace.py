@@ -2,13 +2,13 @@
 """Summarize bounded xprobe Event JSONL artifacts.
 
 For one artifact the report gives each GPU's time budget (busy, idle, compute,
-communication, transfers), ranks device idle gaps and stream gaps, optionally
-ranks the slowest pairs of a measurement result, and can list every event
-inside a time window ("vertical slice") around a gap, an outlier, or explicit
-timestamps. For several artifacts of one host, such as the ranks of a data- or
-tensor-parallel job, it compares those budgets over the window they share.
-Everything is descriptive: events inside a window are concurrent with it, and
-ranks that overlap in time are compared, not shown to cause each other.
+communication, transfers), kernel launch-geometry and duration distributions,
+memcpy bandwidth and memory-type splits, NVTX range totals, device idle gaps,
+stream gaps with concurrent activity on other streams, optional measurement
+outliers, and vertical time slices. With `--diff` on two traces it diffs
+separate captures (different batch sizes, configs, or before/after edits). With
+several traces and no `--diff` it compares per-GPU budgets over the window they
+share on one host. Everything is descriptive, not causal.
 """
 
 import argparse
@@ -21,6 +21,10 @@ import pathlib
 import re
 import sys
 
+
+ANALYSIS_VERSION = "1.8"
+DEFAULT_TINY_KERNEL_US = 10.0
+DEFAULT_SMALL_MEMCPY_BYTES = 1024
 
 ACTIVITY_TYPES = {
     "gpu_kernel_start": ("kernel", "start"),
@@ -83,6 +87,12 @@ def dimensions(cuda: dict, field: str) -> tuple[int, int, int] | None:
     if value is None:
         return None
     return (value["x"], value["y"], value["z"])
+
+
+def dimension_product(value: tuple[int, int, int] | None) -> int | None:
+    if value is None:
+        return None
+    return value[0] * value[1] * value[2]
 
 
 def activity_name(kind: str, cuda: dict) -> str:
@@ -149,6 +159,7 @@ def pair_activities(events: list[dict]) -> tuple[list[dict], int, int]:
                 "has a negative duration"
             )
         cuda = start.get("cuda") or {}
+        attributes = start.get("attributes") or {}
         intervals.append(
             {
                 "kind": kind,
@@ -167,7 +178,9 @@ def pair_activities(events: list[dict]) -> tuple[list[dict], int, int]:
                 "grid": dimensions(cuda, "grid"),
                 "block": dimensions(cuda, "block"),
                 "bytes": cuda.get("bytes"),
-                "graph_id": (start.get("attributes") or {}).get("graph_id"),
+                "src_memory": attributes.get("src_memory"),
+                "dst_memory": attributes.get("dst_memory"),
+                "graph_id": attributes.get("graph_id"),
             }
         )
     unmatched_starts = sum(len(queue) for queue in starts.values())
@@ -373,7 +386,12 @@ def dimensions_object(value: tuple[int, int, int] | None) -> dict | None:
     return {"x": value[0], "y": value[1], "z": value[2]}
 
 
-def kernel_report(intervals: list[dict]) -> dict:
+def kernel_report(
+    intervals: list[dict],
+    *,
+    tiny_kernel_ns: int = round(DEFAULT_TINY_KERNEL_US * 1_000),
+    sm_count: int | None = None,
+) -> dict:
     kernels = [interval for interval in intervals if interval["kind"] == "kernel"]
     names = sorted({interval["name"] for interval in kernels})
     total = sum(interval["duration_ns"] for interval in kernels)
@@ -400,6 +418,8 @@ def kernel_report(intervals: list[dict]) -> dict:
                     {
                         "grid": dimensions_object(grid),
                         "block": dimensions_object(block),
+                        "grid_blocks": dimension_product(grid),
+                        "threads_per_block": dimension_product(block),
                         "duration": duration_summary(durations),
                     }
                     for (grid, block), durations in sorted(
@@ -411,10 +431,34 @@ def kernel_report(intervals: list[dict]) -> dict:
     reports.sort(key=lambda item: (-item["duration"]["total_ns"], item["name"]))
     kernel_intervals = [(item["start_ns"], item["end_ns"]) for item in kernels]
     busy = interval_union_ns(kernel_intervals)
+    short = [item for item in kernels if item["duration_ns"] < tiny_kernel_ns]
+    short_ns = sum(item["duration_ns"] for item in short)
+    under_sm = None
+    if sm_count is not None:
+        with_grid = [item for item in kernels if item["grid"] is not None]
+        with_grid_ns = sum(item["duration_ns"] for item in with_grid)
+        below = [item for item in with_grid if dimension_product(item["grid"]) < sm_count]
+        below_ns = sum(item["duration_ns"] for item in below)
+        under_sm = {
+            "sm_count": sm_count,
+            "with_grid_count": len(with_grid),
+            "count": len(below),
+            "total_ns": below_ns,
+            "count_share": round(len(below) / len(with_grid), 6) if with_grid else None,
+            "time_share": round(below_ns / with_grid_ns, 6) if with_grid_ns else None,
+        }
     return {
         "duration": duration_summary([item["duration_ns"] for item in kernels]),
         "busy_union_ns": busy,
         "overlap_factor": round(total / busy, 6) if busy else None,
+        "short_kernels": {
+            "threshold_ns": tiny_kernel_ns,
+            "count": len(short),
+            "total_ns": short_ns,
+            "count_share": round(len(short) / len(kernels), 6) if kernels else None,
+            "time_share": round(short_ns / total, 6) if total else None,
+        },
+        "under_sm_grid": under_sm,
         "by_name": reports,
     }
 
@@ -445,14 +489,37 @@ def graph_report(intervals: list[dict]) -> dict:
     }
 
 
-def memcpy_report(intervals: list[dict]) -> dict:
+def memcpy_report(
+    intervals: list[dict],
+    *,
+    small_memcpy_bytes: int = DEFAULT_SMALL_MEMCPY_BYTES,
+) -> dict:
     copies = [interval for interval in intervals if interval["kind"] == "memcpy"]
     grouped = collections.defaultdict(list)
+    by_memory = collections.defaultdict(list)
     for interval in copies:
         grouped[interval["name"]].append(interval)
+        by_memory[
+            (interval["name"], interval.get("src_memory"), interval.get("dst_memory"))
+        ].append(interval)
+    total_ns = sum(item["duration_ns"] for item in copies)
+    small = [
+        item
+        for item in copies
+        if item["bytes"] is not None and item["bytes"] <= small_memcpy_bytes
+    ]
+    small_ns = sum(item["duration_ns"] for item in small)
     return {
         "duration": duration_summary([item["duration_ns"] for item in copies]),
         **bandwidth(copies),
+        "small_copies": {
+            "threshold_bytes": small_memcpy_bytes,
+            "count": len(small),
+            "total_bytes": sum(item["bytes"] for item in small),
+            "total_ns": small_ns,
+            "count_share": round(len(small) / len(copies), 6) if copies else None,
+            "time_share": round(small_ns / total_ns, 6) if total_ns else None,
+        },
         "by_kind": [
             {
                 "kind": kind,
@@ -461,6 +528,97 @@ def memcpy_report(intervals: list[dict]) -> dict:
             }
             for kind, group in sorted(grouped.items())
         ],
+        "by_memory": [
+            {
+                "kind": kind,
+                "src_memory": src_memory,
+                "dst_memory": dst_memory,
+                "duration": duration_summary([item["duration_ns"] for item in group]),
+                **bandwidth(group),
+            }
+            for (kind, src_memory, dst_memory), group in sorted(
+                by_memory.items(),
+                key=lambda item: (
+                    -sum(entry["duration_ns"] for entry in item[1]),
+                    item[0][0],
+                    item[0][1] or "",
+                    item[0][2] or "",
+                ),
+            )
+        ],
+    }
+
+
+def nvtx_report(events: list[dict]) -> dict:
+    """Pair NVTX range boundaries in time order and summarize by (domain, name, kind)."""
+    boundaries = []
+    for event in events:
+        event_type = event.get("event_type")
+        if event_type in ("nvtx_range_start", "nvtx_range_end"):
+            boundaries.append(
+                (
+                    event["timestamp_ns"],
+                    event_type != "nvtx_range_start",
+                    event.get("sequence", 0),
+                    event_type,
+                    event,
+                )
+            )
+    boundaries.sort(key=lambda item: (item[0], item[1], item[2]))
+    starts: dict[tuple, collections.deque] = collections.defaultdict(collections.deque)
+    paired = []
+    unmatched_ends = 0
+    for _, _, _, event_type, event in boundaries:
+        nvtx = event.get("nvtx") or {}
+        key = (
+            event.get("pid"),
+            nvtx.get("range_kind"),
+            nvtx.get("range_id"),
+            nvtx.get("domain"),
+            nvtx.get("name"),
+        )
+        if event_type == "nvtx_range_start":
+            starts[key].append(event)
+            continue
+        if not starts[key]:
+            unmatched_ends += 1
+            continue
+        start = starts[key].popleft()
+        duration_ns = event["timestamp_ns"] - start["timestamp_ns"]
+        if duration_ns < 0:
+            raise ValueError(
+                f"NVTX pair {start.get('event_id')} / {event.get('event_id')} has a negative duration"
+            )
+        paired.append(
+            {
+                "domain": nvtx.get("domain"),
+                "name": nvtx.get("name") or "<unknown>",
+                "range_kind": nvtx.get("range_kind"),
+                "duration_ns": duration_ns,
+            }
+        )
+    unmatched_starts = sum(len(queue) for queue in starts.values())
+    grouped = collections.defaultdict(list)
+    for item in paired:
+        grouped[(item["domain"], item["name"], item["range_kind"])].append(item["duration_ns"])
+    by_name = [
+        {
+            "domain": domain,
+            "name": name,
+            "range_kind": range_kind,
+            "duration": duration_summary(durations),
+        }
+        for (domain, name, range_kind), durations in sorted(
+            grouped.items(),
+            key=lambda item: (-sum(item[1]), item[0][0] or "", item[0][1], item[0][2] or ""),
+        )
+    ]
+    return {
+        "paired_ranges": len(paired),
+        "unmatched_starts": unmatched_starts,
+        "unmatched_ends": unmatched_ends,
+        "duration": duration_summary([item["duration_ns"] for item in paired]),
+        "by_name": by_name,
     }
 
 
@@ -506,6 +664,7 @@ def device_idle_gaps(intervals: list[dict], limit: int) -> list[dict]:
 
 def stream_report(intervals: list[dict], top_gaps: int) -> list[dict]:
     grouped = collections.defaultdict(list)
+    by_device = collections.defaultdict(list)
     for interval in intervals:
         key = (
             interval["pid"],
@@ -515,6 +674,7 @@ def stream_report(intervals: list[dict], top_gaps: int) -> list[dict]:
             interval["clock_domain"],
         )
         grouped[key].append(interval)
+        by_device[(interval["pid"], interval["device_id"], interval["clock_domain"])].append(interval)
 
     reports = []
     for (pid, device, context, stream, clock), group in grouped.items():
@@ -539,6 +699,39 @@ def stream_report(intervals: list[dict], top_gaps: int) -> list[dict]:
                 gap_entries.append(gap_entry(busy_until, current))
             if current["end_ns"] > busy_until["end_ns"]:
                 busy_until = current
+        ranked_gaps = top(gap_entries, "gap_ns", top_gaps)
+        other_activities = [
+            item
+            for item in by_device[(pid, device, clock)]
+            if item["stream_id"] != stream or item["context_id"] != context
+        ]
+        for entry in ranked_gaps:
+            g_start, g_end = entry["start_ns"], entry["end_ns"]
+            concurrent_spans = []
+            concurrent = []
+            for item in other_activities:
+                o_start = max(item["start_ns"], g_start)
+                o_end = min(item["end_ns"], g_end)
+                if o_end > o_start:
+                    concurrent_spans.append((o_start, o_end))
+                    concurrent.append(
+                        {
+                            "stream_id": item["stream_id"],
+                            "kind": item["kind"],
+                            "name": item["name"],
+                            "grid_blocks": dimension_product(item.get("grid")),
+                            "overlap_ns": o_end - o_start,
+                        }
+                    )
+            concurrent.sort(
+                key=lambda item: (
+                    -item["overlap_ns"],
+                    item["stream_id"] if item["stream_id"] is not None else -1,
+                    item["name"],
+                )
+            )
+            entry["other_streams_busy_ns"] = covered_ns(union(concurrent_spans))
+            entry["concurrent_other_streams"] = concurrent[:5]
         reports.append(
             {
                 "pid": pid,
@@ -555,7 +748,7 @@ def stream_report(intervals: list[dict], top_gaps: int) -> list[dict]:
                 ),
                 "gaps": duration_summary(gaps),
                 "adjacent_kernel_overlaps": duration_summary(overlaps),
-                "top_gaps": top(gap_entries, "gap_ns", top_gaps),
+                "top_gaps": ranked_gaps,
             }
         )
     reports.sort(
@@ -953,6 +1146,9 @@ def analyze(
     *,
     top_gaps: int = 5,
     comm_kernel: re.Pattern = re.compile(DEFAULT_COMM_KERNEL),
+    sm_count: int | None = None,
+    tiny_kernel_ns: int = round(DEFAULT_TINY_KERNEL_US * 1_000),
+    small_memcpy_bytes: int = DEFAULT_SMALL_MEMCPY_BYTES,
     measurement: pathlib.Path | None = None,
     outliers: int = 10,
     window: tuple[str, object] | None = None,
@@ -1070,7 +1266,7 @@ def analyze(
             }
         )
     report = {
-        "analysis_version": "1.7",
+        "analysis_version": ANALYSIS_VERSION,
         "input": str(path),
         "events": {
             "total": len(events),
@@ -1093,9 +1289,17 @@ def analyze(
             "summed_activity_ns": summed,
             "top_idle_gaps": idle_gaps,
         },
-        "kernels": kernel_report(intervals),
-        "memcpy": memcpy_report(intervals),
+        "kernels": kernel_report(
+            intervals,
+            tiny_kernel_ns=tiny_kernel_ns,
+            sm_count=sm_count,
+        ),
+        "memcpy": memcpy_report(
+            intervals,
+            small_memcpy_bytes=small_memcpy_bytes,
+        ),
         "graphs": graph_report(intervals),
+        "nvtx": nvtx_report(events),
         "memset": {
             "duration": duration_summary(
                 [
@@ -1198,7 +1402,7 @@ def compare(paths: list[pathlib.Path], *, top_gaps: int, comm_kernel: re.Pattern
                 "uuid": row["uuid"], "share": row["shares"][key]}
     computes = [row["shares"]["compute"] for row in rows if row["shares"]["compute"] is not None]
     return {
-        "analysis_version": "1.7",
+        "analysis_version": ANALYSIS_VERSION,
         "inputs": [str(path) for path in paths],
         "window": {"start_ns": common[0], "end_ns": common[1]} if common else None,
         "communication_kernels": comm_kernel.pattern,
@@ -1212,6 +1416,299 @@ def compare(paths: list[pathlib.Path], *, top_gaps: int, comm_kernel: re.Pattern
             "most_idle": extreme("idle", max),
         },
         "warnings": warnings,
+    }
+
+
+def metric_delta(base_value: int | float | None, candidate_value: int | float | None) -> dict:
+    if base_value is None or candidate_value is None:
+        return {
+            "base": base_value,
+            "candidate": candidate_value,
+            "delta": None,
+            "ratio": None,
+        }
+    delta = candidate_value - base_value
+    if isinstance(delta, float):
+        delta = round(delta, 6)
+    ratio = round(candidate_value / base_value, 6) if base_value else None
+    return {
+        "base": base_value,
+        "candidate": candidate_value,
+        "delta": delta,
+        "ratio": ratio,
+    }
+
+
+def diff_traces(
+    base_path: pathlib.Path,
+    candidate_path: pathlib.Path,
+    *,
+    top_gaps: int,
+    comm_kernel: re.Pattern,
+    sm_count: int | None,
+    tiny_kernel_ns: int,
+    small_memcpy_bytes: int,
+    top_diff: int,
+) -> dict:
+    """Compare two separate captures (different batch sizes, configs, or before/after edits)."""
+    base = analyze(
+        base_path,
+        top_gaps=top_gaps,
+        comm_kernel=comm_kernel,
+        sm_count=sm_count,
+        tiny_kernel_ns=tiny_kernel_ns,
+        small_memcpy_bytes=small_memcpy_bytes,
+    )
+    candidate = analyze(
+        candidate_path,
+        top_gaps=top_gaps,
+        comm_kernel=comm_kernel,
+        sm_count=sm_count,
+        tiny_kernel_ns=tiny_kernel_ns,
+        small_memcpy_bytes=small_memcpy_bytes,
+    )
+
+    def device_totals(report: dict) -> dict:
+        span_ns = sum(row["span"]["ns"] for row in report["devices"])
+        busy_ns = sum(row["busy_ns"] for row in report["devices"])
+        return {
+            "span_ns": span_ns,
+            "busy_ns": busy_ns,
+            "busy_share": round(busy_ns / span_ns, 6) if span_ns else None,
+            "idle_ns": sum(row["idle_ns"] for row in report["devices"]),
+            "compute_ns": sum(row["compute_ns"] for row in report["devices"]),
+            "communication_ns": sum(row["communication_ns"] for row in report["devices"]),
+            "transfer_ns": sum(row["transfer_ns"] for row in report["devices"]),
+            "graph_ns": sum(row["graph_ns"] for row in report["devices"]),
+        }
+
+    base_dev = device_totals(base)
+    cand_dev = device_totals(candidate)
+
+    base_kernels = {item["name"]: item for item in base["kernels"]["by_name"]}
+    cand_kernels = {item["name"]: item for item in candidate["kernels"]["by_name"]}
+    added_kernels = [
+        {
+            "name": name,
+            "count": item["duration"]["count"],
+            "total_ns": item["duration"]["total_ns"],
+            "p50_ns": item["duration"]["p50_ns"],
+            "time_share": item["summed_kernel_time_share"],
+        }
+        for name, item in sorted(
+            ((name, item) for name, item in cand_kernels.items() if name not in base_kernels),
+            key=lambda entry: (-entry[1]["duration"]["total_ns"], entry[0]),
+        )[:top_diff]
+    ]
+    removed_kernels = [
+        {
+            "name": name,
+            "count": item["duration"]["count"],
+            "total_ns": item["duration"]["total_ns"],
+            "p50_ns": item["duration"]["p50_ns"],
+            "time_share": item["summed_kernel_time_share"],
+        }
+        for name, item in sorted(
+            ((name, item) for name, item in base_kernels.items() if name not in cand_kernels),
+            key=lambda entry: (-entry[1]["duration"]["total_ns"], entry[0]),
+        )[:top_diff]
+    ]
+    changed_kernels = []
+    for name in sorted(set(base_kernels) & set(cand_kernels)):
+        b_dur = base_kernels[name]["duration"]
+        c_dur = cand_kernels[name]["duration"]
+        delta_ns = c_dur["total_ns"] - b_dur["total_ns"]
+        changed_kernels.append(
+            {
+                "name": name,
+                "base_count": b_dur["count"],
+                "candidate_count": c_dur["count"],
+                "base_total_ns": b_dur["total_ns"],
+                "candidate_total_ns": c_dur["total_ns"],
+                "delta_ns": delta_ns,
+                "ratio": round(c_dur["total_ns"] / b_dur["total_ns"], 6) if b_dur["total_ns"] else None,
+                "base_p50_ns": b_dur["p50_ns"],
+                "candidate_p50_ns": c_dur["p50_ns"],
+            }
+        )
+    changed_kernels.sort(key=lambda item: (-abs(item["delta_ns"]), item["name"]))
+    changed_kernels = changed_kernels[:top_diff]
+
+    base_mem = {
+        (item["kind"], item["src_memory"], item["dst_memory"]): item
+        for item in base["memcpy"]["by_memory"]
+    }
+    cand_mem = {
+        (item["kind"], item["src_memory"], item["dst_memory"]): item
+        for item in candidate["memcpy"]["by_memory"]
+    }
+    mem_diff = []
+    for key in sorted(
+        set(base_mem) | set(cand_mem),
+        key=lambda item: (item[0], item[1] or "", item[2] or ""),
+    ):
+        b_item = base_mem.get(key)
+        c_item = cand_mem.get(key)
+        b_ns = b_item["duration"]["total_ns"] if b_item else 0
+        c_ns = c_item["duration"]["total_ns"] if c_item else 0
+        b_bytes = b_item["total_bytes"] if b_item else 0
+        c_bytes = c_item["total_bytes"] if c_item else 0
+        mem_diff.append(
+            {
+                "kind": key[0],
+                "src_memory": key[1],
+                "dst_memory": key[2],
+                "base_count": b_item["duration"]["count"] if b_item else 0,
+                "candidate_count": c_item["duration"]["count"] if c_item else 0,
+                "base_total_bytes": b_bytes,
+                "candidate_total_bytes": c_bytes,
+                "delta_bytes": c_bytes - b_bytes,
+                "base_total_ns": b_ns,
+                "candidate_total_ns": c_ns,
+                "delta_ns": c_ns - b_ns,
+            }
+        )
+    mem_diff.sort(key=lambda item: (-abs(item["delta_ns"]), item["kind"]))
+
+    base_nvtx = {
+        (item["domain"], item["name"], item["range_kind"]): item
+        for item in base["nvtx"]["by_name"]
+    }
+    cand_nvtx = {
+        (item["domain"], item["name"], item["range_kind"]): item
+        for item in candidate["nvtx"]["by_name"]
+    }
+    nvtx_added = [
+        {
+            "domain": key[0],
+            "name": key[1],
+            "range_kind": key[2],
+            "count": item["duration"]["count"],
+            "total_ns": item["duration"]["total_ns"],
+            "p50_ns": item["duration"]["p50_ns"],
+        }
+        for key, item in sorted(
+            ((k, v) for k, v in cand_nvtx.items() if k not in base_nvtx),
+            key=lambda entry: (-entry[1]["duration"]["total_ns"], entry[0][0] or "", entry[0][1]),
+        )[:top_diff]
+    ]
+    nvtx_removed = [
+        {
+            "domain": key[0],
+            "name": key[1],
+            "range_kind": key[2],
+            "count": item["duration"]["count"],
+            "total_ns": item["duration"]["total_ns"],
+            "p50_ns": item["duration"]["p50_ns"],
+        }
+        for key, item in sorted(
+            ((k, v) for k, v in base_nvtx.items() if k not in cand_nvtx),
+            key=lambda entry: (-entry[1]["duration"]["total_ns"], entry[0][0] or "", entry[0][1]),
+        )[:top_diff]
+    ]
+    nvtx_changed = []
+    for key in sorted(
+        set(base_nvtx) & set(cand_nvtx),
+        key=lambda item: (item[0] or "", item[1], item[2] or ""),
+    ):
+        b_dur = base_nvtx[key]["duration"]
+        c_dur = cand_nvtx[key]["duration"]
+        delta_ns = c_dur["total_ns"] - b_dur["total_ns"]
+        nvtx_changed.append(
+            {
+                "domain": key[0],
+                "name": key[1],
+                "range_kind": key[2],
+                "base_count": b_dur["count"],
+                "candidate_count": c_dur["count"],
+                "base_total_ns": b_dur["total_ns"],
+                "candidate_total_ns": c_dur["total_ns"],
+                "delta_ns": delta_ns,
+                "ratio": round(c_dur["total_ns"] / b_dur["total_ns"], 6) if b_dur["total_ns"] else None,
+                "base_p50_ns": b_dur["p50_ns"],
+                "candidate_p50_ns": c_dur["p50_ns"],
+            }
+        )
+    nvtx_changed.sort(key=lambda item: (-abs(item["delta_ns"]), item["name"]))
+    nvtx_changed = nvtx_changed[:top_diff]
+
+    return {
+        "analysis_version": ANALYSIS_VERSION,
+        "base": str(base_path),
+        "candidate": str(candidate_path),
+        "summary": {
+            "span_ns": metric_delta(base_dev["span_ns"], cand_dev["span_ns"]),
+            "busy_ns": metric_delta(base_dev["busy_ns"], cand_dev["busy_ns"]),
+            "busy_share": metric_delta(base_dev["busy_share"], cand_dev["busy_share"]),
+            "idle_ns": metric_delta(base_dev["idle_ns"], cand_dev["idle_ns"]),
+            "compute_ns": metric_delta(base_dev["compute_ns"], cand_dev["compute_ns"]),
+            "communication_ns": metric_delta(base_dev["communication_ns"], cand_dev["communication_ns"]),
+            "transfer_ns": metric_delta(base_dev["transfer_ns"], cand_dev["transfer_ns"]),
+            "graph_ns": metric_delta(base_dev["graph_ns"], cand_dev["graph_ns"]),
+            "kernel_total_ns": metric_delta(
+                base["kernels"]["duration"]["total_ns"],
+                candidate["kernels"]["duration"]["total_ns"],
+            ),
+            "kernel_count": metric_delta(
+                base["kernels"]["duration"]["count"],
+                candidate["kernels"]["duration"]["count"],
+            ),
+            "overlap_factor": metric_delta(
+                base["kernels"]["overlap_factor"],
+                candidate["kernels"]["overlap_factor"],
+            ),
+            "short_kernel_time_share": metric_delta(
+                base["kernels"]["short_kernels"]["time_share"],
+                candidate["kernels"]["short_kernels"]["time_share"],
+            ),
+            "under_sm_grid_time_share": metric_delta(
+                base["kernels"]["under_sm_grid"]["time_share"],
+                candidate["kernels"]["under_sm_grid"]["time_share"],
+            )
+            if sm_count is not None
+            else None,
+            "memcpy_total_ns": metric_delta(
+                base["memcpy"]["duration"]["total_ns"],
+                candidate["memcpy"]["duration"]["total_ns"],
+            ),
+            "memcpy_total_bytes": metric_delta(
+                base["memcpy"]["total_bytes"],
+                candidate["memcpy"]["total_bytes"],
+            ),
+            "memcpy_bandwidth_gbps": metric_delta(
+                base["memcpy"]["bandwidth_gbps"],
+                candidate["memcpy"]["bandwidth_gbps"],
+            ),
+            "small_memcpy_count": metric_delta(
+                base["memcpy"]["small_copies"]["count"],
+                candidate["memcpy"]["small_copies"]["count"],
+            ),
+            "graph_total_ns": metric_delta(
+                base["graphs"]["duration"]["total_ns"],
+                candidate["graphs"]["duration"]["total_ns"],
+            ),
+            "nvtx_total_ns": metric_delta(
+                base["nvtx"]["duration"]["total_ns"],
+                candidate["nvtx"]["duration"]["total_ns"],
+            ),
+        },
+        "kernels": {
+            "added": added_kernels,
+            "removed": removed_kernels,
+            "changed": changed_kernels,
+        },
+        "memcpy": {
+            "by_memory": mem_diff,
+        },
+        "nvtx": {
+            "added": nvtx_added,
+            "removed": nvtx_removed,
+            "changed": nvtx_changed,
+        },
+        "warnings": {
+            "base": base["warnings"],
+            "candidate": candidate["warnings"],
+        },
     }
 
 
@@ -1231,15 +1728,40 @@ def positive(value: str) -> int:
     return number
 
 
+def non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return number
+
+
+def non_negative_float(value: str) -> float:
+    number = float(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return number
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Summarize kernels, copies, overlap, streams, gaps, outliers, "
-        "and time slices in xprobe Event JSONL"
+        description="Summarize kernels, launch geometry, copies, NVTX ranges, overlap, "
+        "streams, gaps, outliers, time slices, and two-trace diffs in xprobe Event JSONL"
     )
     parser.add_argument("trace", type=pathlib.Path, nargs="+",
-                        help="Event JSONL artifacts; several compare per-GPU budgets across processes")
+                        help="Event JSONL artifacts; pass two with --diff to diff separate captures, "
+                        "or several without --diff to compare concurrent ranks on one host")
+    parser.add_argument("--diff", action="store_true",
+                        help="diff two separate captures (base then candidate): added/removed/changed kernels, copies, and NVTX")
+    parser.add_argument("--top-diff", type=positive, default=20,
+                        help="maximum entries per diff bucket under --diff (default: 20)")
     parser.add_argument("--comm-kernel", default=DEFAULT_COMM_KERNEL, metavar="REGEX",
                         help="kernel names counted as communication (default: nccl, which also matches mangled names)")
+    parser.add_argument("--sm-count", type=positive, default=None, metavar="N",
+                        help="GPU SM count for kernels.under_sm_grid (grid_blocks < N)")
+    parser.add_argument("--tiny-kernel-us", type=non_negative_float, default=DEFAULT_TINY_KERNEL_US, metavar="US",
+                        help="duration threshold in microseconds for kernels.short_kernels (default: 10.0)")
+    parser.add_argument("--small-memcpy-bytes", type=non_negative_int, default=DEFAULT_SMALL_MEMCPY_BYTES, metavar="BYTES",
+                        help="byte threshold for memcpy.small_copies (default: 1024)")
     parser.add_argument("--top-gaps", type=positive, default=5,
                         help="idle gaps to rank per device and per stream")
     parser.add_argument("--measurement", type=pathlib.Path,
@@ -1265,6 +1787,28 @@ def main() -> None:
         comm_kernel = re.compile(args.comm_kernel)
     except re.error as error:
         parser.error(f"--comm-kernel is not a regular expression: {error}")
+    tiny_kernel_ns = round(args.tiny_kernel_us * 1_000)
+    if args.diff:
+        if len(args.trace) != 2:
+            parser.error("--diff requires exactly two traces: BASE CANDIDATE")
+        if (
+            args.measurement or args.slice_gap or args.slice_outlier or args.around
+            or args.python_samples or args.cpu_samples
+        ):
+            parser.error("--diff cannot be combined with --measurement, slices, --python-samples, or --cpu-samples")
+        report = diff_traces(
+            args.trace[0],
+            args.trace[1],
+            top_gaps=args.top_gaps,
+            comm_kernel=comm_kernel,
+            sm_count=args.sm_count,
+            tiny_kernel_ns=tiny_kernel_ns,
+            small_memcpy_bytes=args.small_memcpy_bytes,
+            top_diff=args.top_diff,
+        )
+        json.dump(report, sys.stdout, indent=2, sort_keys=True)
+        sys.stdout.write("\n")
+        return
     if len(args.trace) > 1:
         if (
             args.measurement or args.slice_gap or args.slice_outlier or args.around
@@ -1291,6 +1835,9 @@ def main() -> None:
         args.trace[0],
         top_gaps=args.top_gaps,
         comm_kernel=comm_kernel,
+        sm_count=args.sm_count,
+        tiny_kernel_ns=tiny_kernel_ns,
+        small_memcpy_bytes=args.small_memcpy_bytes,
         measurement=args.measurement,
         outliers=args.outliers,
         window=window,
