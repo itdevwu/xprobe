@@ -37,7 +37,7 @@ pub use event::{
     CudaEvent, DST_MEMORY_ATTRIBUTE, Dim3, Event, EventSource, EventType, GRAPH_ID_ATTRIBUTE,
     HostEvent, HostProbeKind, MemcpyKind, MemoryKind, NAME_COMPLETE_ATTRIBUTE, NvtxEvent,
     NvtxRangeKind, SRC_MEMORY_ATTRIBUTE, START_UNKNOWN_ATTRIBUTE, activity_boundary,
-    is_cuda_launch_api, start_unknown,
+    is_cuda_launch_api, split_nvtx_domain, start_unknown,
 };
 pub use export::{ExportFormat, TraceExportResult};
 pub use graph::{

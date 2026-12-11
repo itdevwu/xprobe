@@ -49,19 +49,47 @@ def main() -> None:
 
         failure = read("graph-trace-failure")
         assert not failure, failure + read("graph-trace-traced.stderr")[-2000:]
-        # The only Agent message expected is CUDA 12 refusing a snapshot.
+        cuda_major = int(read("graph-trace-cuda-major"))
+        clock_rounds = int(read("graph-trace-clock-rounds") or 0)
+
+        def clock_reported(result: dict) -> bool:
+            """CUPTI's clock error reported explicitly (CUDA 12 only): activity
+            left out before ARM, or cross-clock pairs inverted."""
+            if result["ok"]:
+                return any(
+                    warning["code"] in {"CUPTI_RECORDS_BEFORE_ARM", "CLOCK_INVERTED_PAIRS"}
+                    for warning in result["warnings"]
+                )
+            details = result["error"]["details"]
+            return result["error"]["code"] == "CLOCK_ALIGNMENT_FAILED" and (
+                "records_before_arm" in details or "inverted_pairs" in details
+            )
+
+        # The only Agent messages expected are CUDA 12 refusing a snapshot,
+        # and, when CUPTI's clock is off, unaligned activity timestamps.
+        allowed = ["snapshots are not supported"]
+        if cuda_major < 13:
+            allowed.append("activity timestamps are not aligned")
         unexpected = [
             line
             for line in read("graph-trace-traced.stderr").splitlines()
-            if "xprobe CUPTI" in line and "snapshots are not supported" not in line
+            if "xprobe CUPTI" in line and not any(text in line for text in allowed)
         ]
         assert not unexpected, unexpected[-20:]
-
-        cuda_major = int(read("graph-trace-cuda-major"))
         # CUDA 13 counts --samples 2000; CUDA 12 measures a 300 ms window.
         expected_pairs = 2000 if cuda_major >= 13 else None
 
-        def check_pairs(result: dict) -> None:
+        reported_captures = []
+
+        def check_pairs(result: dict, name: str) -> None:
+            if cuda_major < 13 and clock_reported(result):
+                reported_captures.append(name)
+                if not result["ok"]:
+                    return
+                # Records were left out, so only the count may fall short.
+                assert result["correlation"]["confidence"] == "exact", result["correlation"]
+                assert result["measurement"]["samples"]["matched"] > 0, result["measurement"]
+                return
             assert result["ok"] is True, result
             assert result["correlation"]["confidence"] == "exact", result["correlation"]
             matched = result["measurement"]["samples"]["matched"]
@@ -77,29 +105,43 @@ def main() -> None:
             assert "CUDA 12" in refused["error"]["message"], refused["error"]
 
         duration = json.loads(read("graph-trace-duration.json"))
-        check_pairs(duration)
+        check_pairs(duration, "duration")
         graph_ids = {
-            pair["start"]["attributes"]["graph_id"] for pair in duration["evidence"]["pairs"]
+            pair["start"]["attributes"]["graph_id"]
+            for pair in (duration.get("evidence") or {}).get("pairs", [])
         }
 
         # Every launch pairs with its graph, or is reported as inverted when
         # the GPU clock drifted behind the host clock; only the launches in
         # flight at ARM or STOP stay unmatched.
         launch = json.loads(read("graph-trace-launch.json"))
-        assert launch["ok"] is True, launch
-        assert launch["correlation"]["confidence"] == "exact", launch["correlation"]
-        samples = launch["measurement"]["samples"]
-        inverted = next(
-            (
-                warning["details"]["inverted_pairs"]
-                for warning in launch["warnings"]
-                if warning["code"] == "CLOCK_INVERTED_PAIRS"
-            ),
-            0,
-        )
-        assert samples["matched"] > 100, samples
-        assert 0 <= samples["unmatched_end"] - inverted <= 5, (samples, inverted)
-        assert samples["unmatched_start"] - inverted <= 5, (samples, inverted)
+        samples = {"matched": 0}
+        inverted = 0
+        if cuda_major < 13 and clock_reported(launch):
+            reported_captures.append("launch")
+            if launch["ok"]:
+                assert launch["correlation"]["confidence"] == "exact", launch["correlation"]
+                assert launch["measurement"]["samples"]["matched"] > 0, launch["measurement"]
+        else:
+            assert launch["ok"] is True, launch
+            assert launch["correlation"]["confidence"] == "exact", launch["correlation"]
+            samples = launch["measurement"]["samples"]
+            inverted = next(
+                (
+                    warning["details"]["inverted_pairs"]
+                    for warning in launch["warnings"]
+                    if warning["code"] == "CLOCK_INVERTED_PAIRS"
+                ),
+                0,
+            )
+            assert samples["matched"] > 100, samples
+            # Launches in flight at STOP stay unmatched. CUPTI before 13.0
+            # converts GPU timestamps with an error of up to ~100 ms on some
+            # hosts, which moves more graph starts past STOP; they are
+            # counted, not hidden.
+            in_flight = 5 if cuda_major >= 13 else max(5, samples["matched"] // 10)
+            assert 0 <= samples["unmatched_end"] - inverted <= in_flight, (samples, inverted)
+            assert samples["unmatched_start"] - inverted <= in_flight, (samples, inverted)
 
         kernels = json.loads(read("graph-trace-kernels.json"))
         assert kernels["ok"] is True, kernels
@@ -108,7 +150,9 @@ def main() -> None:
         done = int(read("graph-trace-completed"))
         assert done == rounds, (done, rounds)
         last = json.loads(read("graph-trace-round.json"))
-        assert last["ok"] is True, last
+        assert last["ok"] is True or clock_reported(last), last
+        # A clock step costs a few rounds, not most of them.
+        assert clock_rounds <= rounds // 4, (clock_rounds, rounds)
         replays = int(read("graph-trace-replays") or 0)
         # Fresh graphs were instantiated between captures.
         assert replays > 4000, replays
@@ -123,7 +167,11 @@ def main() -> None:
                 "ok": True,
                 "cuda_major": cuda_major,
                 "rounds": done,
-                "duration_pairs": duration["measurement"]["samples"]["matched"],
+                "clock_rounds": clock_rounds,
+                "clock_reported_captures": reported_captures,
+                "duration_pairs": (duration.get("measurement") or {})
+                .get("samples", {})
+                .get("matched"),
                 "launch_pairs": samples["matched"],
                 "launch_inverted": inverted,
                 "replays": replays,

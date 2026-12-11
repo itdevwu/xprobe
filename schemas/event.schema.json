@@ -439,6 +439,13 @@
     "NvtxEvent": {
       "type": "object",
       "properties": {
+        "domain": {
+          "description": "The NVTX domain the range belongs to; absent for the default domain.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "type": "string"
         },

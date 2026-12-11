@@ -146,6 +146,40 @@ def run_inner(xprobe: pathlib.Path) -> None:
             workload.terminate()
             workload.wait(timeout=10)
 
+        # Online attach: the same workload started without
+        # NVTX_INJECTION64_PATH; measure injects the Agent, which attaches to
+        # the NVTX v3 copy inside libtorch at ARM.
+        online_mode = temp / "online-mode"
+        set_mode(online_mode, "nvtx")
+        online_environment = dict(environment)
+        del online_environment["NVTX_INJECTION64_PATH"]
+        online_workload = subprocess.Popen(
+            [sys.executable, "-u", "-c", WORKLOAD, str(online_mode)],
+            env=online_environment,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert online_workload.stdout is not None
+            if not online_workload.stdout.readline():
+                raise AssertionError("online PyTorch workload exited before readiness")
+            online_nvtx = [
+                exact_measure(
+                    xprobe,
+                    agent,
+                    online_workload.pid,
+                    online_mode,
+                    "nvtx",
+                    "cuda:nvtx_range_start:name~^xprobe_pytorch_step$",
+                    "cuda:nvtx_range_end:name~^xprobe_pytorch_step$",
+                    activation,
+                )
+                for activation in ["injection_required", "already_loaded"]
+            ]
+        finally:
+            online_workload.terminate()
+            online_workload.wait(timeout=10)
+
     assert_inventory(mm, "kernel")
     assert_inventory(conv, "kernel")
     assert_inventory(compiled, "kernel")
@@ -188,6 +222,13 @@ def run_inner(xprobe: pathlib.Path) -> None:
         and pair["start"]["nvtx"]["range_id"] == pair["end"]["nvtx"]["range_id"]
         for pair in nvtx["evidence"]["pairs"]
     )
+    assert "NVTX_ATTACHED_AFTER_START" not in warning_codes(nvtx)
+    # The first capture injects the Agent; both report the late attach.
+    for index, result in enumerate(online_nvtx):
+        assert_exact(result)
+        codes = warning_codes(result)
+        assert "NVTX_ATTACHED_AFTER_START" in codes, codes
+        assert ("CUPTI_AGENT_INJECTED" in codes) == (index == 0), codes
 
     print(
         json.dumps(
@@ -208,6 +249,7 @@ def run_inner(xprobe: pathlib.Path) -> None:
                     "memcpy_dtoh",
                     "stream_sync",
                     "nvtx_range",
+                    "nvtx_range_online",
                 ],
                 "nvtx_records": nvtx["collection"]["cupti"]["retained_records"],
                 "ok": True,
@@ -220,6 +262,10 @@ def run_inner(xprobe: pathlib.Path) -> None:
             sort_keys=True,
         )
     )
+
+
+def warning_codes(result: dict) -> set:
+    return {warning["code"] for warning in result.get("warnings", [])}
 
 
 def require_compile_support() -> None:
@@ -309,6 +355,7 @@ def inventory(
         pid,
         f"cuda:{activity}_start",
         f"cuda:{activity}_end",
+        "already_loaded",
     )
     return run_xprobe(
         xprobe,
@@ -343,10 +390,11 @@ def exact_measure(
     mode: str,
     start_selector: str,
     end_selector: str,
+    activation: str = "already_loaded",
 ) -> dict:
     set_mode(mode_path, mode)
     time.sleep(0.1)
-    validate_pair(xprobe, pid, start_selector, end_selector)
+    validate_pair(xprobe, pid, start_selector, end_selector, activation)
     return run_xprobe(
         xprobe,
         [
@@ -378,6 +426,7 @@ def validate_pair(
     pid: int,
     start_selector: str,
     end_selector: str,
+    activation: str,
 ) -> dict:
     result = run_xprobe(
         xprobe,
@@ -396,7 +445,7 @@ def validate_pair(
     assert result["valid"] is True, result
     assert result["target"]["pid"] == pid, result
     assert result["policy_recommendation"]["policy"] == "exact", result
-    assert result["requirements"]["agent_activation"] == "already_loaded", result
+    assert result["requirements"]["agent_activation"] == activation, result
     return result
 
 

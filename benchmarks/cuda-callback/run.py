@@ -44,6 +44,9 @@ def read_capture(path: pathlib.Path) -> tuple[dict[str, int], list[dict[str, int
         count, entry_size = struct.unpack_from("<2I", data, HEADER.size)
         assert entry_size == 48 and 0 < count <= 64, (count, entry_size)
         start += 8 + count * entry_size
+    # The clock table (4096): records left out by time.
+    if header["feature_flags"] & 4096:
+        start += 16
     assert len(data) == start + header["record_count"] * RECORD.size, header
 
     records = []

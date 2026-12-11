@@ -91,14 +91,24 @@ measure --from cuda:kernel_start --to cuda:kernel_end --match exact --aggregate 
 
 beats() { cat "${traced_heartbeat}" 2>/dev/null || echo 0; }
 completed=0
+clock_rounds=0
 for round in $(seq 1 "${rounds}"); do
   before=$(beats)
   if ! measure --from cuda:graph_start --to cuda:graph_end --match exact \
       --duration-ms 50 --max-events 100000 --timeout-ms 20000 \
       >"${output}/graph-trace-round.json"; then
-    echo "round ${round}: measure failed" >>"${output}/graph-trace-failure"
-    cat "${output}/graph-trace-round.json" >>"${output}/graph-trace-failure"
-    break
+    # On virtualized hosts such as WSL2, CUPTI before 13.0 timestamps can be
+    # off by more than this 50 ms window, moving a whole round before ARM.
+    # That must be reported as such, never as an empty capture.
+    if [[ ${cuda_major} -lt 13 ]] &&
+        grep -q '"code": "CLOCK_ALIGNMENT_FAILED"' "${output}/graph-trace-round.json" &&
+        grep -q '"records_before_arm"' "${output}/graph-trace-round.json"; then
+      clock_rounds=$((clock_rounds + 1))
+    else
+      echo "round ${round}: measure failed" >>"${output}/graph-trace-failure"
+      cat "${output}/graph-trace-round.json" >>"${output}/graph-trace-failure"
+      break
+    fi
   fi
   # A crashed or deadlocked target never beats again.
   waited=0
@@ -113,6 +123,7 @@ for round in $(seq 1 "${rounds}"); do
   completed=${round}
 done
 echo "${completed}" >"${output}/graph-trace-completed"
+echo "${clock_rounds}" >"${output}/graph-trace-clock-rounds"
 beats >"${output}/graph-trace-replays"
 stop_target traced "${traced}"
 

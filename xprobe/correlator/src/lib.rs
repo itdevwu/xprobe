@@ -158,6 +158,8 @@ enum Selector {
         event_type: EventType,
         name: Regex,
         pattern: String,
+        /// `domain=NAME`; any domain when absent.
+        domain: Option<String>,
     },
 }
 
@@ -165,6 +167,14 @@ enum Selector {
 enum HostTarget {
     Symbol(String),
     Offset(u64),
+}
+
+/// Whether an NVTX event has a matching name, and the domain when one is set.
+fn nvtx_matches(event: &Event, name: &Regex, domain: Option<&str>) -> bool {
+    event.nvtx.as_ref().is_some_and(|nvtx| {
+        name.is_match(&nvtx.name)
+            && domain.is_none_or(|domain| nvtx.domain.as_deref() == Some(domain))
+    })
 }
 
 impl Selector {
@@ -452,6 +462,13 @@ impl Selector {
                 "NVTX range selector requires name~<bounded-regular-expression>".to_owned(),
             ));
         };
+        let (filter, domain) = xprobe_protocol::split_nvtx_domain(filter);
+        if domain == Some("") {
+            return Err(MeasureError::InvalidSelector(
+                "NVTX range domain=<name> needs a name".to_owned(),
+            ));
+        }
+        let domain = domain.map(str::to_owned);
         let pattern = filter.strip_prefix("name~").ok_or_else(|| {
             MeasureError::InvalidSelector(
                 "NVTX range filter must use name~<bounded-regular-expression>".to_owned(),
@@ -471,6 +488,7 @@ impl Selector {
             event_type,
             name,
             pattern: pattern.to_owned(),
+            domain,
         })
     }
 
@@ -564,14 +582,11 @@ impl Selector {
                 event.event_type == *event_type
             }
             Self::Nvtx {
-                event_type, name, ..
-            } => {
-                event.event_type == *event_type
-                    && event
-                        .nvtx
-                        .as_ref()
-                        .is_some_and(|nvtx| name.is_match(&nvtx.name))
-            }
+                event_type,
+                name,
+                domain,
+                ..
+            } => event.event_type == *event_type && nvtx_matches(event, name, domain.as_deref()),
         }
     }
 
@@ -591,14 +606,16 @@ impl Selector {
                 Self::Nvtx {
                     event_type: EventType::NvtxRangeStart,
                     pattern: start_pattern,
+                    domain: start_domain,
                     ..
                 },
                 Self::Nvtx {
                     event_type: EventType::NvtxRangeEnd,
                     pattern: end_pattern,
+                    domain: end_domain,
                     ..
                 },
-            ) => start_pattern == end_pattern,
+            ) => start_pattern == end_pattern && start_domain == end_domain,
             (
                 Self::PythonGc {
                     event_type: EventType::PythonGcStart,
@@ -650,14 +667,16 @@ impl Selector {
                 Self::Nvtx {
                     event_type: EventType::NvtxRangeStart,
                     pattern: start_pattern,
+                    domain: start_domain,
                     ..
                 },
                 Self::Nvtx {
                     event_type: EventType::NvtxRangeEnd,
                     pattern: end_pattern,
+                    domain: end_domain,
                     ..
                 },
-            ) if start_pattern == end_pattern
+            ) if start_pattern == end_pattern && start_domain == end_domain
         )
     }
 
@@ -1933,6 +1952,7 @@ mod tests {
             range_kind,
             range_id,
             start_tid,
+            domain: None,
         });
         event
     }
@@ -2331,6 +2351,65 @@ mod tests {
         assert_eq!(result.correlation.method, "exact_nvtx_range_id");
         assert_eq!(result.evidence.pairs.as_ref().unwrap()[0].end.tid, 10);
         assert_eq!(result.evidence.pairs.as_ref().unwrap()[1].end.tid, 30);
+    }
+
+    #[test]
+    fn nvtx_domain_selector_keeps_one_domain() {
+        let in_domain = |event_type, timestamp, range_id, domain: Option<&str>| {
+            let mut event = nvtx_event(
+                event_type,
+                timestamp,
+                10,
+                NvtxRangeKind::Thread,
+                range_id,
+                10,
+            );
+            event.nvtx.as_mut().unwrap().domain = domain.map(str::to_owned);
+            event
+        };
+        let events = vec![
+            in_domain(EventType::NvtxRangeStart, 100, 7, Some("serving")),
+            in_domain(EventType::NvtxRangeEnd, 150, 7, Some("serving")),
+            in_domain(EventType::NvtxRangeStart, 200, 8, None),
+            in_domain(EventType::NvtxRangeEnd, 290, 8, None),
+        ];
+        let mut options = MeasureOptions {
+            session_id: "xp_nvtx".to_owned(),
+            name: Some("forward".to_owned()),
+            start_selector: "cuda:nvtx_range_start:domain=serving:name~^forward$".to_owned(),
+            end_selector: "cuda:nvtx_range_end:domain=serving:name~^forward$".to_owned(),
+            match_policy: MatchPolicy::Exact,
+            samples: None,
+            duration: Some(Duration::from_secs(1)),
+            max_events: 100,
+            dropped_events: 0,
+        };
+        let result = measure(&events, &options).unwrap();
+        assert_eq!(result.measurement.samples.matched, 1);
+        assert_eq!(result.measurement.latency_ns.max, 50);
+
+        options.start_selector = "cuda:nvtx_range_start:name~^forward$".to_owned();
+        options.end_selector = "cuda:nvtx_range_end:name~^forward$".to_owned();
+        assert_eq!(
+            measure(&events, &options)
+                .unwrap()
+                .measurement
+                .samples
+                .matched,
+            2
+        );
+
+        // Start and end must name the same domain, and a domain needs a name.
+        options.start_selector = "cuda:nvtx_range_start:domain=serving:name~^forward$".to_owned();
+        assert!(matches!(
+            measure(&events, &options),
+            Err(MeasureError::InvalidPolicy(_))
+        ));
+        options.end_selector = "cuda:nvtx_range_end:domain=:name~^forward$".to_owned();
+        assert!(matches!(
+            measure(&events, &options),
+            Err(MeasureError::InvalidSelector(_))
+        ));
     }
 
     #[test]

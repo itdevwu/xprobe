@@ -62,9 +62,11 @@ int xprobe_cupti_agent_flush(void)
 #include <generated_nvtx_meta.h>
 
 #include <dlfcn.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <link.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -73,9 +75,11 @@ int xprobe_cupti_agent_flush(void)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -129,8 +133,49 @@ struct xprobe_nvtx_range_slot {
     uint32_t range_kind;
     uint32_t start_tid;
     uint32_t name_complete;
+    uint32_t domain_id;
     char name[XPROBE_CUPTI_NAME_LENGTH];
 };
+
+/*
+ * NVTX v3 names: a registered string reaches a range only as a handle, and a
+ * domain only as a handle, so the Agent keeps what nvtxDomainRegisterStringA
+ * and nvtxDomainCreateA returned from NVTX initialization on. CUPTI returns a
+ * new domain handle on every nvtxDomainCreateA call, even for the same name
+ * (and a new string handle on every nvtxDomainRegisterStringA call on CUDA
+ * 12), so domains are kept once per name and handles map to them. Writers
+ * hold nvtx_names_mutex; range callbacks read without it, after the handle is
+ * published, and probe at most XPROBE_NVTX_PROBE_LIMIT slots.
+ */
+#define XPROBE_NVTX_STRING_CAPACITY 4096U
+#define XPROBE_NVTX_DOMAIN_HANDLE_CAPACITY 4096U
+#define XPROBE_NVTX_DOMAIN_CAPACITY 255U
+#define XPROBE_NVTX_PROBE_LIMIT 64U
+/* Registration runs on application threads, so it waits for the names lock
+ * only this many times before dropping the registration. */
+#define XPROBE_NVTX_LOCK_ATTEMPTS 64U
+
+struct xprobe_nvtx_string {
+    _Atomic uintptr_t handle;
+    uint32_t name_complete;
+    char name[XPROBE_CUPTI_NAME_LENGTH];
+};
+
+struct xprobe_nvtx_domain_handle {
+    _Atomic uintptr_t handle;
+    uint32_t domain_id;
+};
+
+static struct xprobe_nvtx_string nvtx_strings[XPROBE_NVTX_STRING_CAPACITY];
+static struct xprobe_nvtx_domain_handle
+    nvtx_domain_handles[XPROBE_NVTX_DOMAIN_HANDLE_CAPACITY];
+static struct xprobe_cupti_nvtx_domain_entry nvtx_domains[XPROBE_NVTX_DOMAIN_CAPACITY];
+static _Atomic uint32_t nvtx_domain_count;
+static pthread_mutex_t nvtx_names_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Ranges this capture saw without a readable name, or in a domain handle the
+ * Agent did not record (and so did not record either). */
+static _Atomic uint64_t nvtx_unnamed_ranges;
+static _Atomic uint64_t nvtx_unknown_domain_ranges;
 
 static struct xprobe_cupti_record *records;
 /* Per slot: the logical record index plus one once the record is written,
@@ -193,6 +238,10 @@ static _Atomic unsigned int last_cupti_result;
 static _Atomic int output_written;
 static uint32_t runtime_cupti_version;
 static int64_t activity_timestamp_offset_ns;
+/* Activity this capture left out because CUPTI's clock placed it before
+ * ARM or after STOP. */
+static _Atomic uint64_t records_before_arm;
+static _Atomic uint64_t records_after_stop;
 static uint64_t capture_start_timestamp_ns;
 static _Atomic int clock_alignment_warning_emitted;
 /* CUDA device ordinal to UUID, read once at ARM from the loaded driver. */
@@ -210,7 +259,7 @@ enum {
 };
 static _Atomic int activity_clock;
 static CUpti_SubscriberHandle subscriber;
-static int subscriber_active;
+static _Atomic int subscriber_active;
 static int agent_initialized;
 static uint32_t enabled_activity_mask;
 /* The process that registered finalize_agent; a forked child skips it. */
@@ -262,13 +311,27 @@ static pthread_mutex_t subscriber_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t snapshot_thread;
 static _Atomic int snapshot_thread_stop;
 static _Atomic int snapshot_listener = -1;
-static int snapshot_thread_started;
+static _Atomic int snapshot_thread_started;
 static struct xprobe_cupti_filter capture_filters[XPROBE_CUPTI_FILTER_COUNT];
 /* Written only while capture is inactive; hot paths scan just these slots. */
 static size_t capture_filter_count;
 static _Atomic int capture_filter_enabled;
 static _Atomic int capture_peer_memcpy;
 static _Atomic int nvtx_injection_active;
+/* NVTX_INJECTION64_PATH loaded the Agent: every NVTX v3 copy reports to it. */
+static _Atomic int nvtx_startup_injection;
+/* ARM attached NVTX copies of a target that started without it. */
+static _Atomic int nvtx_attached_online;
+/* Set under subscriber_mutex before any NVTX table is routed to CUPTI: from
+ * then on the subscriber stays for the process lifetime, since an NVTX call
+ * reaching CUPTI with no subscriber crashed the target. */
+static _Atomic int nvtx_routing_pinned;
+/* Load addresses of the objects NVTX_INJECTION64_PATH routed, so ARM does
+ * not attach them again: libnvToolsExt.so.1 hands over an internal table
+ * function, not its exported one. Written under subscriber_mutex. */
+#define XPROBE_NVTX_STARTUP_OBJECT_CAPACITY 256U
+static uintptr_t nvtx_startup_objects[XPROBE_NVTX_STARTUP_OBJECT_CAPACITY];
+static _Atomic uint32_t nvtx_startup_object_count;
 static pthread_once_t injection_agent_once = PTHREAD_ONCE_INIT;
 static int injection_agent_status = XPROBE_CUPTI_AGENT_UNAVAILABLE;
 #define XPROBE_CUPTI_ACTIVITY_KERNEL (1U << 0)
@@ -288,6 +351,9 @@ _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, start) == 16U, "PtoP4 start")
 _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, end) == 24U, "PtoP4 end");
 _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, deviceId) == 32U, "PtoP4 deviceId");
 _Static_assert(sizeof(struct xprobe_cupti_device_table) == 8U, "device table header");
+_Static_assert(sizeof(struct xprobe_cupti_nvtx_table) == 24U, "NVTX table header");
+_Static_assert(sizeof(struct xprobe_cupti_clock_table) == 16U, "clock table");
+_Static_assert(sizeof(struct xprobe_cupti_nvtx_domain_entry) == 136U, "NVTX domain entry");
 _Static_assert(sizeof(struct xprobe_cupti_device_entry) == 48U, "device table entry");
 _Static_assert(sizeof(((CUuuid *)0)->bytes) == 16U, "CUuuid size");
 _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, contextId) == 36U, "PtoP4 contextId");
@@ -301,6 +367,14 @@ static int disable_kernel_activity_between_graph_launches(void);
 static void read_device_table(void);
 static int activate_capture(void);
 static int quiesce_capture_writers(void);
+static int route_nvtx_table(void *get_export_table, int version, uintptr_t startup_base,
+                            int *published);
+static void prepare_nvtx_for_arm(const struct xprobe_cupti_control_request *request,
+                                 pid_t peer_pid, unsigned long long peer_start_time);
+static int capture_uses_activity(void);
+static void prepare_nvtx_libraries(void);
+static int request_needs_nvtx(const struct xprobe_cupti_control_request *request);
+static void release_prepared_nvtx(void);
 static int capture_needs_record_kind(uint32_t first_kind, uint32_t second_kind);
 static int flush_forced_with_graph_tracing_off(CUptiResult *result, int mark_forced);
 
@@ -389,6 +463,10 @@ static void reset_capture(void)
 
     atomic_store_explicit(&callbacks_stopped, 0, memory_order_relaxed);
     atomic_store_explicit(&stop_timestamp_ns, 0U, memory_order_relaxed);
+    atomic_store_explicit(&nvtx_unnamed_ranges, 0U, memory_order_relaxed);
+    atomic_store_explicit(&nvtx_unknown_domain_ranges, 0U, memory_order_relaxed);
+    atomic_store_explicit(&records_before_arm, 0U, memory_order_relaxed);
+    atomic_store_explicit(&records_after_stop, 0U, memory_order_relaxed);
 
     if (capture_mode == XPROBE_CUPTI_CAPTURE_AGGREGATE) {
         for (index = 0U; index < record_capacity; ++index) {
@@ -597,6 +675,184 @@ static uint32_t copy_nvtx_name(char destination[XPROBE_CUPTI_NAME_LENGTH],
     }
     destination[index] = '\0';
     return complete;
+}
+
+static uint64_t nvtx_handle_hash(uintptr_t handle)
+{
+    return ((uint64_t)handle >> 4U) * 11400714819323198485ULL;
+}
+
+static int lock_nvtx_names(void)
+{
+    for (uint32_t attempt = 0U; attempt < XPROBE_NVTX_LOCK_ATTEMPTS; ++attempt) {
+        if (pthread_mutex_trylock(&nvtx_names_mutex) == 0) {
+            return 1;
+        }
+        sched_yield();
+    }
+    return 0;
+}
+
+/* A dropped registration (table full, lock busy) leaves later ranges with
+ * that handle unnamed or in an unrecorded domain; both are counted. */
+static void register_nvtx_string(uintptr_t handle, const char *name)
+{
+    uint64_t first = nvtx_handle_hash(handle) % XPROBE_NVTX_STRING_CAPACITY;
+
+    if (lock_nvtx_names() == 0) {
+        return;
+    }
+    for (uint64_t probe = 0U; probe < XPROBE_NVTX_PROBE_LIMIT; ++probe) {
+        struct xprobe_nvtx_string *slot =
+            &nvtx_strings[(first + probe) % XPROBE_NVTX_STRING_CAPACITY];
+        uintptr_t current = atomic_load_explicit(&slot->handle, memory_order_relaxed);
+
+        /* A handle is never reused for another string while NVTX runs. */
+        if (current == handle) {
+            break;
+        }
+        if (current == 0U) {
+            slot->name_complete = copy_nvtx_name(slot->name, name);
+            atomic_store_explicit(&slot->handle, handle, memory_order_release);
+            break;
+        }
+    }
+    (void)pthread_mutex_unlock(&nvtx_names_mutex);
+}
+
+static const struct xprobe_nvtx_string *find_nvtx_string(uintptr_t handle)
+{
+    uint64_t first = nvtx_handle_hash(handle) % XPROBE_NVTX_STRING_CAPACITY;
+
+    for (uint64_t probe = 0U; probe < XPROBE_NVTX_PROBE_LIMIT; ++probe) {
+        const struct xprobe_nvtx_string *slot =
+            &nvtx_strings[(first + probe) % XPROBE_NVTX_STRING_CAPACITY];
+        uintptr_t current = atomic_load_explicit(&slot->handle, memory_order_acquire);
+
+        if (current == handle) {
+            return slot;
+        }
+        if (current == 0U) {
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static void register_nvtx_domain(uintptr_t handle, const char *name)
+{
+    struct xprobe_cupti_nvtx_domain_entry candidate;
+    uint64_t first = nvtx_handle_hash(handle) % XPROBE_NVTX_DOMAIN_HANDLE_CAPACITY;
+    uint32_t count;
+    uint32_t domain_id = 0U;
+
+    memset(&candidate, 0, sizeof(candidate));
+    candidate.name_complete = copy_nvtx_name(candidate.name, name);
+    /* A cut name could merge two domains, and domain= could match a prefix:
+     * leave the domain unrecorded instead. */
+    if (candidate.name_complete == 0U || lock_nvtx_names() == 0) {
+        return;
+    }
+    count = atomic_load_explicit(&nvtx_domain_count, memory_order_relaxed);
+    for (uint32_t index = 0U; index < count; ++index) {
+        if (strcmp(nvtx_domains[index].name, candidate.name) == 0) {
+            domain_id = nvtx_domains[index].domain_id;
+            break;
+        }
+    }
+    if (domain_id == 0U) {
+        if (count == XPROBE_NVTX_DOMAIN_CAPACITY) {
+            (void)pthread_mutex_unlock(&nvtx_names_mutex);
+            return;
+        }
+        domain_id = count + 1U;
+        candidate.domain_id = domain_id;
+        nvtx_domains[count] = candidate;
+        atomic_store_explicit(&nvtx_domain_count, count + 1U, memory_order_release);
+    }
+    for (uint64_t probe = 0U; probe < XPROBE_NVTX_PROBE_LIMIT; ++probe) {
+        struct xprobe_nvtx_domain_handle *slot =
+            &nvtx_domain_handles[(first + probe) % XPROBE_NVTX_DOMAIN_HANDLE_CAPACITY];
+        uintptr_t current = atomic_load_explicit(&slot->handle, memory_order_relaxed);
+
+        if (current == handle) {
+            break;
+        }
+        if (current == 0U) {
+            slot->domain_id = domain_id;
+            atomic_store_explicit(&slot->handle, handle, memory_order_release);
+            break;
+        }
+    }
+    (void)pthread_mutex_unlock(&nvtx_names_mutex);
+}
+
+/*
+ * The domain table ID of a handle, and the handle's own key for thread range
+ * IDs: 0 for the default domain (it shares the push stack of nvtxRangePushA),
+ * else its slot in the handle map plus one. Two handles of one name share a
+ * domain ID but keep separate push stacks. Returns 0 for a handle the Agent
+ * did not record.
+ */
+static int nvtx_domain_lookup(nvtxDomainHandle_t domain, uint32_t *domain_id,
+                              uint32_t *handle_key)
+{
+    uintptr_t handle = (uintptr_t)domain;
+    uint64_t first = nvtx_handle_hash(handle) % XPROBE_NVTX_DOMAIN_HANDLE_CAPACITY;
+
+    *domain_id = 0U;
+    *handle_key = 0U;
+    if (domain == NULL) {
+        return 1;
+    }
+    for (uint64_t probe = 0U; probe < XPROBE_NVTX_PROBE_LIMIT; ++probe) {
+        uint64_t index = (first + probe) % XPROBE_NVTX_DOMAIN_HANDLE_CAPACITY;
+        const struct xprobe_nvtx_domain_handle *slot = &nvtx_domain_handles[index];
+        uintptr_t current = atomic_load_explicit(&slot->handle, memory_order_acquire);
+
+        if (current == handle) {
+            *domain_id = slot->domain_id;
+            *handle_key = (uint32_t)index + 1U;
+            return 1;
+        }
+        if (current == 0U) {
+            break;
+        }
+    }
+    return 0;
+}
+
+/* Record what NVTX registration returned, whether or not a capture runs. */
+static void nvtx_registration_callback(CUpti_CallbackId callback_id,
+                                       const CUpti_NvtxData *data)
+{
+    if (data == NULL || data->functionParams == NULL ||
+        data->functionReturnValue == NULL) {
+        return;
+    }
+    if (callback_id == CUPTI_CBID_NVTX_nvtxDomainRegisterStringA) {
+        const nvtxDomainRegisterStringA_params *params = data->functionParams;
+        uintptr_t handle =
+            (uintptr_t)*(const nvtxStringHandle_t *)data->functionReturnValue;
+
+        if (handle != 0U && params->string != NULL) {
+            register_nvtx_string(handle, params->string);
+        }
+    } else if (callback_id == CUPTI_CBID_NVTX_nvtxDomainCreateA) {
+        const nvtxDomainCreateA_params *params = data->functionParams;
+        uintptr_t handle =
+            (uintptr_t)*(const nvtxDomainHandle_t *)data->functionReturnValue;
+
+        if (handle != 0U && params->name != NULL) {
+            register_nvtx_domain(handle, params->name);
+        }
+    }
+}
+
+static int is_nvtx_registration(CUpti_CallbackId callback_id)
+{
+    return callback_id == CUPTI_CBID_NVTX_nvtxDomainRegisterStringA ||
+           callback_id == CUPTI_CBID_NVTX_nvtxDomainCreateA;
 }
 
 static size_t bounded_name_length(const char *name)
@@ -1037,7 +1293,8 @@ static void nvtx_range_capacity_reached(void)
 }
 
 static int remember_nvtx_range(uint32_t range_kind, uint64_t range_id,
-                               uint32_t start_tid, const char *name)
+                               uint32_t start_tid, const char *name,
+                               uint32_t name_complete, uint32_t domain_id)
 {
     uint64_t hash = nvtx_range_hash(range_kind, range_id);
     uint64_t first = hash % nvtx_range_capacity;
@@ -1076,7 +1333,8 @@ static int remember_nvtx_range(uint32_t range_kind, uint64_t range_id,
             slot->range_id = range_id;
             slot->range_kind = range_kind;
             slot->start_tid = start_tid;
-            slot->name_complete = copy_nvtx_name(slot->name, name);
+            slot->name_complete = copy_nvtx_name(slot->name, name) & name_complete;
+            slot->domain_id = domain_id;
             atomic_store_explicit(&slot->state, hash, memory_order_release);
             return 1;
         }
@@ -1124,6 +1382,7 @@ static int take_nvtx_range(uint32_t range_kind, uint64_t range_id,
         record->grid_z = range_kind;
         record->block_x = slot->start_tid;
         record->block_y = slot->name_complete;
+        record->block_z = slot->domain_id;
         memcpy(record->name, slot->name, sizeof(record->name));
         atomic_store_explicit(&slot->state, XPROBE_NVTX_SLOT_TOMBSTONE,
                               memory_order_release);
@@ -1133,14 +1392,16 @@ static int take_nvtx_range(uint32_t range_kind, uint64_t range_id,
 }
 
 static void enqueue_nvtx_range_start(uint32_t range_kind, uint64_t range_id,
-                                     const char *name, uint64_t timestamp_ns)
+                                     const char *name, uint32_t name_complete,
+                                     uint32_t domain_id, uint64_t timestamp_ns)
 {
     struct xprobe_cupti_record record;
     uint32_t start_tid = current_tid();
 
     if (atomic_load_explicit(&capture_state, memory_order_relaxed) !=
             XPROBE_CUPTI_CAPTURE_ACTIVE ||
-        remember_nvtx_range(range_kind, range_id, start_tid, name) == 0) {
+        remember_nvtx_range(range_kind, range_id, start_tid, name, name_complete,
+                            domain_id) == 0) {
         return;
     }
     initialize_record(&record, XPROBE_CUPTI_NVTX_RANGE_START, timestamp_ns);
@@ -1148,7 +1409,8 @@ static void enqueue_nvtx_range_start(uint32_t range_kind, uint64_t range_id,
     record.grid_y = (uint32_t)(range_id >> 32U);
     record.grid_z = range_kind;
     record.block_x = start_tid;
-    record.block_y = copy_nvtx_name(record.name, name);
+    record.block_y = copy_nvtx_name(record.name, name) & name_complete;
+    record.block_z = domain_id;
     enqueue_record(&record);
 }
 
@@ -1181,11 +1443,18 @@ static void enqueue_api_record(const CUpti_CallbackData *data,
     enqueue_record(&record);
 }
 
-static int nvtx_ascii_message(CUpti_CallbackId callback_id,
-                              const CUpti_NvtxData *data, const char **message)
+/* The name and domain of a range NVTX starts. Returns 1 with a name, 0 when
+ * the name cannot be read (a wide string, or a registered string registered
+ * before the Agent saw it), and -1 for malformed parameters. */
+static int nvtx_range_message(CUpti_CallbackId callback_id, const CUpti_NvtxData *data,
+                              const char **message, uint32_t *name_complete,
+                              nvtxDomainHandle_t *domain)
 {
     const nvtxEventAttributes_t *attributes;
+    const struct xprobe_nvtx_string *registered;
 
+    *name_complete = 1U;
+    *domain = NULL;
     switch (callback_id) {
     case CUPTI_CBID_NVTX_nvtxRangeStartA:
         *message =
@@ -1203,6 +1472,16 @@ static int nvtx_ascii_message(CUpti_CallbackId callback_id,
         attributes =
             ((const nvtxRangePushEx_params *)data->functionParams)->eventAttrib;
         break;
+    case CUPTI_CBID_NVTX_nvtxDomainRangeStartEx:
+        *domain = ((const nvtxDomainRangeStartEx_params *)data->functionParams)->domain;
+        attributes =
+            ((const nvtxDomainRangeStartEx_params *)data->functionParams)->core.eventAttrib;
+        break;
+    case CUPTI_CBID_NVTX_nvtxDomainRangePushEx:
+        *domain = ((const nvtxDomainRangePushEx_params *)data->functionParams)->domain;
+        attributes =
+            ((const nvtxDomainRangePushEx_params *)data->functionParams)->core.eventAttrib;
+        break;
     default:
         return -1;
     }
@@ -1212,18 +1491,37 @@ static int nvtx_ascii_message(CUpti_CallbackId callback_id,
                 sizeof(attributes->message)) {
         return -1;
     }
-    if (attributes->messageType != NVTX_MESSAGE_TYPE_ASCII) {
-        return 0;
+    if (attributes->messageType == NVTX_MESSAGE_TYPE_ASCII) {
+        *message = attributes->message.ascii;
+        return *message == NULL ? -1 : 1;
     }
-    *message = attributes->message.ascii;
-    return *message == NULL ? -1 : 1;
+    if (attributes->messageType == NVTX_MESSAGE_TYPE_REGISTERED &&
+        attributes->message.registered != NULL &&
+        (registered = find_nvtx_string((uintptr_t)attributes->message.registered)) !=
+            NULL) {
+        *message = registered->name;
+        *name_complete = registered->name_complete;
+        return 1;
+    }
+    return 0;
+}
+
+/* A thread range: its thread, then its domain handle's key and push level,
+ * since each domain handle keeps its own push stack. Levels above 0xFFFF are
+ * refused before this. */
+static uint64_t nvtx_thread_range_id(uint32_t tid, uint32_t handle_key, int level)
+{
+    return ((uint64_t)tid << 32U) | ((uint64_t)handle_key << 16U) | (uint64_t)level;
 }
 
 static void nvtx_callback(CUpti_CallbackId callback_id,
                           const CUpti_NvtxData *data)
 {
-    const char *name;
-    uint32_t tid;
+    const char *name = NULL;
+    nvtxDomainHandle_t domain = NULL;
+    uint32_t name_complete;
+    uint32_t domain_id;
+    uint32_t handle_key;
     uint64_t range_id;
     uint64_t timestamp_ns;
     int message_status;
@@ -1240,43 +1538,25 @@ static void nvtx_callback(CUpti_CallbackId callback_id,
     switch (callback_id) {
     case CUPTI_CBID_NVTX_nvtxRangeStartA:
     case CUPTI_CBID_NVTX_nvtxRangeStartEx:
-        if (data->functionParams == NULL) {
-            atomic_fetch_add_explicit(&unknown_records, 1U, memory_order_relaxed);
-            return;
-        }
-        message_status = nvtx_ascii_message(callback_id, data, &name);
-        if (message_status == 0) {
-            return;
-        }
-        if (message_status < 0 || data->functionReturnValue == NULL) {
-            atomic_fetch_add_explicit(&unknown_records, 1U, memory_order_relaxed);
-            return;
-        }
-        if (values_match_capture(XPROBE_CUPTI_NVTX_RANGE_START,
-                                 XPROBE_CUPTI_NVTX_RANGE_END, 0U, 0U,
-                                 name) == 0 ||
-            monotonic_timestamp_ns(&timestamp_ns) != XPROBE_CUPTI_AGENT_READY) {
-            return;
-        }
-        range_id = *(const nvtxRangeId_t *)data->functionReturnValue;
-        if (range_id == 0U) {
-            atomic_fetch_add_explicit(&unknown_records, 1U, memory_order_relaxed);
-            return;
-        }
-        enqueue_nvtx_range_start(XPROBE_NVTX_RANGE_PROCESS, range_id, name,
-                                 timestamp_ns);
-        return;
+    case CUPTI_CBID_NVTX_nvtxDomainRangeStartEx:
     case CUPTI_CBID_NVTX_nvtxRangePushA:
     case CUPTI_CBID_NVTX_nvtxRangePushEx:
-        if (data->functionParams == NULL) {
+    case CUPTI_CBID_NVTX_nvtxDomainRangePushEx: {
+        int process = callback_id == CUPTI_CBID_NVTX_nvtxRangeStartA ||
+                      callback_id == CUPTI_CBID_NVTX_nvtxRangeStartEx ||
+                      callback_id == CUPTI_CBID_NVTX_nvtxDomainRangeStartEx;
+
+        if (data->functionParams == NULL || data->functionReturnValue == NULL) {
             atomic_fetch_add_explicit(&unknown_records, 1U, memory_order_relaxed);
             return;
         }
-        message_status = nvtx_ascii_message(callback_id, data, &name);
+        message_status =
+            nvtx_range_message(callback_id, data, &name, &name_complete, &domain);
         if (message_status == 0) {
+            atomic_fetch_add_explicit(&nvtx_unnamed_ranges, 1U, memory_order_relaxed);
             return;
         }
-        if (message_status < 0 || data->functionReturnValue == NULL) {
+        if (message_status < 0) {
             atomic_fetch_add_explicit(&unknown_records, 1U, memory_order_relaxed);
             return;
         }
@@ -1284,29 +1564,49 @@ static void nvtx_callback(CUpti_CallbackId callback_id,
                                  XPROBE_CUPTI_NVTX_RANGE_END, 0U, 0U,
                                  name) == 0 ||
             monotonic_timestamp_ns(&timestamp_ns) != XPROBE_CUPTI_AGENT_READY) {
+            return;
+        }
+        if (nvtx_domain_lookup(domain, &domain_id, &handle_key) == 0) {
+            atomic_fetch_add_explicit(&nvtx_unknown_domain_ranges, 1U,
+                                      memory_order_relaxed);
+            return;
+        }
+        if (process != 0) {
+            range_id = *(const nvtxRangeId_t *)data->functionReturnValue;
+            if (range_id == 0U) {
+                atomic_fetch_add_explicit(&unknown_records, 1U, memory_order_relaxed);
+                return;
+            }
+            enqueue_nvtx_range_start(XPROBE_NVTX_RANGE_PROCESS, range_id, name,
+                                     name_complete, domain_id, timestamp_ns);
             return;
         }
         level = *(const int *)data->functionReturnValue;
-        if (level < 0) {
+        if (level < 0 || level > 0xFFFF) {
             atomic_fetch_add_explicit(&unknown_records, 1U, memory_order_relaxed);
             return;
         }
-        tid = current_tid();
-        range_id = ((uint64_t)tid << 32U) | (uint32_t)level;
-        enqueue_nvtx_range_start(XPROBE_NVTX_RANGE_THREAD, range_id, name,
-                                 timestamp_ns);
+        enqueue_nvtx_range_start(XPROBE_NVTX_RANGE_THREAD,
+                                 nvtx_thread_range_id(current_tid(), handle_key, level),
+                                 name, name_complete, domain_id, timestamp_ns);
         return;
+    }
     case CUPTI_CBID_NVTX_nvtxRangeEnd:
+    case CUPTI_CBID_NVTX_nvtxDomainRangeEnd:
         if (data->functionParams == NULL) {
             atomic_fetch_add_explicit(&unknown_records, 1U, memory_order_relaxed);
             return;
         }
-        range_id =
-            ((const nvtxRangeEnd_params *)data->functionParams)->id;
+        range_id = callback_id == CUPTI_CBID_NVTX_nvtxRangeEnd
+                       ? ((const nvtxRangeEnd_params *)data->functionParams)->id
+                       : ((const nvtxDomainRangeEnd_params *)data->functionParams)->core.id;
         enqueue_nvtx_range_end(XPROBE_NVTX_RANGE_PROCESS, range_id);
         return;
     case CUPTI_CBID_NVTX_nvtxRangePop:
-        if (data->functionReturnValue == NULL) {
+    case CUPTI_CBID_NVTX_nvtxDomainRangePop:
+        if (data->functionReturnValue == NULL ||
+            (callback_id == CUPTI_CBID_NVTX_nvtxDomainRangePop &&
+             data->functionParams == NULL)) {
             atomic_fetch_add_explicit(&unknown_records, 1U, memory_order_relaxed);
             return;
         }
@@ -1317,9 +1617,17 @@ static void nvtx_callback(CUpti_CallbackId callback_id,
              * range the capture never saw start, like an orphan end. */
             return;
         }
-        tid = current_tid();
-        range_id = ((uint64_t)tid << 32U) | (uint32_t)level;
-        enqueue_nvtx_range_end(XPROBE_NVTX_RANGE_THREAD, range_id);
+        if (callback_id == CUPTI_CBID_NVTX_nvtxDomainRangePop) {
+            domain = ((const nvtxDomainRangePop_params *)data->functionParams)->domain;
+        }
+        /* The start of a range in an unrecorded domain, or above level
+         * 0xFFFF, was not recorded either. */
+        if (level > 0xFFFF ||
+            nvtx_domain_lookup(domain, &domain_id, &handle_key) == 0) {
+            return;
+        }
+        enqueue_nvtx_range_end(XPROBE_NVTX_RANGE_THREAD,
+                               nvtx_thread_range_id(current_tid(), handle_key, level));
         return;
     default:
         atomic_fetch_add_explicit(&unknown_records, 1U, memory_order_relaxed);
@@ -1443,6 +1751,10 @@ static void CUPTIAPI api_callback(void *userdata, CUpti_CallbackDomain domain,
     if (domain == CUPTI_CB_DOMAIN_DRIVER_API && is_graph_instantiate(callback_id) &&
         atomic_load_explicit(&graph_trace_startup, memory_order_acquire) != 0) {
         graph_instantiate_hook(callback_data);
+    }
+    if (domain == CUPTI_CB_DOMAIN_NVTX && is_nvtx_registration(callback_id)) {
+        nvtx_registration_callback(callback_id, callback_data);
+        return;
     }
     if (agent_driver_call != 0 ||
         atomic_load_explicit(&callbacks_stopped, memory_order_relaxed) != 0) {
@@ -1615,6 +1927,7 @@ static int activity_in_capture_of(uint64_t start_ns, uint64_t end_ns, int graph)
     if (normalize_activity_timestamp(
             capture_mode == XPROBE_CUPTI_CAPTURE_AGGREGATE ? start_ns : end_ns) <
         capture_start_timestamp_ns) {
+        atomic_fetch_add_explicit(&records_before_arm, 1U, memory_order_relaxed);
         return 0;
     }
     if (stop_ns != 0U) {
@@ -1627,6 +1940,7 @@ static int activity_in_capture_of(uint64_t start_ns, uint64_t end_ns, int graph)
         if (start > stop_ns &&
             monotonic_timestamp_ns(&now_ns) == XPROBE_CUPTI_AGENT_READY &&
             start <= now_ns) {
+            atomic_fetch_add_explicit(&records_after_stop, 1U, memory_order_relaxed);
             return 0;
         }
         atomic_fetch_add_explicit(&kept_while_stopping, 1U, memory_order_relaxed);
@@ -2254,7 +2568,11 @@ static void initialize_output_header(struct xprobe_cupti_output_header *header,
     header->record_size = sizeof(records[0]);
     header->feature_flags = XPROBE_CUPTI_FEATURE_TRANSFER_RECORDS;
     if (atomic_load_explicit(&nvtx_injection_active, memory_order_acquire) != 0) {
-        header->feature_flags |= XPROBE_CUPTI_FEATURE_NVTX_RECORDS;
+        header->feature_flags |=
+            XPROBE_CUPTI_FEATURE_NVTX_RECORDS | XPROBE_CUPTI_FEATURE_NVTX_TABLE;
+        if (atomic_load_explicit(&nvtx_attached_online, memory_order_acquire) != 0) {
+            header->feature_flags |= XPROBE_CUPTI_FEATURE_NVTX_ATTACHED;
+        }
     }
     if (atomic_load_explicit(&capture_peer_memcpy, memory_order_relaxed) != 0) {
         header->feature_flags |= XPROBE_CUPTI_FEATURE_PEER_MEMCPY;
@@ -2266,6 +2584,7 @@ static void initialize_output_header(struct xprobe_cupti_output_header *header,
         header->feature_flags |= XPROBE_CUPTI_FEATURE_DEVICE_TABLE;
     }
     header->feature_flags |= XPROBE_CUPTI_FEATURE_MEMORY_KINDS;
+    header->feature_flags |= XPROBE_CUPTI_FEATURE_CLOCK_TABLE;
     if ((enabled_activity_mask & XPROBE_CUPTI_ACTIVITY_KERNEL) != 0U &&
         atomic_load_explicit(&stop_timestamp_ns, memory_order_relaxed) != 0U) {
         header->feature_flags |= XPROBE_CUPTI_FEATURE_KERNEL_ACTIVITY_ON;
@@ -2406,6 +2725,53 @@ static int write_device_table(int descriptor,
                           device_count * sizeof(device_entries[0]));
 }
 
+/* Follows the header's flags: NVTX routing can start between building the
+ * header and writing the tables. */
+static int write_nvtx_table(int descriptor,
+                            int (*write_function)(int, const void *, size_t),
+                            uint32_t feature_flags)
+{
+    uint32_t count;
+    struct xprobe_cupti_nvtx_table table;
+
+    if ((feature_flags & XPROBE_CUPTI_FEATURE_NVTX_TABLE) == 0U) {
+        return 0;
+    }
+    count = atomic_load_explicit(&nvtx_domain_count, memory_order_acquire);
+    table.domain_count = count;
+    table.entry_size = (uint32_t)sizeof(nvtx_domains[0]);
+    table.unnamed_ranges = atomic_load_explicit(&nvtx_unnamed_ranges, memory_order_relaxed);
+    table.unknown_domain_ranges =
+        atomic_load_explicit(&nvtx_unknown_domain_ranges, memory_order_relaxed);
+    if (write_function(descriptor, &table, sizeof(table)) != 0) {
+        return -1;
+    }
+    for (uint32_t index = 0U; index < count; ++index) {
+        if (write_function(descriptor, &nvtx_domains[index],
+                           sizeof(nvtx_domains[index])) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Follows the header's flags, like the NVTX table. */
+static int write_clock_table(int descriptor,
+                             int (*write_function)(int, const void *, size_t),
+                             uint32_t feature_flags)
+{
+    struct xprobe_cupti_clock_table table;
+
+    if ((feature_flags & XPROBE_CUPTI_FEATURE_CLOCK_TABLE) == 0U) {
+        return 0;
+    }
+    table.records_before_arm =
+        atomic_load_explicit(&records_before_arm, memory_order_relaxed);
+    table.records_after_stop =
+        atomic_load_explicit(&records_after_stop, memory_order_relaxed);
+    return write_function(descriptor, &table, sizeof(table));
+}
+
 static int write_capture(int descriptor, int is_socket, uint64_t record_offset)
 {
     struct xprobe_cupti_output_header header;
@@ -2413,6 +2779,7 @@ static int write_capture(int descriptor, int is_socket, uint64_t record_offset)
         is_socket != 0 ? send_all : write_all;
     uint64_t available;
     int result;
+
 
     if (capture_mode == XPROBE_CUPTI_CAPTURE_EXACT) {
         /* Callbacks advance the commit count a bounded step at a time; the
@@ -2444,6 +2811,12 @@ static int write_capture(int descriptor, int is_socket, uint64_t record_offset)
             result = write_device_table(descriptor, write_function);
         }
         if (result == 0) {
+            result = write_nvtx_table(descriptor, write_function, header.feature_flags);
+        }
+        if (result == 0) {
+            result = write_clock_table(descriptor, write_function, header.feature_flags);
+        }
+        if (result == 0) {
             result = write_function(descriptor, ring_snapshot,
                                     count * sizeof(records[0]));
         }
@@ -2453,6 +2826,12 @@ static int write_capture(int descriptor, int is_socket, uint64_t record_offset)
     result = write_function(descriptor, &header, sizeof(header));
     if (result == 0) {
         result = write_device_table(descriptor, write_function);
+    }
+    if (result == 0) {
+        result = write_nvtx_table(descriptor, write_function, header.feature_flags);
+    }
+    if (result == 0) {
+        result = write_clock_table(descriptor, write_function, header.feature_flags);
     }
     if (result == 0 && capture_mode == XPROBE_CUPTI_CAPTURE_AGGREGATE) {
         result = write_aggregate_records(descriptor, write_function);
@@ -2951,7 +3330,9 @@ static void *serve_snapshots(void *unused)
             (request.command != XPROBE_CUPTI_CONTROL_ARM &&
              request.filter_count != 0U)) {
             fprintf(stderr, "xprobe CUPTI: invalid snapshot control request\n");
-        } else if ((read_device_table(), pthread_mutex_lock(&flush_mutex)) != 0) {
+        } else if ((read_device_table(),
+                    prepare_nvtx_for_arm(&request, peer_pid, peer_start_time),
+                    pthread_mutex_lock(&flush_mutex)) != 0) {
             /* The device table is read before the lock, so a driver call
              * never holds up a flush or a callback waiting on it. */
             fprintf(stderr, "xprobe CUPTI: failed to lock snapshot flush mutex\n");
@@ -3003,6 +3384,9 @@ static void *serve_snapshots(void *unused)
                 fprintf(stderr, "xprobe CUPTI: failed to unlock snapshot flush mutex\n");
             }
         }
+        /* A dlclose that drops a library's last reference runs its
+         * destructors: never under an Agent lock. */
+        release_prepared_nvtx();
         if (close(client) != 0) {
             fprintf(stderr, "xprobe CUPTI: failed to close snapshot client: %s\n",
                     strerror(errno));
@@ -3111,15 +3495,20 @@ static void start_graph_launch_tracking(void)
         CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz,
     };
 
+    if (pthread_mutex_lock(&subscriber_mutex) != 0) {
+        return;
+    }
     for (size_t index = 0U; index < sizeof(launches) / sizeof(launches[0]); ++index) {
         CUptiResult result =
             cuptiEnableCallback(1U, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, launches[index]);
         if (result != CUPTI_SUCCESS) {
             /* Without tracking, STOP leaves kernel activity on. */
             report_cupti_error("cuptiEnableCallback(cuGraphLaunch)", result);
+            (void)pthread_mutex_unlock(&subscriber_mutex);
             return;
         }
     }
+    (void)pthread_mutex_unlock(&subscriber_mutex);
     if (monotonic_timestamp_ns(&graph_launch_tracking_since_ns) != XPROBE_CUPTI_AGENT_READY) {
         return;
     }
@@ -3283,7 +3672,8 @@ static int disable_activities(int allow_kernel)
     return status;
 }
 
-static int enable_graph_instantiate_hook(void)
+/* Caller holds subscriber_mutex. */
+static int enable_graph_instantiate_hook_locked(void)
 {
     static const CUpti_CallbackId instantiate[] = {
         CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate,
@@ -3293,37 +3683,36 @@ static int enable_graph_instantiate_hook(void)
         CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithParams_ptsz,
     };
 
-    for (size_t index = 0U; index < sizeof(instantiate) / sizeof(instantiate[0]);
+    int status = XPROBE_CUPTI_AGENT_READY;
+
+    for (size_t index = 0U; status == XPROBE_CUPTI_AGENT_READY &&
+                            index < sizeof(instantiate) / sizeof(instantiate[0]);
          ++index) {
         CUptiResult result = cuptiEnableCallback(1U, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
                                                  instantiate[index]);
         if (result != CUPTI_SUCCESS) {
             report_cupti_error("cuptiEnableCallback(cuGraphInstantiate)", result);
-            return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+            status = XPROBE_CUPTI_AGENT_CUPTI_ERROR;
         }
     }
-    return XPROBE_CUPTI_AGENT_READY;
+    return status;
 }
 
-/* Turn off every driver API callback except the instantiate hook. */
-static int disable_driver_callbacks_but_instantiate(void)
+/* Turn off every callback of a domain except those the process lifetime
+ * hooks need: graph instantiation, and NVTX string and domain registration.
+ * Turning the whole domain off and the hooks on again would leave a gap. */
+static int disable_callbacks_but_hooks(CUpti_CallbackDomain domain, uint32_t callback_count,
+                                       int (*keep)(CUpti_CallbackId))
 {
-    for (uint32_t callback_id = 1U; callback_id < CUPTI_DRIVER_TRACE_CBID_SIZE;
-         ++callback_id) {
-        const char *callback_name = NULL;
+    for (uint32_t callback_id = 1U; callback_id < callback_count; ++callback_id) {
         CUptiResult result;
 
-        if (is_graph_instantiate(callback_id) != 0) {
+        if (keep(callback_id) != 0) {
             continue;
         }
-        result = cuptiGetCallbackName(CUPTI_CB_DOMAIN_DRIVER_API, callback_id,
-                                      &callback_name);
+        result = cuptiEnableCallback(0U, subscriber, domain, callback_id);
         if (result == CUPTI_ERROR_INVALID_PARAMETER) {
             continue;
-        }
-        if (result == CUPTI_SUCCESS) {
-            result = cuptiEnableCallback(0U, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
-                                         callback_id);
         }
         if (result != CUPTI_SUCCESS) {
             report_cupti_error("cuptiEnableCallback(disable)", result);
@@ -3346,7 +3735,7 @@ static int shutdown_agent(void)
     if (subscriber_active != 0) {
         /* NVTX routing and the graph instantiate hook need the subscriber for
          * the process lifetime: turn its callbacks off instead. */
-        if (atomic_load_explicit(&nvtx_injection_active, memory_order_acquire) != 0 ||
+        if (atomic_load_explicit(&nvtx_routing_pinned, memory_order_acquire) != 0 ||
             atomic_load_explicit(&graph_trace_startup, memory_order_acquire) != 0) {
             static const CUpti_CallbackDomain domains[] = {
                 CUPTI_CB_DOMAIN_DRIVER_API,
@@ -3356,11 +3745,22 @@ static int shutdown_agent(void)
 
             for (size_t index = 0U;
                  index < sizeof(domains) / sizeof(domains[0]); ++index) {
-                /* The instantiate hook must never go quiet: a graph
-                 * instantiated meanwhile would be untraced. */
+                /* The instantiate and NVTX registration hooks must never
+                 * go quiet: a graph instantiated meanwhile would be
+                 * untraced, a string registered meanwhile unnamed. */
                 if (domains[index] == CUPTI_CB_DOMAIN_DRIVER_API &&
                     atomic_load_explicit(&graph_trace_startup, memory_order_acquire) != 0) {
-                    if (disable_driver_callbacks_but_instantiate() !=
+                    if (disable_callbacks_but_hooks(CUPTI_CB_DOMAIN_DRIVER_API,
+                                                    CUPTI_DRIVER_TRACE_CBID_SIZE,
+                                                    is_graph_instantiate) !=
+                        XPROBE_CUPTI_AGENT_READY) {
+                        status = XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+                    }
+                    continue;
+                }
+                if (domains[index] == CUPTI_CB_DOMAIN_NVTX) {
+                    if (disable_callbacks_but_hooks(CUPTI_CB_DOMAIN_NVTX, CUPTI_CBID_NVTX_SIZE,
+                                                    is_nvtx_registration) !=
                         XPROBE_CUPTI_AGENT_READY) {
                         status = XPROBE_CUPTI_AGENT_CUPTI_ERROR;
                     }
@@ -3391,15 +3791,12 @@ static int shutdown_agent(void)
     return status;
 }
 
-static int ensure_subscriber(void)
+/* Caller holds subscriber_mutex. */
+static int subscribe_locked(void)
 {
     CUptiResult result;
     int status = XPROBE_CUPTI_AGENT_READY;
 
-    if (pthread_mutex_lock(&subscriber_mutex) != 0) {
-        remember_output_error();
-        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
-    }
     if (subscriber_active == 0) {
         result = cuptiSubscribe(&subscriber, api_callback, NULL);
         if (result != CUPTI_SUCCESS) {
@@ -3415,6 +3812,18 @@ static int ensure_subscriber(void)
             subscriber_active = 1;
         }
     }
+    return status;
+}
+
+static int ensure_subscriber(void)
+{
+    int status;
+
+    if (pthread_mutex_lock(&subscriber_mutex) != 0) {
+        remember_output_error();
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
+    status = subscribe_locked();
     if (pthread_mutex_unlock(&subscriber_mutex) != 0) {
         remember_output_error();
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
@@ -3559,8 +3968,8 @@ static int enable_filtered_callbacks(CUpti_CallbackDomain domain,
     return XPROBE_CUPTI_AGENT_READY;
 }
 
-static int enable_api_callbacks(CUpti_CallbackDomain domain,
-                                uint32_t callback_count)
+static int enable_api_callbacks_locked(CUpti_CallbackDomain domain,
+                                       uint32_t callback_count)
 {
     CUptiResult result;
 
@@ -3573,6 +3982,20 @@ static int enable_api_callbacks(CUpti_CallbackDomain domain,
         return XPROBE_CUPTI_AGENT_READY;
     }
     return enable_filtered_callbacks(domain, callback_count);
+}
+
+/* CUPTI needs one subscriber's configuration calls serialized: NVTX routing
+ * may configure it from an application thread at the same time. */
+static int enable_api_callbacks(CUpti_CallbackDomain domain, uint32_t callback_count)
+{
+    int status;
+
+    if (pthread_mutex_lock(&subscriber_mutex) != 0) {
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
+    status = enable_api_callbacks_locked(domain, callback_count);
+    (void)pthread_mutex_unlock(&subscriber_mutex);
+    return status;
 }
 
 /* Read every CUDA ordinal's UUID from the driver the target loaded, once
@@ -3690,6 +4113,766 @@ static int start_graph_trace_capture(void)
     return XPROBE_CUPTI_AGENT_READY;
 }
 
+/*
+ * Online NVTX attach. Each library that embeds the NVTX v3 headers keeps a
+ * local nvtxGetExportTable_v3 in its .symtab; the NVTX v2 libnvToolsExt.so.1
+ * (linked by PyTorch 2.3, for example) exports nvtxGetExportTable. Handing
+ * the table to cuptiNvtxInitialize2 or cuptiNvtxInitialize routes that copy's
+ * NVTX calls to CUPTI even after the copy initialized with no tool.
+ *
+ * ARM does this in two steps on the control thread:
+ * - prepare_nvtx_libraries(), before ARM takes flush_mutex, goes through the
+ *   objects the loader lists. It pins each with dlopen(RTLD_NOLOAD) and keeps
+ *   its program headers, finds its file through /proc/self/maps (the loader's
+ *   name may be relative), and uses the file only when it is the mapped file
+ *   (same inode) or carries the same build ID, and its code at each symbol
+ *   matches memory. It then runs each v3 copy's own initializer: initializing
+ *   after the attach, with no injection library, would clear every dispatch
+ *   slot, and with NVTX_INJECTION64_PATH the initializer loads that library,
+ *   which may be this Agent calling back into it.
+ * - attach_nvtx_libraries(), under flush_mutex, routes the prepared tables,
+ *   skipping those NVTX_INJECTION64_PATH already routed.
+ *
+ * CUPTI rejects a second attach of a v2 table, so each object is attached
+ * once and keeps its pin; one whose attach failed after CUPTI was called is
+ * retried with the pin it holds. Strings and domains registered before the
+ * attach got NULL handles from the no-op dispatch and stay unnamed.
+ */
+#define XPROBE_NVTX_OBJECT_CAPACITY 4096U
+#define XPROBE_NVTX_SEGMENT_CAPACITY 64U
+#define XPROBE_NVTX_CODE_CHECK_BYTES 16U
+
+enum xprobe_nvtx_object_state {
+    XPROBE_NVTX_OBJECT_ATTACHED = 1,
+    XPROBE_NVTX_OBJECT_WITHOUT_NVTX = 2,
+    /* CUPTI was called and failed: the object keeps one pin for a retry. */
+    XPROBE_NVTX_OBJECT_FAILED = 3
+};
+
+struct xprobe_nvtx_object {
+    uintptr_t base;
+    dev_t device;
+    ino_t inode;
+    int state;
+};
+
+/* Objects ARM is done with; only the control thread touches these. */
+static struct xprobe_nvtx_object nvtx_objects[XPROBE_NVTX_OBJECT_CAPACITY];
+static uint32_t nvtx_object_count;
+
+struct xprobe_nvtx_candidate {
+    uintptr_t base;
+    int is_main;
+    char *name;
+};
+
+struct xprobe_nvtx_scan {
+    struct xprobe_nvtx_candidate *candidates;
+    uint32_t count;
+    uint32_t seen;
+    uintptr_t agent_base;
+};
+
+/* An object's own copy of its program headers, taken after it is pinned. */
+struct xprobe_nvtx_loaded {
+    uintptr_t base;
+    int is_main;
+    const char *name;
+    Elf64_Phdr segments[XPROBE_NVTX_SEGMENT_CAPACITY];
+    Elf64_Half segment_count;
+    int found;
+    uint32_t index;
+};
+
+/* A table prepare_nvtx_libraries() found for attach_nvtx_libraries(). */
+struct xprobe_nvtx_prepared {
+    uintptr_t table;
+    int version;
+    /* The pin to keep on success; NULL when an earlier ARM holds it. */
+    void *handle;
+    struct xprobe_nvtx_object identity;
+    char *path;
+};
+
+enum {
+    XPROBE_NVTX_PREPARE_NONE = 0,
+    XPROBE_NVTX_PREPARE_READY = 1,
+    XPROBE_NVTX_PREPARE_OTHER_TOOL = 2
+};
+
+static struct xprobe_nvtx_prepared *nvtx_prepared;
+static uint32_t nvtx_prepared_count;
+static int nvtx_prepare_state;
+
+static struct xprobe_nvtx_object *find_nvtx_object(const struct xprobe_nvtx_object *identity)
+{
+    for (uint32_t index = 0U; index < nvtx_object_count; ++index) {
+        if (nvtx_objects[index].base == identity->base &&
+            nvtx_objects[index].device == identity->device &&
+            nvtx_objects[index].inode == identity->inode) {
+            return &nvtx_objects[index];
+        }
+    }
+    return NULL;
+}
+
+/* Record an outcome; an object already listed takes the new state. */
+static void remember_nvtx_object(const struct xprobe_nvtx_object *identity, int state)
+{
+    struct xprobe_nvtx_object *object = find_nvtx_object(identity);
+
+    if (object == NULL) {
+        if (nvtx_object_count == XPROBE_NVTX_OBJECT_CAPACITY) {
+            return;
+        }
+        object = &nvtx_objects[nvtx_object_count++];
+        *object = *identity;
+    }
+    object->state = state;
+}
+
+/* Runs under the loader's lock: copy what the scan needs, load nothing. */
+static int collect_nvtx_candidate(struct dl_phdr_info *info, size_t size, void *data)
+{
+    struct xprobe_nvtx_scan *scan = data;
+    struct xprobe_nvtx_candidate *candidate;
+    int is_main = scan->seen == 0U;
+
+    (void)size;
+    ++scan->seen;
+    /* The vDSO has a name without a file; the Agent has no NVTX copy. */
+    if ((!is_main && (info->dlpi_name == NULL || info->dlpi_name[0] == '\0')) ||
+        (uintptr_t)info->dlpi_addr == scan->agent_base ||
+        scan->count == XPROBE_NVTX_OBJECT_CAPACITY) {
+        return 0;
+    }
+    candidate = &scan->candidates[scan->count];
+    candidate->name = strdup(is_main || info->dlpi_name == NULL ? "" : info->dlpi_name);
+    if (candidate->name == NULL) {
+        return 0;
+    }
+    candidate->base = (uintptr_t)info->dlpi_addr;
+    candidate->is_main = is_main;
+    ++scan->count;
+    return 0;
+}
+
+/* Runs under the loader's lock: copy the pinned object's program headers. */
+static int copy_loaded_segments(struct dl_phdr_info *info, size_t size, void *data)
+{
+    struct xprobe_nvtx_loaded *loaded = data;
+    uint32_t index = loaded->index++;
+
+    (void)size;
+    if (loaded->found != 0 || (uintptr_t)info->dlpi_addr != loaded->base ||
+        (loaded->is_main != 0 ? index != 0U
+                              : info->dlpi_name == NULL ||
+                                    strcmp(info->dlpi_name, loaded->name) != 0)) {
+        return 0;
+    }
+    if (info->dlpi_phnum > XPROBE_NVTX_SEGMENT_CAPACITY) {
+        return 1;
+    }
+    memcpy(loaded->segments, info->dlpi_phdr, info->dlpi_phnum * sizeof(Elf64_Phdr));
+    loaded->segment_count = info->dlpi_phnum;
+    loaded->found = 1;
+    return 1;
+}
+
+/* The file the kernel mapped at an object's first segment, from
+ * /proc/self/maps, with its device and inode. */
+static int find_mapped_file(const struct xprobe_nvtx_loaded *loaded, char *path,
+                            size_t path_size, dev_t *device, ino_t *inode)
+{
+    char line[PATH_MAX + 128];
+    uintptr_t first = 0U;
+    int found = 0;
+    FILE *maps;
+
+    for (Elf64_Half index = 0U; index < loaded->segment_count; ++index) {
+        if (loaded->segments[index].p_type == PT_LOAD &&
+            loaded->segments[index].p_offset == 0U) {
+            first = loaded->base + (uintptr_t)(loaded->segments[index].p_vaddr &
+                                               ~(uint64_t)0xfffU);
+            found = 1;
+            break;
+        }
+    }
+    if (found == 0) {
+        return 0;
+    }
+    maps = fopen("/proc/self/maps", "re");
+    if (maps == NULL) {
+        return 0;
+    }
+    found = 0;
+    while (fgets(line, sizeof(line), maps) != NULL) {
+        unsigned long start;
+        unsigned long offset;
+        unsigned int major_number;
+        unsigned int minor_number;
+        unsigned long inode_number;
+        int consumed = 0;
+        size_t length;
+        char *name;
+
+        if (sscanf(line, "%lx-%*x %*s %lx %x:%x %lu %n", &start, &offset, &major_number,
+                   &minor_number, &inode_number, &consumed) < 5 ||
+            consumed == 0 || start != first || offset != 0U) {
+            continue;
+        }
+        name = line + consumed;
+        length = strcspn(name, "\n");
+        name[length] = '\0';
+        if (name[0] != '/' || length >= path_size ||
+            (length >= sizeof(" (deleted)") - 1U &&
+             strcmp(name + length - (sizeof(" (deleted)") - 1U), " (deleted)") == 0)) {
+            break;
+        }
+        memcpy(path, name, length + 1U);
+        *device = makedev(major_number, minor_number);
+        *inode = (ino_t)inode_number;
+        found = 1;
+        break;
+    }
+    fclose(maps);
+    return found;
+}
+
+static size_t align_note(size_t value, size_t alignment)
+{
+    return (value + alignment - 1U) & ~(alignment - 1U);
+}
+
+/* The GNU build ID in a run of ELF notes. */
+static int find_build_id(const unsigned char *notes, size_t size, size_t alignment,
+                         const unsigned char **id, size_t *length)
+{
+    size_t offset = 0U;
+
+    while (size - offset >= sizeof(Elf64_Nhdr)) {
+        Elf64_Nhdr note;
+        size_t name_size;
+        size_t description_size;
+
+        memcpy(&note, notes + offset, sizeof(note));
+        offset += sizeof(note);
+        name_size = align_note(note.n_namesz, alignment);
+        description_size = align_note(note.n_descsz, alignment);
+        if (name_size > size - offset) {
+            return 0;
+        }
+        if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4U &&
+            memcmp(notes + offset, "GNU", 4U) == 0) {
+            if (note.n_descsz == 0U || note.n_descsz > size - offset - name_size) {
+                return 0;
+            }
+            *id = notes + offset + name_size;
+            *length = note.n_descsz;
+            return 1;
+        }
+        offset += name_size;
+        if (description_size > size - offset) {
+            return 0;
+        }
+        offset += description_size;
+    }
+    return 0;
+}
+
+static size_t note_alignment(const Elf64_Phdr *segment)
+{
+    return segment->p_align == 8U ? 8U : 4U;
+}
+
+/* The loaded segment holding a virtual address range, if any. */
+static const Elf64_Phdr *loaded_segment(const struct xprobe_nvtx_loaded *loaded,
+                                        uint64_t address, uint64_t length, int executable)
+{
+    for (Elf64_Half index = 0U; index < loaded->segment_count; ++index) {
+        const Elf64_Phdr *segment = &loaded->segments[index];
+
+        if (segment->p_type == PT_LOAD &&
+            (executable == 0 || (segment->p_flags & PF_X) != 0U) &&
+            address >= segment->p_vaddr && length <= segment->p_filesz &&
+            address - segment->p_vaddr <= segment->p_filesz - length) {
+            return segment;
+        }
+    }
+    return NULL;
+}
+
+/* The loaded object's build ID, read from its PT_NOTE segments in memory. */
+static int loaded_build_id(const struct xprobe_nvtx_loaded *loaded,
+                           const unsigned char **id, size_t *length)
+{
+    for (Elf64_Half index = 0U; index < loaded->segment_count; ++index) {
+        const Elf64_Phdr *note = &loaded->segments[index];
+
+        if (note->p_type == PT_NOTE &&
+            loaded_segment(loaded, note->p_vaddr, note->p_filesz, 0) != NULL &&
+            find_build_id((const unsigned char *)(loaded->base + (uintptr_t)note->p_vaddr),
+                          note->p_filesz, note_alignment(note), id, length) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+struct xprobe_elf_image {
+    const unsigned char *bytes;
+    size_t size;
+    Elf64_Ehdr header;
+};
+
+static int elf_range(const struct xprobe_elf_image *image, uint64_t offset, uint64_t length)
+{
+    return offset <= image->size && length <= image->size - offset;
+}
+
+/* Whether the file holds the loaded object: the same program headers, and
+ * either the mapped inode or the same build ID. */
+static int elf_matches_loaded(const struct xprobe_elf_image *image,
+                              const struct xprobe_nvtx_loaded *loaded, int same_inode)
+{
+    const unsigned char *loaded_id = NULL;
+    const unsigned char *file_id = NULL;
+    size_t loaded_length = 0U;
+    size_t file_length = 0U;
+    int file_has_id = 0;
+
+    if (image->header.e_phnum != loaded->segment_count ||
+        image->header.e_phentsize != sizeof(Elf64_Phdr) ||
+        !elf_range(image, image->header.e_phoff,
+                   (uint64_t)image->header.e_phnum * sizeof(Elf64_Phdr))) {
+        return 0;
+    }
+    for (Elf64_Half index = 0U; index < image->header.e_phnum; ++index) {
+        Elf64_Phdr segment;
+        const Elf64_Phdr *mapped = &loaded->segments[index];
+
+        memcpy(&segment, image->bytes + image->header.e_phoff + index * sizeof(segment),
+               sizeof(segment));
+        if (segment.p_type != mapped->p_type || segment.p_flags != mapped->p_flags ||
+            segment.p_offset != mapped->p_offset || segment.p_vaddr != mapped->p_vaddr ||
+            segment.p_filesz != mapped->p_filesz || segment.p_memsz != mapped->p_memsz) {
+            return 0;
+        }
+        if (segment.p_type == PT_NOTE && file_has_id == 0 &&
+            elf_range(image, segment.p_offset, segment.p_filesz)) {
+            file_has_id = find_build_id(image->bytes + segment.p_offset, segment.p_filesz,
+                                        note_alignment(&segment), &file_id, &file_length);
+        }
+    }
+    if (file_has_id != 0 && loaded_build_id(loaded, &loaded_id, &loaded_length) != 0) {
+        return file_length == loaded_length &&
+               memcmp(file_id, loaded_id, file_length) == 0;
+    }
+    return same_inode;
+}
+
+/* The values of defined function symbols, from .symtab and .dynsym. */
+static void find_elf_functions(const struct xprobe_elf_image *image,
+                               const char *const *names, uint64_t *values, size_t count)
+{
+    if (image->header.e_shentsize != sizeof(Elf64_Shdr) ||
+        !elf_range(image, image->header.e_shoff,
+                   (uint64_t)image->header.e_shnum * sizeof(Elf64_Shdr))) {
+        return;
+    }
+    for (Elf64_Half index = 0U; index < image->header.e_shnum; ++index) {
+        Elf64_Shdr symbols;
+        Elf64_Shdr strings;
+
+        memcpy(&symbols, image->bytes + image->header.e_shoff + index * sizeof(symbols),
+               sizeof(symbols));
+        if ((symbols.sh_type != SHT_SYMTAB && symbols.sh_type != SHT_DYNSYM) ||
+            symbols.sh_link >= image->header.e_shnum ||
+            !elf_range(image, symbols.sh_offset, symbols.sh_size)) {
+            continue;
+        }
+        memcpy(&strings,
+               image->bytes + image->header.e_shoff + symbols.sh_link * sizeof(strings),
+               sizeof(strings));
+        if (!elf_range(image, strings.sh_offset, strings.sh_size)) {
+            continue;
+        }
+        for (uint64_t entry = 0U; entry < symbols.sh_size / sizeof(Elf64_Sym); ++entry) {
+            Elf64_Sym symbol;
+            const char *name;
+            uint64_t room;
+
+            memcpy(&symbol, image->bytes + symbols.sh_offset + entry * sizeof(symbol),
+                   sizeof(symbol));
+            if (ELF64_ST_TYPE(symbol.st_info) != STT_FUNC || symbol.st_value == 0U ||
+                symbol.st_shndx == SHN_UNDEF || symbol.st_name >= strings.sh_size) {
+                continue;
+            }
+            name = (const char *)image->bytes + strings.sh_offset + symbol.st_name;
+            room = strings.sh_size - symbol.st_name;
+            for (size_t wanted = 0U; wanted < count; ++wanted) {
+                size_t length = strlen(names[wanted]);
+
+                if (values[wanted] == 0U && room > length &&
+                    memcmp(name, names[wanted], length + 1U) == 0) {
+                    values[wanted] = symbol.st_value;
+                }
+            }
+        }
+    }
+}
+
+/* A symbol is used only inside an executable segment of the loaded object,
+ * and only when the file's code there matches memory. */
+static int loaded_function_matches(const struct xprobe_elf_image *image,
+                                   const struct xprobe_nvtx_loaded *loaded, uint64_t value)
+{
+    const Elf64_Phdr *segment;
+    uint64_t file_offset;
+
+    if (value > UINTPTR_MAX - loaded->base) {
+        return 0;
+    }
+    segment = loaded_segment(loaded, value, XPROBE_NVTX_CODE_CHECK_BYTES, 1);
+    if (segment == NULL) {
+        return 0;
+    }
+    file_offset = segment->p_offset + (value - segment->p_vaddr);
+    return elf_range(image, file_offset, XPROBE_NVTX_CODE_CHECK_BYTES) &&
+           memcmp(image->bytes + file_offset,
+                  (const void *)(loaded->base + (uintptr_t)value),
+                  XPROBE_NVTX_CODE_CHECK_BYTES) == 0;
+}
+
+static void release_nvtx_pin(void *handle)
+{
+    if (handle != NULL) {
+        (void)dlclose(handle);
+    }
+}
+
+/* Pin one loaded object, check it against its file, and queue its NVTX
+ * table; a v3 copy runs its own initializer first. */
+static void prepare_nvtx_object(const struct xprobe_nvtx_candidate *candidate)
+{
+    static const char *const names[] = {
+        "nvtxGetExportTable_v3",
+        "nvtxInitialize_impl_init_v3",
+        "nvtxGetExportTable",
+    };
+    uint64_t values[3] = {0U, 0U, 0U};
+    struct xprobe_nvtx_loaded loaded;
+    struct xprobe_nvtx_object identity;
+    struct xprobe_nvtx_object *known;
+    struct xprobe_nvtx_prepared *entry;
+    struct xprobe_elf_image image;
+    struct link_map *map = NULL;
+    struct stat file_status;
+    char path[PATH_MAX];
+    int same_inode;
+    int matches;
+    void *handle;
+    void *mapped;
+    int descriptor;
+
+    handle = candidate->is_main ? dlopen(NULL, RTLD_LAZY | RTLD_NOLOAD)
+                                : dlopen(candidate->name, RTLD_LAZY | RTLD_NOLOAD);
+    if (handle == NULL) {
+        return;
+    }
+    memset(&loaded, 0, sizeof(loaded));
+    loaded.base = candidate->base;
+    loaded.is_main = candidate->is_main;
+    loaded.name = candidate->name;
+    if (dlinfo(handle, RTLD_DI_LINKMAP, &map) != 0 || map == NULL ||
+        (uintptr_t)map->l_addr != candidate->base ||
+        (dl_iterate_phdr(copy_loaded_segments, &loaded), loaded.found == 0)) {
+        release_nvtx_pin(handle);
+        return;
+    }
+    memset(&identity, 0, sizeof(identity));
+    identity.base = candidate->base;
+    if (find_mapped_file(&loaded, path, sizeof(path), &identity.device, &identity.inode) == 0) {
+        release_nvtx_pin(handle);
+        return;
+    }
+    known = find_nvtx_object(&identity);
+    if (known != NULL && known->state != XPROBE_NVTX_OBJECT_FAILED) {
+        release_nvtx_pin(handle);
+        return;
+    }
+    if (known != NULL) {
+        /* The failed attach kept its pin. */
+        release_nvtx_pin(handle);
+        handle = NULL;
+    }
+    descriptor = open(path, O_RDONLY | O_CLOEXEC);
+    if (descriptor < 0) {
+        release_nvtx_pin(handle);
+        return;
+    }
+    if (fstat(descriptor, &file_status) != 0 || !S_ISREG(file_status.st_mode) ||
+        file_status.st_size < (off_t)sizeof(Elf64_Ehdr)) {
+        close(descriptor);
+        release_nvtx_pin(handle);
+        return;
+    }
+    same_inode = file_status.st_dev == identity.device && file_status.st_ino == identity.inode;
+    /* With the inode verified, truncating this file would also break the
+     * target's own mapping of it. */
+    mapped = mmap(NULL, (size_t)file_status.st_size, PROT_READ, MAP_PRIVATE, descriptor, 0);
+    close(descriptor);
+    if (mapped == MAP_FAILED) {
+        release_nvtx_pin(handle);
+        return;
+    }
+    image.bytes = mapped;
+    image.size = (size_t)file_status.st_size;
+    memcpy(&image.header, image.bytes, sizeof(image.header));
+    matches = memcmp(image.header.e_ident, ELFMAG, SELFMAG) == 0 &&
+              image.header.e_ident[EI_CLASS] == ELFCLASS64 &&
+              elf_matches_loaded(&image, &loaded, same_inode) != 0;
+    if (matches != 0) {
+        find_elf_functions(&image, names, values, sizeof(values) / sizeof(values[0]));
+        for (size_t index = 0U; index < sizeof(values) / sizeof(values[0]); ++index) {
+            if (values[index] != 0U &&
+                loaded_function_matches(&image, &loaded, values[index]) == 0) {
+                matches = 0;
+            }
+        }
+    }
+    munmap(mapped, image.size);
+    if (matches == 0) {
+        fprintf(stderr,
+                "xprobe CUPTI: %s does not match the object the target loaded; "
+                "not attaching its NVTX\n",
+                path);
+        remember_nvtx_object(&identity, XPROBE_NVTX_OBJECT_WITHOUT_NVTX);
+        release_nvtx_pin(handle);
+        return;
+    }
+    if (values[0] != 0U && values[1] == 0U) {
+        fprintf(stderr,
+                "xprobe CUPTI: %s has an NVTX v3 copy without its initializer "
+                "symbol; not attaching it\n",
+                path);
+        values[0] = 0U;
+    }
+    if (values[0] == 0U && values[2] == 0U) {
+        remember_nvtx_object(&identity, XPROBE_NVTX_OBJECT_WITHOUT_NVTX);
+        release_nvtx_pin(handle);
+        return;
+    }
+    if (values[0] != 0U) {
+        void (*initialize)(const void *) =
+            (void (*)(const void *))(candidate->base + (uintptr_t)values[1]);
+
+        initialize(NULL);
+    }
+    entry = &nvtx_prepared[nvtx_prepared_count];
+    entry->table = candidate->base + (uintptr_t)(values[0] != 0U ? values[0] : values[2]);
+    entry->version = values[0] != 0U ? 2 : 1;
+    entry->handle = handle;
+    entry->identity = identity;
+    entry->path = strdup(path);
+    ++nvtx_prepared_count;
+}
+
+static void release_prepared_nvtx(void)
+{
+    for (uint32_t index = 0U; index < nvtx_prepared_count; ++index) {
+        release_nvtx_pin(nvtx_prepared[index].handle);
+        free(nvtx_prepared[index].path);
+    }
+    free(nvtx_prepared);
+    nvtx_prepared = NULL;
+    nvtx_prepared_count = 0U;
+    nvtx_prepare_state = XPROBE_NVTX_PREPARE_NONE;
+}
+
+/* NVTX_INJECTION64_PATH naming a library other than this Agent: another
+ * tool owns the target's NVTX. A path names a library only when it is a
+ * regular file; a bare name is what the loader resolves it to, which counts
+ * as another tool unless it is this Agent already loaded. */
+static int nvtx_injection_names_other_tool(void)
+{
+    const char *configured = getenv("NVTX_INJECTION64_PATH");
+    struct stat configured_status;
+    struct stat agent_file;
+    Dl_info agent;
+    void *configured_handle;
+    void *agent_handle;
+    int other;
+
+    if (configured == NULL || configured[0] == '\0' ||
+        dladdr(&nvtx_object_count, &agent) == 0 || agent.dli_fname == NULL) {
+        return 0;
+    }
+    if (strchr(configured, '/') != NULL) {
+        if (stat(configured, &configured_status) != 0 || !S_ISREG(configured_status.st_mode)) {
+            return 0;
+        }
+        return stat(agent.dli_fname, &agent_file) != 0 ||
+               agent_file.st_dev != configured_status.st_dev ||
+               agent_file.st_ino != configured_status.st_ino;
+    }
+    configured_handle = dlopen(configured, RTLD_LAZY | RTLD_NOLOAD);
+    if (configured_handle == NULL) {
+        return 1;
+    }
+    agent_handle = dlopen(agent.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+    other = agent_handle != configured_handle;
+    release_nvtx_pin(agent_handle);
+    release_nvtx_pin(configured_handle);
+    return other;
+}
+
+/* Control thread, before ARM takes flush_mutex: see the block comment. */
+static void prepare_nvtx_libraries(void)
+{
+    struct xprobe_nvtx_scan scan;
+    Dl_info agent;
+    struct link_map *agent_map = NULL;
+
+    release_prepared_nvtx();
+    if (nvtx_injection_names_other_tool() != 0) {
+        nvtx_prepare_state = XPROBE_NVTX_PREPARE_OTHER_TOOL;
+        return;
+    }
+    memset(&scan, 0, sizeof(scan));
+    if (dladdr1(&nvtx_object_count, &agent, (void **)&agent_map, RTLD_DL_LINKMAP) != 0 &&
+        agent_map != NULL) {
+        scan.agent_base = (uintptr_t)agent_map->l_addr;
+    }
+    scan.candidates = calloc(XPROBE_NVTX_OBJECT_CAPACITY, sizeof(scan.candidates[0]));
+    nvtx_prepared = calloc(XPROBE_NVTX_OBJECT_CAPACITY, sizeof(nvtx_prepared[0]));
+    if (scan.candidates == NULL || nvtx_prepared == NULL) {
+        free(scan.candidates);
+        free(nvtx_prepared);
+        nvtx_prepared = NULL;
+        return;
+    }
+    (void)dl_iterate_phdr(collect_nvtx_candidate, &scan);
+    for (uint32_t index = 0U; index < scan.count; ++index) {
+        prepare_nvtx_object(&scan.candidates[index]);
+        free(scan.candidates[index].name);
+    }
+    free(scan.candidates);
+    nvtx_prepare_state = XPROBE_NVTX_PREPARE_READY;
+}
+
+static int nvtx_object_routed_at_startup(uintptr_t base)
+{
+    uint32_t count = atomic_load_explicit(&nvtx_startup_object_count, memory_order_acquire);
+
+    for (uint32_t index = 0U; index < count; ++index) {
+        if (nvtx_startup_objects[index] == base) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void fail_nvtx_attach(uint32_t reason)
+{
+    atomic_store_explicit(&capture_state, XPROBE_CUPTI_CAPTURE_FAILED, memory_order_relaxed);
+    atomic_store_explicit(&stop_reason, reason, memory_order_relaxed);
+}
+
+/* Under flush_mutex: route what prepare_nvtx_libraries() found. */
+static int attach_nvtx_libraries(void)
+{
+    int status = XPROBE_CUPTI_AGENT_READY;
+
+    if (nvtx_prepare_state == XPROBE_NVTX_PREPARE_OTHER_TOOL) {
+        fprintf(stderr,
+                "xprobe CUPTI: NVTX_INJECTION64_PATH loads another NVTX tool; "
+                "not attaching NVTX\n");
+        nvtx_prepare_state = XPROBE_NVTX_PREPARE_NONE;
+        fail_nvtx_attach(XPROBE_CUPTI_STOP_NVTX_OTHER_TOOL);
+        return XPROBE_CUPTI_AGENT_UNAVAILABLE;
+    }
+    for (uint32_t index = 0U; index < nvtx_prepared_count; ++index) {
+        struct xprobe_nvtx_prepared *entry = &nvtx_prepared[index];
+        int published = 0;
+        int result;
+
+        if (nvtx_object_routed_at_startup(entry->identity.base) != 0) {
+            remember_nvtx_object(&entry->identity, XPROBE_NVTX_OBJECT_ATTACHED);
+            continue;
+        }
+        if (status != XPROBE_CUPTI_AGENT_READY) {
+            continue;
+        }
+        /* An attach must be remembered, or a later ARM would pin and attach
+         * the object again. */
+        if (find_nvtx_object(&entry->identity) == NULL &&
+            nvtx_object_count == XPROBE_NVTX_OBJECT_CAPACITY) {
+            fprintf(stderr, "xprobe CUPTI: too many loaded objects; not attaching NVTX in %s\n",
+                    entry->path != NULL ? entry->path : "a loaded library");
+            continue;
+        }
+        result = route_nvtx_table((void *)entry->table, entry->version, 0U, &published);
+        if (result == XPROBE_CUPTI_AGENT_READY) {
+            remember_nvtx_object(&entry->identity, XPROBE_NVTX_OBJECT_ATTACHED);
+            atomic_store_explicit(&nvtx_attached_online, 1, memory_order_release);
+            /* The object keeps its pin while CUPTI routes it. */
+            entry->handle = NULL;
+            continue;
+        }
+        fprintf(stderr, "xprobe CUPTI: could not attach NVTX in %s\n",
+                entry->path != NULL ? entry->path : "a loaded library");
+        if (published != 0) {
+            remember_nvtx_object(&entry->identity, XPROBE_NVTX_OBJECT_FAILED);
+            entry->handle = NULL;
+        }
+        status = result;
+    }
+    /* The control thread releases the remaining pins after flush_mutex. */
+    nvtx_prepare_state = XPROBE_NVTX_PREPARE_NONE;
+    if (status != XPROBE_CUPTI_AGENT_READY &&
+        atomic_load_explicit(&stop_reason, memory_order_relaxed) !=
+            XPROBE_CUPTI_STOP_SUBSCRIBER_CONFLICT) {
+        fail_nvtx_attach(XPROBE_CUPTI_STOP_NVTX_ATTACH_FAILED);
+    }
+    return status;
+}
+
+/* Control thread, before ARM takes flush_mutex for the capture: check the
+ * session owns the Agent under the lock, then prepare outside it. Only the
+ * control thread changes the owner, so the answer holds until ARM. */
+static void prepare_nvtx_for_arm(const struct xprobe_cupti_control_request *request,
+                                 pid_t peer_pid, unsigned long long peer_start_time)
+{
+    int owned_elsewhere;
+
+    if (request->command != XPROBE_CUPTI_CONTROL_ARM || request_needs_nvtx(request) == 0 ||
+        pthread_mutex_lock(&flush_mutex) != 0) {
+        return;
+    }
+    owned_elsewhere = owned_by_another_session(peer_pid, peer_start_time);
+    (void)pthread_mutex_unlock(&flush_mutex);
+    if (owned_elsewhere == 0) {
+        prepare_nvtx_libraries();
+    }
+}
+
+/* Whether an ARM request asks for NVTX ranges. */
+static int request_needs_nvtx(const struct xprobe_cupti_control_request *request)
+{
+    uint32_t count = request->filter_count < XPROBE_CUPTI_FILTER_COUNT
+                         ? request->filter_count
+                         : XPROBE_CUPTI_FILTER_COUNT;
+
+    for (uint32_t index = 0U; index < count; ++index) {
+        if (request->filters[index].record_kind == XPROBE_CUPTI_NVTX_RANGE_START ||
+            request->filters[index].record_kind == XPROBE_CUPTI_NVTX_RANGE_END) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int activate_capture(void)
 {
 #if CUPTI_API_VERSION >= 130000
@@ -3717,18 +4900,23 @@ static int activate_capture(void)
     int needs_driver = capture_needs_api_domain(CUPTI_CB_DOMAIN_DRIVER_API);
     int needs_nvtx = capture_needs_nvtx_records();
 
+    if (needs_nvtx != 0) {
+        int attach_status = attach_nvtx_libraries();
+
+        /* The failure already set the capture state and stop reason. */
+        if (attach_status != XPROBE_CUPTI_AGENT_READY) {
+            return attach_status;
+        }
+    }
     if (needs_nvtx != 0 &&
         atomic_load_explicit(&nvtx_injection_active, memory_order_acquire) == 0) {
         fprintf(stderr,
-                "xprobe CUPTI: NVTX callback routing was not initialized; "
-                "restart with NVTX_INJECTION64_PATH set before the first NVTX "
-                "call\n");
+                "xprobe CUPTI: no NVTX library the Agent can attach is mapped "
+                "(NVTX v3 copies need a symbol table entry); restart the target "
+                "with NVTX_INJECTION64_PATH set to this Agent\n");
         atomic_store_explicit(&agent_status, XPROBE_CUPTI_AGENT_UNAVAILABLE,
                               memory_order_relaxed);
-        atomic_store_explicit(&capture_state, XPROBE_CUPTI_CAPTURE_FAILED,
-                              memory_order_relaxed);
-        atomic_store_explicit(&stop_reason, XPROBE_CUPTI_STOP_CUPTI_ERROR,
-                              memory_order_relaxed);
+        fail_nvtx_attach(XPROBE_CUPTI_STOP_NVTX_UNAVAILABLE);
         return XPROBE_CUPTI_AGENT_UNAVAILABLE;
     }
     if (needs_graph != 0 &&
@@ -3851,18 +5039,33 @@ static int activate_capture(void)
             CUPTI_CBID_NVTX_nvtxRangePushA,
             CUPTI_CBID_NVTX_nvtxRangePushEx,
             CUPTI_CBID_NVTX_nvtxRangePop,
+            CUPTI_CBID_NVTX_nvtxDomainRangeStartEx,
+            CUPTI_CBID_NVTX_nvtxDomainRangeEnd,
+            CUPTI_CBID_NVTX_nvtxDomainRangePushEx,
+            CUPTI_CBID_NVTX_nvtxDomainRangePop,
         };
 
+        int enabled = 1;
+
+        if (pthread_mutex_lock(&subscriber_mutex) != 0) {
+            shutdown_agent();
+            return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+        }
         for (size_t index = 0U;
+             enabled != 0 &&
              index < sizeof(nvtx_callback_ids) / sizeof(nvtx_callback_ids[0]);
              ++index) {
             result = cuptiEnableCallback(1U, subscriber, CUPTI_CB_DOMAIN_NVTX,
                                          nvtx_callback_ids[index]);
             if (result != CUPTI_SUCCESS) {
                 report_cupti_error("cuptiEnableCallback(NVTX)", result);
-                shutdown_agent();
-                return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+                enabled = 0;
             }
+        }
+        (void)pthread_mutex_unlock(&subscriber_mutex);
+        if (enabled == 0) {
+            shutdown_agent();
+            return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
         }
     }
     atomic_store_explicit(&agent_status, XPROBE_CUPTI_AGENT_READY,
@@ -4036,9 +5239,16 @@ static void install_graph_instantiate_hook(void)
         fprintf(stderr, "xprobe CUPTI: XPROBE_CUPTI_GRAPH_TRACE must be 1\n");
         return;
     }
-    if (ensure_subscriber() != XPROBE_CUPTI_AGENT_READY) {
+    /* One lock from subscribing to publishing the hook, so a STOP cannot
+     * unsubscribe in between and leave graph_trace_startup claiming a hook
+     * that is gone. */
+    if (pthread_mutex_lock(&subscriber_mutex) != 0) {
+        return;
+    }
+    if (subscribe_locked() != XPROBE_CUPTI_AGENT_READY) {
         fprintf(stderr, "xprobe CUPTI: CUDA Graph tracing is off: another CUPTI "
                         "client holds the subscriber\n");
+        (void)pthread_mutex_unlock(&subscriber_mutex);
         return;
     }
     /* An instantiate call while another thread replays a graph produces
@@ -4047,19 +5257,21 @@ static void install_graph_instantiate_hook(void)
                                             activity_buffer_completed);
     if (result != CUPTI_SUCCESS) {
         report_cupti_error("cuptiActivityRegisterCallbacks", result);
-        return;
+    } else if (enable_graph_instantiate_hook_locked() == XPROBE_CUPTI_AGENT_READY) {
+        atomic_store_explicit(&graph_trace_startup, 1, memory_order_release);
     }
-    if (enable_graph_instantiate_hook() != XPROBE_CUPTI_AGENT_READY) {
-        return;
-    }
-    atomic_store_explicit(&graph_trace_startup, 1, memory_order_release);
+    (void)pthread_mutex_unlock(&subscriber_mutex);
 }
 
 static void initialize_injection_agent(void)
 {
     install_graph_instantiate_hook();
-    if (getenv("XPROBE_CUPTI_OUTPUT") == NULL &&
-        getenv("XPROBE_CUPTI_SOCKET") == NULL) {
+    /* measure may have started the Agent before the target's first NVTX
+     * call loaded it again; restarting from the control thread would join
+     * itself. */
+    if (atomic_load_explicit(&snapshot_thread_started, memory_order_acquire) != 0 ||
+        (getenv("XPROBE_CUPTI_OUTPUT") == NULL &&
+         getenv("XPROBE_CUPTI_SOCKET") == NULL)) {
         injection_agent_status = XPROBE_CUPTI_AGENT_READY;
         return;
     }
@@ -4074,34 +5286,118 @@ int InitializeInjection(void)
     return injection_agent_status == XPROBE_CUPTI_AGENT_READY;
 }
 
+/* The subscriber and the NVTX registration callbacks, kept for the process
+ * lifetime so registered strings and domains are named from the start. */
+/*
+ * Route one NVTX dispatch table to CUPTI: version 2 for an NVTX v3 copy's
+ * nvtxGetExportTable_v3, 1 for libnvToolsExt.so.1's nvtxGetExportTable.
+ * Subscribing, enabling the registration callbacks, and installing the
+ * routing happen under subscriber_mutex, so STOP cannot unsubscribe in
+ * between and libraries initializing at once do not configure CUPTI
+ * concurrently.
+ */
+static int route_nvtx_table(void *get_export_table, int version, uintptr_t startup_base,
+                            int *published)
+{
+    static const CUpti_CallbackId registration[] = {
+        CUPTI_CBID_NVTX_nvtxDomainRegisterStringA,
+        CUPTI_CBID_NVTX_nvtxDomainCreateA,
+    };
+    CUptiResult result;
+    int status;
+
+    if (pthread_mutex_lock(&subscriber_mutex) != 0) {
+        remember_output_error();
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
+    status = subscribe_locked();
+    for (size_t index = 0U; status == XPROBE_CUPTI_AGENT_READY &&
+                            index < sizeof(registration) / sizeof(registration[0]);
+         ++index) {
+        result = cuptiEnableCallback(1U, subscriber, CUPTI_CB_DOMAIN_NVTX,
+                                     registration[index]);
+        if (result != CUPTI_SUCCESS) {
+            report_cupti_error("cuptiEnableCallback(NVTX registration)", result);
+            status = XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+        }
+    }
+    if (status == XPROBE_CUPTI_AGENT_READY) {
+        atomic_store_explicit(&nvtx_routing_pinned, 1, memory_order_release);
+        *published = 1;
+        result = version == 2 ? cuptiNvtxInitialize2(get_export_table)
+                              : cuptiNvtxInitialize(get_export_table);
+        if (result != CUPTI_SUCCESS) {
+            report_cupti_error(version == 2 ? "cuptiNvtxInitialize2"
+                                            : "cuptiNvtxInitialize",
+                               result);
+            status = XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+        } else {
+            uint32_t count =
+                atomic_load_explicit(&nvtx_startup_object_count, memory_order_relaxed);
+
+            if (startup_base != 0U && count < XPROBE_NVTX_STARTUP_OBJECT_CAPACITY) {
+                nvtx_startup_objects[count] = startup_base;
+                atomic_store_explicit(&nvtx_startup_object_count, count + 1U,
+                                      memory_order_release);
+            }
+            atomic_store_explicit(&nvtx_injection_active, 1, memory_order_release);
+        }
+    }
+    if (pthread_mutex_unlock(&subscriber_mutex) != 0) {
+        remember_output_error();
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
+    return status;
+}
+
+/* Keep the Agent mapped for the process lifetime once CUPTI may hold its
+ * callbacks: NVTX closes its handle to an injection library whose entry
+ * point returns 0. */
+static void pin_agent(void)
+{
+    static _Atomic int pinned;
+    Dl_info agent;
+
+    if (atomic_exchange_explicit(&pinned, 1, memory_order_acq_rel) == 0 &&
+        dladdr(&nvtx_object_count, &agent) != 0 && agent.dli_fname != NULL) {
+        /* The reference is never closed. */
+        (void)dlopen(agent.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+    }
+}
+
+/* NVTX_INJECTION64_PATH: every library that embeds the NVTX v3 headers calls
+ * InitializeInjectionNvtx2 once, libnvToolsExt.so.1 InitializeInjectionNvtx.
+ * The loader lookups run before any Agent lock: a thread holding the
+ * loader's lock may be making its first NVTX call. */
+static int initialize_nvtx_injection(void *get_export_table, int version)
+{
+    Dl_info object;
+    struct link_map *map = NULL;
+    uintptr_t base = 1U;
+    int published = 0;
+
+    if (dladdr1(get_export_table, &object, (void **)&map, RTLD_DL_LINKMAP) != 0 &&
+        map != NULL && (uintptr_t)map->l_addr != 0U) {
+        base = (uintptr_t)map->l_addr;
+    }
+    pin_agent();
+    if (InitializeInjection() == 0 ||
+        route_nvtx_table(get_export_table, version, base, &published) !=
+            XPROBE_CUPTI_AGENT_READY) {
+        return 0;
+    }
+    atomic_store_explicit(&nvtx_startup_injection, 1, memory_order_release);
+    return 1;
+}
+
 int InitializeInjectionNvtx(void *get_export_table)
 {
-    CUptiResult result = cuptiNvtxInitialize(get_export_table);
-
-    if (result != CUPTI_SUCCESS) {
-        report_cupti_error("cuptiNvtxInitialize", result);
-        return 0;
-    }
-    atomic_store_explicit(&nvtx_injection_active, 1, memory_order_release);
-    if (ensure_subscriber() != XPROBE_CUPTI_AGENT_READY) {
-        return 0;
-    }
-    return InitializeInjection();
+    return initialize_nvtx_injection(get_export_table, 1);
 }
 
 int InitializeInjectionNvtx2(void *get_export_table)
 {
-    CUptiResult result = cuptiNvtxInitialize2(get_export_table);
-
-    if (result != CUPTI_SUCCESS) {
-        report_cupti_error("cuptiNvtxInitialize2", result);
-        return 0;
-    }
-    atomic_store_explicit(&nvtx_injection_active, 1, memory_order_release);
-    if (ensure_subscriber() != XPROBE_CUPTI_AGENT_READY) {
-        return 0;
-    }
-    return InitializeInjection();
+    return initialize_nvtx_injection(get_export_table, 2);
 }
 
 int xprobe_cupti_agent_status(void)

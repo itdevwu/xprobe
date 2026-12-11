@@ -39,7 +39,7 @@ const MEASURE_HELP: &str = "Selectors (--from / --to):
   cuda:memset_start|memset_end
   cuda:graph_start|graph_end                whole CUDA Graph replay (target started with
                                             XPROBE_CUPTI_GRAPH_TRACE=1; see docs)
-  cuda:nvtx_range_start|nvtx_range_end:name~REGEX
+  cuda:nvtx_range_start|nvtx_range_end:[domain=NAME:]name~REGEX
 
 Policies (--match):
   exact          same CUPTI correlation ID, API entry/exit, activity start/end,

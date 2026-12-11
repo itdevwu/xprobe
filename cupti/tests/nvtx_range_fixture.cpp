@@ -1,10 +1,14 @@
-#include <nvtx3/nvToolsExt.h>
+#include <nvtx3/nvtx3.hpp>
+
+#include <dlfcn.h>
 
 #include <chrono>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
+
+extern "C" void xprobe_late_ranges();
 
 namespace {
 
@@ -49,7 +53,43 @@ void long_range()
     nvtxRangePop();
 }
 
-void unsupported_registered_range()
+struct xprobe_domain {
+    static constexpr char const *name{"xprobe_domain"};
+};
+
+struct xprobe_domain_message {
+    static constexpr char const *message{"xprobe_domain_registered"};
+};
+
+// Domain ranges as NVTX3 C++ and the Python nvtx package emit them. The C++
+// domain and its registered string are created on first use, so an Agent
+// attached before the fixture enters this mode sees both.
+void domain_ranges()
+{
+    {
+        nvtx3::scoped_range_in<xprobe_domain> range{"xprobe_domain_push"};
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    {
+        auto &name = nvtx3::registered_string_in<xprobe_domain>::get<
+            xprobe_domain_message>();
+        nvtx3::scoped_range_in<xprobe_domain> range{name};
+    }
+    // CUPTI returns a new handle for every nvtxDomainCreateA call.
+    nvtxDomainHandle_t domain = nvtxDomainCreateA("xprobe_c_domain");
+    nvtxEventAttributes_t attributes = {};
+    attributes.version = NVTX_VERSION;
+    attributes.size = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
+    attributes.messageType = NVTX_MESSAGE_TYPE_ASCII;
+    attributes.message.ascii = "xprobe_domain_start";
+    nvtxRangeId_t id = nvtxDomainRangeStartEx(domain, &attributes);
+    nvtxDomainRangeEnd(domain, id);
+    // The same name in the default domain, which domain= must exclude.
+    nvtxRangePushA("xprobe_domain_push");
+    nvtxRangePop();
+}
+
+void registered_range()
 {
     static const nvtxStringHandle_t name =
         nvtxDomainRegisterStringA(nullptr, "xprobe_registered");
@@ -76,13 +116,31 @@ int main(int argc, char **argv)
 
     for (;;) {
         const std::string mode = read_mode(argv[1]);
-        unsupported_registered_range();
+        registered_range();
         if (mode == "nested") {
             nested_ranges();
         } else if (mode == "cross") {
             cross_thread_range();
         } else if (mode == "long") {
             long_range();
+        } else if (mode == "domain") {
+            domain_ranges();
+        } else if (mode == "late") {
+            xprobe_late_ranges();
+        } else if (mode == "relative") {
+            // A library opened by a relative name, as dlopen("./x.so") does.
+            static void (*relative_ranges)() = [] {
+                void *library = dlopen("./libxprobe-nvtx-relative.so", RTLD_NOW);
+                return library == nullptr
+                           ? nullptr
+                           : reinterpret_cast<void (*)()>(
+                                 dlsym(library, "xprobe_late_ranges"));
+            }();
+            if (relative_ranges == nullptr) {
+                std::cerr << "cannot load ./libxprobe-nvtx-relative.so\n";
+                return 4;
+            }
+            relative_ranges();
         } else {
             std::cerr << "unknown mode: " << mode << '\n';
             return 3;

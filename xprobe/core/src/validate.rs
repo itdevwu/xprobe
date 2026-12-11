@@ -107,6 +107,7 @@ enum EndpointKind {
     Graph,
     NvtxRange {
         name_regex: String,
+        domain: Option<String>,
     },
 }
 
@@ -195,7 +196,7 @@ pub fn run(
         AgentActivation::NotRequired
     } else if report.cuda.xprobe_cupti_loaded {
         AgentActivation::AlreadyLoaded
-    } else if needs_nvtx || needs_graph_trace {
+    } else if needs_graph_trace {
         AgentActivation::StartupRequired
     } else {
         AgentActivation::InjectionRequired
@@ -820,6 +821,17 @@ fn parse_nvtx_selector(
             "NVTX range selector requires name~<bounded-regular-expression>".to_owned(),
         ));
     };
+    let (filter, domain) = xprobe_protocol::split_nvtx_domain(filter);
+    if domain == Some("") {
+        return Err(ValidateError::InvalidSelector(
+            "NVTX range domain=<name> needs a name".to_owned(),
+        ));
+    }
+    if domain.is_some_and(|domain| domain.len() >= 128) {
+        return Err(ValidateError::InvalidSelector(
+            "NVTX range domain=<name> must be shorter than 128 bytes".to_owned(),
+        ));
+    }
     let pattern = filter.strip_prefix("name~").ok_or_else(|| {
         ValidateError::InvalidSelector(
             "NVTX range filter must use name~<bounded-regular-expression>".to_owned(),
@@ -846,6 +858,7 @@ fn parse_nvtx_selector(
         },
         EndpointKind::NvtxRange {
             name_regex: pattern.to_owned(),
+            domain: domain.map(str::to_owned),
         },
         true,
     ))
@@ -1033,17 +1046,22 @@ fn check_capabilities(
             "TARGET_PROCESS_WILL_BE_MODIFIED",
             "measure must inject the xprobe CUPTI agent into the target process",
         )),
-        AgentActivation::StartupRequired if start.kind.needs_nvtx() || end.kind.needs_nvtx() => {
-            issues.push(issue(
-                ErrorCode::CuptiAgentNotLoaded,
-                "NVTX ranges cannot be enabled by online attach after NVTX initialization; restart the target with NVTX_INJECTION64_PATH set to the xprobe CUPTI agent".to_owned(),
-            ));
-        }
         AgentActivation::StartupRequired => issues.push(issue(
             ErrorCode::CuptiAgentNotLoaded,
             "CUDA Graph tracing covers only graphs instantiated after it starts; restart the target with CUDA_INJECTION64_PATH set to the xprobe CUPTI agent and XPROBE_CUPTI_GRAPH_TRACE=1".to_owned(),
         )),
         AgentActivation::NotRequired | AgentActivation::AlreadyLoaded => {}
+    }
+    if requirements.needs_nvtx
+        && matches!(
+            requirements.agent_activation,
+            AgentActivation::InjectionRequired | AgentActivation::AlreadyLoaded
+        )
+    {
+        warnings.push(warning(
+            "NVTX_ATTACHED_AFTER_START",
+            "unless the target started with NVTX_INJECTION64_PATH, the Agent attaches to the NVTX libraries it finds in the target at ARM: ranges opened before then are not paired, registered strings (the Python nvtx package, NVTX3 registered_string) and domains created before then have no name, and NVTX v3 copies in libraries without a symbol table are not attached",
+        ));
     }
     if requirements.agent_activation == AgentActivation::AlreadyLoaded
         && (start.kind.needs_graph_trace() || end.kind.needs_graph_trace())
@@ -1176,12 +1194,14 @@ fn supports_exact(start: &EndpointKind, end: &EndpointKind) -> bool {
         (
             EndpointKind::NvtxRange {
                 name_regex: start_name,
+                domain: start_domain,
             },
             EndpointKind::NvtxRange {
                 name_regex: end_name,
+                domain: end_domain,
             },
-        )
-        | (
+        ) => start_name == end_name && start_domain == end_domain,
+        (
             EndpointKind::SyscallEntry { name: start_name },
             EndpointKind::SyscallExit { name: end_name },
         ) => start_name == end_name,
@@ -1335,6 +1355,15 @@ mod tests {
         assert_eq!(nvtx.event_type, EventType::NvtxRangeStart);
         assert_eq!(nvtx.nvtx_name_regex.as_deref(), Some("^forward$"));
         assert!(collectable);
+        let (in_domain, _, _) =
+            parse_cuda_selector("cuda:nvtx_range_start:domain=serving:name~^forward$").unwrap();
+        assert_eq!(in_domain.nvtx_name_regex.as_deref(), Some("^forward$"));
+        assert!(parse_cuda_selector("cuda:nvtx_range_start:domain=:name~^forward$").is_err());
+        let long_domain = format!(
+            "cuda:nvtx_range_start:domain={}:name~^forward$",
+            "d".repeat(128)
+        );
+        assert!(parse_cuda_selector(&long_domain).is_err());
         assert_eq!(
             parse_match_policy("first-after").unwrap(),
             MatchPolicy::FirstAfter
@@ -1696,7 +1725,33 @@ mod tests {
     }
 
     #[test]
-    fn reports_nvtx_startup_requirement_before_agent_is_loaded() {
+    fn exact_nvtx_pairs_need_the_same_domain() {
+        let report = inspect::run(std::process::id()).unwrap();
+        let mismatched = run(
+            &report,
+            "cuda:nvtx_range_start:domain=serving:name~^step$",
+            "cuda:nvtx_range_end:domain=batch:name~^step$",
+            "exact",
+        )
+        .unwrap();
+        assert!(
+            mismatched
+                .issues
+                .iter()
+                .any(|issue| issue.code == xprobe_protocol::ErrorCode::InvalidCorrelationPolicy)
+        );
+        let matched = run(
+            &report,
+            "cuda:nvtx_range_start:domain=serving:name~^step$",
+            "cuda:nvtx_range_end:domain=serving:name~^step$",
+            "exact",
+        )
+        .unwrap();
+        assert!(matched.issues.is_empty(), "{:?}", matched.issues);
+    }
+
+    #[test]
+    fn nvtx_ranges_attach_to_a_running_target() {
         let report = inspect::run(std::process::id()).unwrap();
         let result = run(
             &report,
@@ -1706,18 +1761,23 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!result.valid);
         assert!(result.requirements.needs_nvtx);
         assert_eq!(
             result.requirements.agent_activation,
-            AgentActivation::StartupRequired
+            AgentActivation::InjectionRequired
         );
-        assert!(!result.requirements.target_mutation);
+        assert!(result.requirements.target_mutation);
         assert!(
             result
                 .issues
                 .iter()
-                .any(|issue| issue.code == xprobe_protocol::ErrorCode::CuptiAgentNotLoaded)
+                .all(|issue| issue.code != xprobe_protocol::ErrorCode::CuptiAgentNotLoaded)
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "NVTX_ATTACHED_AFTER_START")
         );
         assert_eq!(result.policy_recommendation.policy, MatchPolicy::Exact);
     }

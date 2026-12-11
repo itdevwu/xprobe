@@ -51,40 +51,82 @@ def main() -> None:
             raise SystemExit(completed.returncode)
 
         output = pathlib.Path(output_dir)
-        nested = json.loads((output / "nested.json").read_text())
-        extended = json.loads((output / "extended.json").read_text())
-        cross = json.loads((output / "cross.json").read_text())
-        limit = json.loads((output / "limit.json").read_text())
-        long_name = json.loads((output / "long.json").read_text())
+        results = {
+            path.stem: json.loads(path.read_text())
+            for path in output.glob("*.json")
+            if not path.name.endswith(".manifest.json")
+        }
 
-    assert_measurement(nested, "thread")
-    assert_measurement(extended, "thread")
-    assert_measurement(cross, "process")
-    assert_measurement(long_name, "thread")
+    for name, kind in [
+        ("nested", "thread"),
+        ("extended", "thread"),
+        ("registered", "thread"),
+        ("cross", "process"),
+        ("long", "thread"),
+        ("domain", "thread"),
+        ("domain_registered", "thread"),
+        ("domain_process", "process"),
+        ("online_nested", "thread"),
+        ("online_domain", "thread"),
+        ("online_domain_registered", "thread"),
+        ("online_domain_process", "process"),
+        ("late", "thread"),
+        ("online_late", "thread"),
+        ("online_relative", "thread"),
+    ]:
+        assert_measurement(results[name], kind)
+    limit = results["limit"]
     assert limit["ok"] is False
     assert limit["error"]["code"] == "EVENT_RATE_TOO_HIGH"
     assert all(
         pair["start"]["tid"] != pair["end"]["tid"]
         and pair["start"]["nvtx"]["start_tid"] == pair["start"]["tid"]
         and pair["end"]["nvtx"]["start_tid"] == pair["start"]["tid"]
-        for pair in cross["evidence"]["pairs"]
+        for pair in results["cross"]["evidence"]["pairs"]
     )
     assert all(
         pair["start"]["nvtx"]["name_complete"] is False
         and pair["end"]["nvtx"]["name_complete"] is False
-        for pair in long_name["evidence"]["pairs"]
+        for pair in results["long"]["evidence"]["pairs"]
     )
+    for prefix in ["", "online_"]:
+        assert_domain(results[f"{prefix}domain"], "xprobe_domain")
+        assert_domain(results[f"{prefix}domain_registered"], "xprobe_domain")
+        assert_domain(results[f"{prefix}domain_process"], "xprobe_c_domain")
+        for name in ["domain", "domain_registered", "domain_process"]:
+            assert "NVTX_DOMAIN_UNKNOWN" not in warning_codes(results[prefix + name])
+    assert_domain(results["nested"], None)
+
+    # Startup injection sees every registration; online attach cannot name
+    # xprobe_registered, which the fixture registered before the attach.
+    assert "NVTX_RANGES_UNNAMED" not in warning_codes(results["registered"])
+    for name in ["nested", "registered", "domain"]:
+        assert "NVTX_ATTACHED_AFTER_START" not in warning_codes(results[name])
+    online = warning_codes(results["online_nested"])
+    assert {"CUPTI_AGENT_INJECTED", "NVTX_ATTACHED_AFTER_START", "NVTX_RANGES_UNNAMED"} <= online, online
     print(
         json.dumps(
             {
-                "cross_thread_samples": cross["measurement"]["samples"]["matched"],
-                "extended_samples": extended["measurement"]["samples"]["matched"],
-                "nested_samples": nested["measurement"]["samples"]["matched"],
-                "ok": True,
-            },
+                name: results[name]["measurement"]["samples"]["matched"]
+                for name in sorted(results)
+                if name != "limit"
+            }
+            | {"ok": True},
             sort_keys=True,
         )
     )
+
+
+def warning_codes(result: dict) -> set:
+    return {warning["code"] for warning in result.get("warnings", [])}
+
+
+def assert_domain(result: dict, domain) -> None:
+    assert all(
+        pair[side]["nvtx"].get("domain") == domain
+        for pair in result["evidence"]["pairs"]
+        for side in ["start", "end"]
+    ), result["evidence"]["pairs"][0]
 
 
 def assert_measurement(result: dict, range_kind: str) -> None:

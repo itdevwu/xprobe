@@ -150,6 +150,9 @@ pub struct NvtxEvent {
     pub range_kind: NvtxRangeKind,
     pub range_id: u64,
     pub start_tid: u32,
+    /// The NVTX domain the range belongs to; absent for the default domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -261,6 +264,20 @@ pub const GRAPH_ID_ATTRIBUTE: &str = "graph_id";
 /// Event attribute set to `false` on a kernel whose name was cut to
 /// [`CUDA_RECORD_NAME_MAX_BYTES`].
 pub const NAME_COMPLETE_ATTRIBUTE: &str = "name_complete";
+
+/// Split an NVTX selector filter `[domain=NAME:]name~REGEX` into the name
+/// filter and the domain, if any. The domain comes first and ends at the
+/// first `:`, so the regular expression may contain `:` (`aten::mm`) and a
+/// domain name may not.
+#[must_use]
+pub fn split_nvtx_domain(filter: &str) -> (&str, Option<&str>) {
+    filter
+        .strip_prefix("domain=")
+        .map_or((filter, None), |rest| match rest.split_once(':') {
+            Some((domain, name)) => (name, Some(domain)),
+            None => ("", Some(rest)),
+        })
+}
 
 /// Whether an activity start's time is only a lower bound; see
 /// [`START_UNKNOWN_ATTRIBUTE`].

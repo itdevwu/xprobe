@@ -348,7 +348,7 @@ pub(crate) fn collect_live<E: LiveEvaluator>(
             details,
         });
     }
-    if let Some(warning) = kernel_activity_warning(&collection) {
+    for warning in capture_warnings(&collection) {
         execution.push_warning(warning);
     }
     Ok(execution)
@@ -407,9 +407,7 @@ pub(crate) fn collect_live_aggregate(
     if collection.agent_injected {
         result.warnings.push(injection_warning(&collection));
     }
-    if let Some(warning) = kernel_activity_warning(&collection) {
-        result.warnings.push(warning);
-    }
+    result.warnings.extend(capture_warnings(&collection));
     Ok(result)
 }
 
@@ -741,13 +739,32 @@ pub(crate) fn arm_cupti_capture(
         );
         return cleanup_failed_arm(activation, request, failure);
     }
-    if needs_nvtx && !capture.nvtx_callbacks_active {
+    let nvtx_failure = match capture.stop_reason {
+        cupti::CuptiStopReason::NvtxUnavailable => Some((
+            "the CUPTI agent found no NVTX library it could attach in the target",
+            "the target has not loaded NVTX yet, or its NVTX v3 copies sit in libraries without a symbol table; restart it with NVTX_INJECTION64_PATH set to the xprobe CUPTI agent",
+        )),
+        cupti::CuptiStopReason::NvtxAttachFailed => Some((
+            "CUPTI refused to attach an NVTX library in the target",
+            "the target's stderr names the library and the CUPTI error; restart it with NVTX_INJECTION64_PATH set to the xprobe CUPTI agent",
+        )),
+        cupti::CuptiStopReason::NvtxOtherTool => Some((
+            "the target's NVTX_INJECTION64_PATH loads another NVTX tool, which owns its NVTX",
+            "restart the target without that tool, or with NVTX_INJECTION64_PATH set to the xprobe CUPTI agent",
+        )),
+        _ => None,
+    };
+    if let Some((message, hint)) = nvtx_failure {
+        let failure =
+            CommandFailure::new(ErrorCode::CuptiNotAvailable, message, true).with_hint(hint);
+        return cleanup_failed_arm(activation, request, failure);
+    }
+    if needs_nvtx && capture.nvtx_routing == cupti::NvtxRouting::Inactive {
         let failure = CommandFailure::new(
             ErrorCode::CuptiNotAvailable,
-            "the mapped CUPTI agent was not initialized through NVTX; restart the target with NVTX_INJECTION64_PATH set to the same agent before the first NVTX call",
+            "the CUPTI agent did not route the target's NVTX",
             true,
-        )
-        .with_hint("online CUDA injection cannot retrofit an initialized NVTX dispatch table");
+        );
         return cleanup_failed_arm(activation, request, failure);
     }
     if capture.state != cupti::CuptiCaptureState::Active {
@@ -1348,6 +1365,65 @@ pub(crate) fn refresh_live_sources(
     Ok(())
 }
 
+/// Fold a later snapshot of the same capture into the accumulated one:
+/// counters and state come from the later snapshot, events are appended.
+fn merge_incremental_capture(
+    accumulated: &mut cupti::CuptiCapture,
+    mut capture: cupti::CuptiCapture,
+) -> Result<(), CommandFailure> {
+    if accumulated.record_capacity != capture.record_capacity {
+        return Err(CommandFailure::new(
+            ErrorCode::TraceExportFailed,
+            format!(
+                "CUPTI record capacity changed from {} to {} during capture",
+                accumulated.record_capacity, capture.record_capacity
+            ),
+            false,
+        ));
+    }
+    if capture.observed_records < accumulated.observed_records
+        || capture.agent_dropped_records < accumulated.agent_dropped_records
+        || capture.cupti_dropped_records < accumulated.cupti_dropped_records
+        || capture.unknown_records < accumulated.unknown_records
+        || capture.nvtx_unnamed_ranges < accumulated.nvtx_unnamed_ranges
+        || capture.nvtx_unknown_domain_ranges < accumulated.nvtx_unknown_domain_ranges
+        || capture.clock.records_before_arm < accumulated.clock.records_before_arm
+        || capture.clock.records_after_stop < accumulated.clock.records_after_stop
+    {
+        return Err(CommandFailure::new(
+            ErrorCode::TraceExportFailed,
+            "CUPTI incremental counters moved backwards",
+            false,
+        ));
+    }
+    // The Agent reads device UUIDs once the driver can report them, so
+    // a later snapshot may bring the table an earlier one lacked.
+    if accumulated.devices.is_empty() {
+        accumulated.devices = std::mem::take(&mut capture.devices);
+    } else if !capture.devices.is_empty() && capture.devices != accumulated.devices {
+        return Err(CommandFailure::new(
+            ErrorCode::TraceExportFailed,
+            "the CUPTI device table changed during capture",
+            false,
+        ));
+    }
+    accumulated.state = capture.state;
+    accumulated.stop_reason = capture.stop_reason;
+    accumulated.observed_records = capture.observed_records;
+    accumulated.agent_dropped_records = capture.agent_dropped_records;
+    accumulated.cupti_dropped_records = capture.cupti_dropped_records;
+    accumulated.dropped_records = capture.dropped_records;
+    accumulated.unknown_records = capture.unknown_records;
+    accumulated.nvtx_unnamed_ranges = capture.nvtx_unnamed_ranges;
+    accumulated.nvtx_unknown_domain_ranges = capture.nvtx_unknown_domain_ranges;
+    accumulated.clock = capture.clock;
+    accumulated.nvtx_routing = capture.nvtx_routing;
+    accumulated.kernel_activity_after_stop = capture.kernel_activity_after_stop;
+    accumulated.peer_memcpy_captured |= capture.peer_memcpy_captured;
+    accumulated.events.append(&mut capture.events);
+    Ok(())
+}
+
 /// Append an incremental CUPTI capture. A ring capture may start past the
 /// requested offset; the records in between were overwritten unread and are
 /// counted in `ring_overwritten`.
@@ -1404,46 +1480,7 @@ pub(crate) fn append_cuda_capture(
         )
     })?;
     if let Some(accumulated) = collection.latest_cuda.as_mut() {
-        if accumulated.record_capacity != capture.record_capacity {
-            return Err(CommandFailure::new(
-                ErrorCode::TraceExportFailed,
-                format!(
-                    "CUPTI record capacity changed from {} to {} during capture",
-                    accumulated.record_capacity, capture.record_capacity
-                ),
-                false,
-            ));
-        }
-        if capture.observed_records < accumulated.observed_records
-            || capture.agent_dropped_records < accumulated.agent_dropped_records
-            || capture.cupti_dropped_records < accumulated.cupti_dropped_records
-            || capture.unknown_records < accumulated.unknown_records
-        {
-            return Err(CommandFailure::new(
-                ErrorCode::TraceExportFailed,
-                "CUPTI incremental counters moved backwards",
-                false,
-            ));
-        }
-        // The Agent reads device UUIDs once the driver can report them, so
-        // a later snapshot may bring the table an earlier one lacked.
-        if accumulated.devices.is_empty() {
-            accumulated.devices = std::mem::take(&mut capture.devices);
-        } else if !capture.devices.is_empty() && capture.devices != accumulated.devices {
-            return Err(CommandFailure::new(
-                ErrorCode::TraceExportFailed,
-                "the CUPTI device table changed during capture",
-                false,
-            ));
-        }
-        accumulated.state = capture.state;
-        accumulated.stop_reason = capture.stop_reason;
-        accumulated.observed_records = capture.observed_records;
-        accumulated.agent_dropped_records = capture.agent_dropped_records;
-        accumulated.cupti_dropped_records = capture.cupti_dropped_records;
-        accumulated.dropped_records = capture.dropped_records;
-        accumulated.unknown_records = capture.unknown_records;
-        accumulated.events.append(&mut capture.events);
+        merge_incremental_capture(accumulated, capture)?;
     } else {
         capture.record_offset = 0;
         collection.latest_cuda = Some(capture);
@@ -1557,7 +1594,61 @@ pub(crate) fn validate_aggregate_capture(
 /// CUPTI before 13.0.1 turns kernel tracing off at STOP only while no CUDA
 /// Graph launch is inside the driver; this capture could not, so the target
 /// keeps tracing kernels until the next capture turns it off.
-pub(crate) fn kernel_activity_warning(collection: &LiveCollection) -> Option<Warning> {
+/// What the last CUPTI capture reports about itself: kernel tracing left on,
+/// and NVTX ranges it could not name.
+pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
+    let capture = collection.latest_cuda.as_ref();
+    kernel_activity_warning(collection)
+        .into_iter()
+        .chain(
+            capture
+                .filter(|capture| capture.nvtx_routing == cupti::NvtxRouting::AttachedAfterStart)
+                .map(|_| Warning {
+                    code: "NVTX_ATTACHED_AFTER_START".to_owned(),
+                    message: "the Agent attached to the target's NVTX libraries at ARM because the target did not start with NVTX_INJECTION64_PATH: ranges opened before then are not paired, registered strings and domains created before then have no name (their ranges report the default domain), and NVTX v3 copies in libraries without a symbol table are not attached".to_owned(),
+                    details: BTreeMap::new(),
+                }),
+        )
+        .chain(capture.and_then(|capture| {
+            count_warning(
+                "CUPTI_RECORDS_BEFORE_ARM",
+                "records_before_arm",
+                capture.clock.records_before_arm,
+                "CUPTI activity records ended before ARM by CUPTI's clock and were left out",
+            )
+        }))
+        .chain(capture.and_then(|capture| {
+            count_warning(
+                "NVTX_RANGES_UNNAMED",
+                "unnamed_ranges",
+                capture.nvtx_unnamed_ranges,
+                "NVTX ranges had no name the Agent could read: a registered string registered before the Agent saw it (online attach, or before NVTX_INJECTION64_PATH took effect), a string registered after the Agent's string table filled, or a wide-character name; name selectors cannot match them",
+            )
+        }))
+        .chain(capture.and_then(|capture| {
+            count_warning(
+                "NVTX_DOMAIN_UNKNOWN",
+                "unknown_domain_ranges",
+                capture.nvtx_unknown_domain_ranges,
+                "NVTX ranges were not recorded because the Agent did not record their domain: more than 255 domain names, a name longer than 127 bytes, more than 4096 domain handles (a target that calls nvtxDomainCreateA for every range), or a registration dropped while another thread held the Agent's lock",
+            )
+        }))
+        .collect()
+}
+
+fn count_warning(code: &str, key: &str, count: u64, message: &str) -> Option<Warning> {
+    (count != 0).then(|| {
+        let mut details = BTreeMap::new();
+        details.insert(key.to_owned(), serde_json::Value::from(count));
+        Warning {
+            code: code.to_owned(),
+            message: format!("{count} {message}"),
+            details,
+        }
+    })
+}
+
+fn kernel_activity_warning(collection: &LiveCollection) -> Option<Warning> {
     collection
         .latest_cuda
         .as_ref()
@@ -1676,9 +1767,59 @@ fn finish_live_unmatched<E: LiveEvaluator>(
             } else {
                 error
             }
-        })?;
+        })
+        .map_err(|error| explain_unmatched(error, collection))?;
     outcome.set_status(status);
     Ok(outcome)
+}
+
+/// Name what the Agent left out when nothing matched. CUPTI's clock placing
+/// every record of the capture before ARM is a clock failure, not an empty
+/// capture.
+fn explain_unmatched(mut error: CommandFailure, collection: &LiveCollection) -> CommandFailure {
+    let Some(capture) = collection.latest_cuda.as_ref() else {
+        return error;
+    };
+    let clock = capture.clock;
+    if error.code == ErrorCode::ClockAlignmentFailed {
+        if clock.records_before_arm != 0 {
+            error = error.with_detail("records_before_arm", clock.records_before_arm);
+        }
+        return error;
+    }
+    if error.code != ErrorCode::NoMatchedSamples {
+        return error;
+    }
+    for (key, value) in [
+        ("records_before_arm", clock.records_before_arm),
+        ("records_after_stop", clock.records_after_stop),
+        ("nvtx_unnamed_ranges", capture.nvtx_unnamed_ranges),
+        (
+            "nvtx_unknown_domain_ranges",
+            capture.nvtx_unknown_domain_ranges,
+        ),
+    ] {
+        if value != 0 {
+            error = error.with_detail(key, value);
+        }
+    }
+    let cuda_events = error
+        .details
+        .get("cuda_events")
+        .and_then(serde_json::Value::as_u64);
+    if clock.records_before_arm != 0 && cuda_events == Some(0) {
+        error.code = ErrorCode::ClockAlignmentFailed;
+        error.message = format!(
+            "all {} CUPTI activity records fell before ARM by CUPTI's clock, and none inside the capture",
+            clock.records_before_arm
+        );
+        error = error.with_hint("retry, or capture a longer --duration-ms");
+    } else if clock.records_before_arm != 0 || clock.records_after_stop != 0 {
+        error = error.with_hint(
+            "the Agent left out activity outside the capture window by CUPTI's clock (records_before_arm, records_after_stop)",
+        );
+    }
+    error
 }
 
 pub(crate) fn measure_live_capture(
@@ -1945,6 +2086,63 @@ mod tests {
     use xprobe_core::{graph, inspect, validate};
 
     use super::{cupti, cupti_arm_config};
+
+    fn capture_snapshot(unnamed: u64, attached: bool, peer: bool) -> cupti::CuptiCapture {
+        cupti::CuptiCapture {
+            nvtx_routing: if attached {
+                cupti::NvtxRouting::AttachedAfterStart
+            } else {
+                cupti::NvtxRouting::Startup
+            },
+            kernel_activity_after_stop: cupti::KernelActivityAfterStop::Off,
+            nvtx_unnamed_ranges: unnamed,
+            nvtx_unknown_domain_ranges: unnamed / 2,
+            clock: cupti::CuptiClockReport::default(),
+            peer_memcpy_captured: peer,
+            ring: false,
+            record_offset: 0,
+            state: cupti::CuptiCaptureState::Active,
+            stop_reason: cupti::CuptiStopReason::None,
+            record_capacity: 16,
+            observed_records: 0,
+            agent_dropped_records: 0,
+            cupti_dropped_records: 0,
+            dropped_records: 0,
+            unknown_records: 0,
+            devices: Vec::new(),
+            events: Vec::new(),
+            aggregate_groups: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn incremental_snapshots_carry_the_latest_nvtx_counters() {
+        let mut accumulated = capture_snapshot(1, false, true);
+        let mut later = capture_snapshot(9, true, false);
+        later.kernel_activity_after_stop = cupti::KernelActivityAfterStop::LeftOn;
+        super::merge_incremental_capture(&mut accumulated, later).unwrap();
+
+        assert_eq!(accumulated.nvtx_unnamed_ranges, 9);
+        assert_eq!(accumulated.nvtx_unknown_domain_ranges, 4);
+        assert_eq!(
+            accumulated.nvtx_routing,
+            cupti::NvtxRouting::AttachedAfterStart
+        );
+        assert_eq!(
+            accumulated.kernel_activity_after_stop,
+            cupti::KernelActivityAfterStop::LeftOn
+        );
+        assert!(accumulated.peer_memcpy_captured);
+
+        let error =
+            super::merge_incremental_capture(&mut accumulated, capture_snapshot(2, true, false))
+                .unwrap_err();
+        assert!(
+            error.message.contains("moved backwards"),
+            "{}",
+            error.message
+        );
+    }
 
     /// Graph validation predicts the filter count ARM lowers to.
     #[test]
