@@ -269,6 +269,12 @@ pub(crate) fn collect_live<E: LiveEvaluator>(
     request: &LiveMeasureRequest,
     evaluator: &E,
 ) -> Result<E::Outcome, CommandFailure> {
+    // Every endpoint of every edge of a graph, not just the first edge's.
+    let selector_warnings = kernel_selector_warning_set(
+        plan.endpoints
+            .iter()
+            .map(|endpoint| endpoint.selector.as_str()),
+    );
     let mut collection = start_live_collection(plan, request)?;
 
     let outcome = run_live_loop(&mut collection, request, evaluator);
@@ -350,20 +356,6 @@ pub(crate) fn collect_live<E: LiveEvaluator>(
     }
     for warning in capture_warnings(&collection) {
         execution.push_warning(warning);
-    }
-    let mut selector_warnings: Vec<Warning> = Vec::new();
-    for selector in [
-        &request.options.start_selector,
-        &request.options.end_selector,
-    ] {
-        for found in xprobe_core::validate::kernel_selector_warnings(selector) {
-            if !selector_warnings
-                .iter()
-                .any(|existing| existing.message == found.message)
-            {
-                selector_warnings.push(found);
-            }
-        }
     }
     for warning in selector_warnings {
         execution.push_warning(warning);
@@ -1790,43 +1782,57 @@ fn finish_live_unmatched<E: LiveEvaluator>(
     Ok(outcome)
 }
 
+/// `KERNEL_SELECTOR_MAY_NOT_MATCH` warnings for a set of selectors, once each.
+pub(crate) fn kernel_selector_warning_set<'a>(
+    selectors: impl IntoIterator<Item = &'a str>,
+) -> Vec<Warning> {
+    let mut warnings: Vec<Warning> = Vec::new();
+    for selector in selectors {
+        for found in xprobe_core::validate::kernel_selector_warnings(selector) {
+            if !warnings
+                .iter()
+                .any(|existing| existing.message == found.message)
+            {
+                warnings.push(found);
+            }
+        }
+    }
+    warnings
+}
+
 /// When a kernel `name~` selector matched nothing, point at names that exist:
-/// hints for the kernels the capture saw, or the inventory that lists them.
-fn kernel_selector_clues(
+/// hints for the kernels the events hold, or, live, the inventory that lists
+/// them. Hints use the failing selector's own boundary.
+pub(crate) fn kernel_selector_clues(
     mut error: CommandFailure,
-    collection: &LiveCollection,
-    capture: &cupti::CuptiCapture,
+    events: &[Event],
+    pid: Option<u32>,
 ) -> CommandFailure {
-    let names_kernel = |key: &str| {
+    let selector = |key: &str| {
         error
             .details
             .get(key)
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|selector| {
-                selector.starts_with("cuda:kernel_start:name~")
-                    || selector.starts_with("cuda:kernel_end:name~")
-            })
+            .map(str::to_owned)
     };
-    if !names_kernel("start_selector") && !names_kernel("end_selector") {
+    let selectors = [selector("start_selector"), selector("end_selector")];
+    let Some(boundary) = selectors.iter().flatten().find_map(|selector| {
+        ["cuda:kernel_start:name~", "cuda:kernel_end:name~"]
+            .into_iter()
+            .find(|prefix| selector.starts_with(prefix))
+    }) else {
         return error;
-    }
+    };
     // Errors carry no warnings: say here why the selector may have missed.
-    let mut reasons = Vec::new();
-    for key in ["start_selector", "end_selector"] {
-        if let Some(selector) = error.details.get(key).and_then(serde_json::Value::as_str) {
-            for warning in xprobe_core::validate::kernel_selector_warnings(selector) {
-                if !reasons.contains(&warning.message) {
-                    reasons.push(warning.message);
-                }
-            }
-        }
-    }
-    for reason in reasons {
-        error = error.with_hint(reason);
+    for warning in kernel_selector_warning_set(selectors.iter().flatten().map(String::as_str)) {
+        error = error.with_hint(warning.message);
     }
     let mut counts = BTreeMap::<(&str, bool), u64>::new();
-    for event in &capture.events {
-        if event.event_type != xprobe_protocol::EventType::GpuKernelStart {
+    for event in events {
+        if !matches!(
+            event.event_type,
+            xprobe_protocol::EventType::GpuKernelStart | xprobe_protocol::EventType::GpuKernelEnd
+        ) {
             continue;
         }
         if let Some(name) = event
@@ -1843,10 +1849,12 @@ fn kernel_selector_clues(
         }
     }
     if counts.is_empty() {
-        return error.with_hint(format!(
-            "no kernel with a matching name ran; `xprobe measure --pid {} --from cuda:kernel_start --to cuda:kernel_end --match exact --aggregate --duration-ms 1000` lists the kernels with start_selector_hint",
-            collection.report.target.pid
-        ));
+        return match pid {
+            Some(pid) => error.with_hint(format!(
+                "no kernel with a matching name ran; `xprobe measure --pid {pid} --from cuda:kernel_start --to cuda:kernel_end --match exact --aggregate --duration-ms 1000` lists the kernels with start_selector_hint"
+            )),
+            None => error.with_hint("the input holds no kernel with a matching name"),
+        };
     }
     let mut seen = counts.into_iter().collect::<Vec<_>>();
     seen.sort_by_key(|entry| std::cmp::Reverse(entry.1));
@@ -1855,14 +1863,14 @@ fn kernel_selector_clues(
         .take(5)
         .map(|((name, complete), _)| {
             serde_json::Value::from(format!(
-                "cuda:kernel_start:name~^{}{}",
+                "{boundary}^{}{}",
                 xprobe_core::gpu_aggregate::escape_selector_regex(name),
                 if *complete { "$" } else { "" }
             ))
         })
         .collect::<Vec<_>>();
     error = error.with_detail("kernel_selector_hints", serde_json::Value::Array(hints));
-    error.with_hint("kernel_selector_hints lists selectors for the kernels this capture saw")
+    error.with_hint("kernel_selector_hints lists selectors for the kernels the events hold")
 }
 
 /// Name what the Agent left out when nothing matched. CUPTI's clock placing
@@ -1882,7 +1890,7 @@ fn explain_unmatched(mut error: CommandFailure, collection: &LiveCollection) -> 
     if error.code != ErrorCode::NoMatchedSamples {
         return error;
     }
-    error = kernel_selector_clues(error, collection, capture);
+    error = kernel_selector_clues(error, &capture.events, Some(collection.report.target.pid));
     for (key, value) in [
         ("records_before_arm", clock.records_before_arm),
         ("records_after_stop", clock.records_after_stop),
@@ -2179,6 +2187,46 @@ mod tests {
     use xprobe_core::{graph, inspect, validate};
 
     use super::{cupti, cupti_arm_config};
+
+    #[test]
+    fn kernel_selector_clues_follow_the_failing_boundary() {
+        let event: xprobe_protocol::Event = serde_json::from_str(
+            r#"{"schema_version":"2.0","session_id":"s1","event_id":"e1","sequence":1,"source":"cupti_activity","event_type":"gpu_kernel_end","pid":4242,"tid":0,"timestamp_raw":1000,"timestamp_ns":1000,"clock_domain":"cupti_normalized_to_host_monotonic","cuda":{"device_id":0,"context_id":1,"stream_id":7,"correlation_id":99,"kernel_name":"_ZN6xprobe4gemmEPf","grid":{"x":64,"y":1,"z":1},"block":{"x":128,"y":1,"z":1}},"host":null,"nvtx":null,"attributes":{}}"#,
+        )
+        .unwrap();
+        let failure = || {
+            super::CommandFailure::new(
+                xprobe_protocol::ErrorCode::NoMatchedSamples,
+                "no event pairs matched the selectors",
+                true,
+            )
+            .with_detail("start_selector", "cuda:launch_api:exit")
+            .with_detail("end_selector", "cuda:kernel_end:name~xprobe::gemm")
+        };
+        // Only a kernel end was seen, and only the end selector names a kernel.
+        let clued = super::kernel_selector_clues(failure(), std::slice::from_ref(&event), None);
+        assert_eq!(
+            clued.details["kernel_selector_hints"],
+            serde_json::json!(["cuda:kernel_end:name~^_ZN6xprobe4gemmEPf$"])
+        );
+        assert!(
+            clued
+                .hints
+                .iter()
+                .any(|hint| hint.contains("mangled symbols"))
+        );
+        // Nothing seen offline: no inventory command without a PID.
+        let empty = super::kernel_selector_clues(failure(), &[], None);
+        assert!(!empty.details.contains_key("kernel_selector_hints"));
+        assert!(
+            empty
+                .hints
+                .iter()
+                .all(|hint| !hint.contains("--aggregate --duration-ms"))
+        );
+        let live = super::kernel_selector_clues(failure(), &[], Some(42));
+        assert!(live.hints.iter().any(|hint| hint.contains("--pid 42")));
+    }
 
     fn capture_snapshot(unnamed: u64, attached: bool, peer: bool) -> cupti::CuptiCapture {
         cupti::CuptiCapture {

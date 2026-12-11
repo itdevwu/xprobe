@@ -1333,13 +1333,45 @@ pub fn kernel_selector_warnings(selector: &str) -> Vec<Warning> {
             "kernel names are mangled symbols (_ZN...), which contain no '::' or spaces, so a regex written from a demangled name may match nothing; start_selector_hint from a kernel --aggregate matches the recorded name",
         ));
     }
-    if pattern.ends_with('$') && !pattern.ends_with("\\$") && !pattern.starts_with('^') {
+    if end_anchor_may_miss(pattern) {
         warnings.push(warning(
             "KERNEL_SELECTOR_MAY_NOT_MATCH",
             "kernel names longer than 127 bytes are cut, so a regex anchored at the end of the name matches only names that fit; start_selector_hint from a kernel --aggregate anchors at the start",
         ));
     }
     warnings
+}
+
+/// An end anchor misses cut names unless the regex is one escaped literal,
+/// as `--aggregate` hints for complete names are, short enough to be a
+/// whole recorded name.
+fn end_anchor_may_miss(pattern: &str) -> bool {
+    const SPECIAL: &str = "\\.^$|?*+()[]{}";
+    let Some(body) = pattern.strip_suffix('$') else {
+        return false;
+    };
+    // An escaped dollar is a literal, not an anchor.
+    if body.ends_with('\\') && !body.ends_with("\\\\") {
+        return false;
+    }
+    let Some(literal) = body.strip_prefix('^') else {
+        return true;
+    };
+    let mut bytes = 0_usize;
+    let mut characters = literal.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            match characters.next() {
+                Some(escaped) if SPECIAL.contains(escaped) => bytes += 1,
+                _ => return true,
+            }
+        } else if SPECIAL.contains(character) {
+            return true;
+        } else {
+            bytes += character.len_utf8();
+        }
+    }
+    bytes > xprobe_protocol::CUDA_RECORD_NAME_MAX_BYTES
 }
 
 fn warning(code: &str, message: &str) -> Warning {
@@ -1777,6 +1809,20 @@ mod tests {
         assert_eq!(
             codes("cuda:kernel_end:name~gemm_kernel$"),
             ["KERNEL_SELECTOR_MAY_NOT_MATCH"]
+        );
+        assert_eq!(
+            codes("cuda:kernel_end:name~^_ZN.*gemm_kernel$"),
+            ["KERNEL_SELECTOR_MAY_NOT_MATCH"]
+        );
+        assert_eq!(
+            codes("cuda:kernel_end:name~^.*gemm$"),
+            ["KERNEL_SELECTOR_MAY_NOT_MATCH"]
+        );
+        let long_literal = format!("cuda:kernel_start:name~^{}$", "a".repeat(128));
+        assert_eq!(codes(&long_literal), ["KERNEL_SELECTOR_MAY_NOT_MATCH"]);
+        assert_eq!(
+            codes(r"cuda:kernel_start:name~^_ZN6xprobe4slowEv\.cold$"),
+            Vec::<String>::new()
         );
         // Hints from --aggregate, prefixes, and other endpoints pass.
         assert_eq!(
