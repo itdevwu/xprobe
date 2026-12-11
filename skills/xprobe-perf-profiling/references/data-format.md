@@ -108,16 +108,22 @@ One line per sample at `result["artifact"]["path"]`:
 - **`AMBIGUOUS_PAIRS` / `UNMATCHED_EVENTS`**: under `stream-order`, overlapping activities on a stream or capture-edge boundaries commonly trigger these (`UNMATCHED_EVENTS` is `info` when unmatched `<= matched`, `caution` when `> matched`). Check `measurement.samples` counts to see if they are tiny edge artifacts or a real selector mismatch.
 - **`CLOCK_INVERTED_PAIRS`** (warning and `caution` quality issue): `exact` pairs that share a correlation ID but whose GPU end precedes the host start, with `details.{inverted_pairs, max_inversion_ns}`. CUPTI's GPU timestamps drifted from `CLOCK_MONOTONIC` (observed up to about 1 ms per second); those pairs count as unmatched, and every cross-clock latency in the result carries at least `max_inversion_ns` of error. If every pair is inverted, `measure` fails with `CLOCK_ALIGNMENT_FAILED`. GPU-only spans (kernel or graph start → end) are unaffected.
 - **`CUPTI_RECORDS_BEFORE_ARM`**: CUPTI's clock placed some activity before the capture, so it was left out; if nothing else is left, `measure` fails with `CLOCK_ALIGNMENT_FAILED`.
+- **`NVTX_ATTACHED_AFTER_START`**: the Agent attached to the target's NVTX libraries when capture started (no `NVTX_INJECTION64_PATH` at startup); ranges already open are not paired, pre-registered strings stay unnamed, and the Agent keeps its CUPTI subscriber for the process lifetime.
+- **`NVTX_RANGES_UNNAMED`** (`details.unnamed_ranges`): NVTX ranges whose name could not be read (strings registered before attach, or wide strings); never matched by a `name~` selector.
+- **`NVTX_DOMAIN_UNKNOWN`** (`details.unknown_domain_ranges`): NVTX ranges dropped because their domain was not recorded (over 255 domain names, a name over 127 bytes, or over 4096 domain handles).
 - **`CUPTI_KERNEL_ACTIVITY_LEFT_ON`** (warning on CUPTI < 13.0.1): a graph launch stayed inside the CUDA driver for 1 s during `STOP`, so kernel tracing remained on to avoid a CUPTI deadlock; run one short capture to turn it off before measuring unprofiled throughput.
 - **`CLOCK_ERROR_UNAVAILABLE`**: informational (`info`, does not make `quality.verdict` `caution`). CUPTI reports no numeric interpolation error bound for `cupti_normalized_to_host_monotonic`.
 
 ## Bundled analyzer (`scripts/analyze_trace.py`)
 
-Use it instead of rewriting interval-union math by hand:
+Use it instead of rewriting interval-union or Event JSONL pairing logic by hand:
 
 ```bash
-# Single trace: per-GPU busy/idle/compute/comm/transfer, kernels, memcpy bandwidth, stream gaps
-scripts/analyze_trace.py trace.jsonl --comm-kernel 'nccl|custom_allreduce'
+# Single trace: budgets, kernel launch geometry, short kernels, small/pageable copies, NVTX, stream gaps
+scripts/analyze_trace.py trace.jsonl --sm-count 80 --comm-kernel 'nccl|custom_allreduce'
+
+# Diff two separate captures (e.g. small vs large batch, eager vs compiled, before vs after an edit)
+scripts/analyze_trace.py --diff base.jsonl candidate.jsonl --sm-count 80
 
 # Vertical slice across the largest GPU idle gap (±2 ms) + concurrent Python and on-CPU stacks
 scripts/analyze_trace.py trace.jsonl --slice-gap 1 --window-ms 2 --python-samples py.jsonl --cpu-samples cpu.jsonl
@@ -134,22 +140,26 @@ Concrete single-trace output shape:
 
 ```json
 {
-  "analysis_version": "1.7",
+  "analysis_version": "1.8",
   "capture": {"manifest": true, "all_gpu_activity": true, "window": {"start_ns": 1000, "end_ns": 3000}, "wall_clock_drift_ns": 0},
   "devices": [{"pid": 4242, "device_id": 0, "uuid": "GPU-...", "span": {"start_ns": 1000, "end_ns": 3000, "ns": 2000}, "busy_ns": 1500, "idle_ns": 500, "compute_ns": 1200, "communication_ns": 300, "communication_only_ns": 200, "transfer_ns": 100, "graph_ns": 0, "top_idle_gaps": [{"start_ns": 1400, "end_ns": 1900, "gap_ns": 500}], "top_compute_gaps": []}],
   "gpu": {"summed_activity_ns": 1600, "top_idle_gaps": [{"pid": 4242, "device_id": 0, "clock_domain": "cupti_normalized_to_host_monotonic", "start_ns": 1400, "end_ns": 1900, "gap_ns": 500, "after": "gemm", "before": "attn"}]},
-  "kernels": {"duration": {"count": 10, "total_ns": 1200, "min_ns": 80, "p50_ns": 120, "p95_ns": 180, "max_ns": 200}, "busy_union_ns": 1200, "overlap_factor": 1.0, "by_name": [{"name": "gemm", "selector_hint": {}, "launch_variants": []}]},
-  "memcpy": {"duration": {}, "total_bytes": 0, "bandwidth_gbps": null, "by_kind": []},
+  "kernels": {"duration": {"count": 10, "total_ns": 1200, "min_ns": 80, "p50_ns": 120, "p95_ns": 180, "max_ns": 200}, "busy_union_ns": 1200, "overlap_factor": 1.0, "short_kernels": {"threshold_ns": 10000, "count": 10, "total_ns": 1200, "count_share": 1.0, "time_share": 1.0}, "under_sm_grid": null, "by_name": [{"name": "gemm", "selector_hint": {}, "launch_variants": [{"grid": {"x": 64, "y": 1, "z": 1}, "block": {"x": 128, "y": 1, "z": 1}, "grid_blocks": 64, "threads_per_block": 128, "duration": {}}]}]},
+  "memcpy": {"duration": {}, "total_bytes": 0, "bandwidth_gbps": null, "small_copies": {"threshold_bytes": 1024, "count": 0, "total_bytes": 0, "total_ns": 0, "count_share": null, "time_share": null}, "by_kind": [], "by_memory": []},
   "graphs": {"duration": {"count": 0, "total_ns": 0}, "by_graph": []},
-  "streams": [{"stream_id": 7, "gaps": {}, "top_gaps": []}],
+  "nvtx": {"paired_ranges": 0, "unmatched_starts": 0, "unmatched_ends": 0, "duration": {"count": 0, "total_ns": 0}, "by_name": []},
+  "streams": [{"stream_id": 7, "gaps": {}, "top_gaps": [{"start_ns": 1400, "end_ns": 1900, "gap_ns": 500, "after": "gemm", "before": "attn", "other_streams_busy_ns": 0, "concurrent_other_streams": []}]}],
   "slice": {"start_ns": 1400, "end_ns": 1900, "events": [], "total_events": 12, "truncated": false, "python": {"samples": 40, "gil_samples": 30, "gil_stacks": [], "threads": {}, "native_waits": []}, "cpu": {"samples": 12, "cpu_ns": 12012012, "stacks": [{"frames": ["spin (app)"], "samples": 12, "cpu_ns": 12012012, "proportion": 1.0}], "threads": {"4250": 12012012}}},
   "warnings": []
 }
 ```
 
+- **Busy-GPU metrics**: `kernels.short_kernels` counts kernels under `--tiny-kernel-us` (default `10.0`), `kernels.under_sm_grid` counts kernels with `grid_blocks` below `--sm-count`, `memcpy.small_copies` counts copies up to `--small-memcpy-bytes` (default `1024`), `memcpy.by_memory` splits copies by `(kind, src_memory, dst_memory)` with `bandwidth_gbps`, and each entry in `streams[].top_gaps` reports `other_streams_busy_ns` and `concurrent_other_streams` (with `stream_id`, `name`, `grid_blocks`, `overlap_ns`) so you can distinguish whole-GPU idle from another stream saturating the device.
+- **Two-trace diff (`--diff`)**: compares two separate captures without requiring overlapping clocks and returns `summary` deltas/ratios, `kernels.{added, removed, changed}`, `memcpy.by_memory`, and `nvtx.{added, removed, changed}` (top `--top-diff` entries per bucket, default `20`).
+- **NVTX ranges**: `nvtx.by_name[]` pairs `nvtx_range_start`/`nvtx_range_end` in order and groups by `(domain, name, range_kind)`.
 - `--slice-gap N` covers the **entire** N-th idle gap `[gap.start_ns - window_ms, gap.end_ns + window_ms]`; Event JSONL is capped by `--max-slice-events` (default 200), while `--python-samples` and `--cpu-samples` summarize every sample inside that full range (CPU stacks ranked by `cpu_ns`). To inspect one specific thread (`tid`) over a long gap, filter `py.jsonl` directly in Python.
 - Whole CUDA Graph replays (`gpu_graph_start|end`) count as busy time: `devices[].graph_ns` is their union, kept out of `compute_ns` and `transfer_ns` because graph tracing reports no kernels inside them, and `graphs.by_graph[]` gives `graph_id`, `count`, `total_ns`, `p50_ns`, `p95_ns` per graph.
-- Multi-trace mode adds `devices[].shares` (`busy`, `idle`, `compute`, `communication_only`) and `spread` (`compute_share`, `most_compute`, `most_communication_only`, `most_idle`).
+- Multi-trace mode (without `--diff`) adds `devices[].shares` (`busy`, `idle`, `compute`, `communication_only`) and `spread` (`compute_share`, `most_compute`, `most_communication_only`, `most_idle`).
 - `--comm-kernel` defaults to `nccl` (unanchored, matching mangled names such as `_Z40ncclDevKernel_AllReduce...`); extend it for custom collectives (vLLM, TRT-LLM, FlashInfer, NVSHMEM/DeepEP).
 
 ## One-off script recipes & RSI loops

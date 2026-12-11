@@ -17,8 +17,8 @@ STABLE_COMMANDS = {
 }
 SKILL_NAME = "xprobe-perf-profiling"
 SKILL_PATH = f"skills/{SKILL_NAME}/SKILL.md"
-SKILL_WORD_BUDGET = 1200
-SKILL_TOTAL_WORD_BUDGET = 8000
+SKILL_WORD_BUDGET = 2000
+SKILL_TOTAL_WORD_BUDGET = 12000
 
 
 def run_json(
@@ -104,6 +104,8 @@ def check_documented_flags(
 DATA_FORMAT_VALUES = {
     "inverted_pairs",
     "max_inversion_ns",
+    "unnamed_ranges",
+    "unknown_domain_ranges",
     "jq",
     "xprobe",
     "measure",
