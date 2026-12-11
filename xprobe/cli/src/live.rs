@@ -351,6 +351,23 @@ pub(crate) fn collect_live<E: LiveEvaluator>(
     for warning in capture_warnings(&collection) {
         execution.push_warning(warning);
     }
+    let mut selector_warnings: Vec<Warning> = Vec::new();
+    for selector in [
+        &request.options.start_selector,
+        &request.options.end_selector,
+    ] {
+        for found in xprobe_core::validate::kernel_selector_warnings(selector) {
+            if !selector_warnings
+                .iter()
+                .any(|existing| existing.message == found.message)
+            {
+                selector_warnings.push(found);
+            }
+        }
+    }
+    for warning in selector_warnings {
+        execution.push_warning(warning);
+    }
     Ok(execution)
 }
 
@@ -1773,6 +1790,81 @@ fn finish_live_unmatched<E: LiveEvaluator>(
     Ok(outcome)
 }
 
+/// When a kernel `name~` selector matched nothing, point at names that exist:
+/// hints for the kernels the capture saw, or the inventory that lists them.
+fn kernel_selector_clues(
+    mut error: CommandFailure,
+    collection: &LiveCollection,
+    capture: &cupti::CuptiCapture,
+) -> CommandFailure {
+    let names_kernel = |key: &str| {
+        error
+            .details
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|selector| {
+                selector.starts_with("cuda:kernel_start:name~")
+                    || selector.starts_with("cuda:kernel_end:name~")
+            })
+    };
+    if !names_kernel("start_selector") && !names_kernel("end_selector") {
+        return error;
+    }
+    // Errors carry no warnings: say here why the selector may have missed.
+    let mut reasons = Vec::new();
+    for key in ["start_selector", "end_selector"] {
+        if let Some(selector) = error.details.get(key).and_then(serde_json::Value::as_str) {
+            for warning in xprobe_core::validate::kernel_selector_warnings(selector) {
+                if !reasons.contains(&warning.message) {
+                    reasons.push(warning.message);
+                }
+            }
+        }
+    }
+    for reason in reasons {
+        error = error.with_hint(reason);
+    }
+    let mut counts = BTreeMap::<(&str, bool), u64>::new();
+    for event in &capture.events {
+        if event.event_type != xprobe_protocol::EventType::GpuKernelStart {
+            continue;
+        }
+        if let Some(name) = event
+            .cuda
+            .as_ref()
+            .and_then(|cuda| cuda.kernel_name.as_deref())
+        {
+            let complete = event
+                .attributes
+                .get(xprobe_protocol::NAME_COMPLETE_ATTRIBUTE)
+                .and_then(serde_json::Value::as_bool)
+                != Some(false);
+            *counts.entry((name, complete)).or_default() += 1;
+        }
+    }
+    if counts.is_empty() {
+        return error.with_hint(format!(
+            "no kernel with a matching name ran; `xprobe measure --pid {} --from cuda:kernel_start --to cuda:kernel_end --match exact --aggregate --duration-ms 1000` lists the kernels with start_selector_hint",
+            collection.report.target.pid
+        ));
+    }
+    let mut seen = counts.into_iter().collect::<Vec<_>>();
+    seen.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+    let hints = seen
+        .iter()
+        .take(5)
+        .map(|((name, complete), _)| {
+            serde_json::Value::from(format!(
+                "cuda:kernel_start:name~^{}{}",
+                xprobe_core::gpu_aggregate::escape_selector_regex(name),
+                if *complete { "$" } else { "" }
+            ))
+        })
+        .collect::<Vec<_>>();
+    error = error.with_detail("kernel_selector_hints", serde_json::Value::Array(hints));
+    error.with_hint("kernel_selector_hints lists selectors for the kernels this capture saw")
+}
+
 /// Name what the Agent left out when nothing matched. CUPTI's clock placing
 /// every record of the capture before ARM is a clock failure, not an empty
 /// capture.
@@ -1790,6 +1882,7 @@ fn explain_unmatched(mut error: CommandFailure, collection: &LiveCollection) -> 
     if error.code != ErrorCode::NoMatchedSamples {
         return error;
     }
+    error = kernel_selector_clues(error, collection, capture);
     for (key, value) in [
         ("records_before_arm", clock.records_before_arm),
         ("records_after_stop", clock.records_after_stop),

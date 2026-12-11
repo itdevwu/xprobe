@@ -310,7 +310,9 @@ fn selector_hints(group: &RawGpuAggregateGroup) -> Result<(String, String), GpuA
     })
 }
 
-fn escape_selector_regex(name: &str) -> String {
+/// Escape a kernel name for a `name~` selector.
+#[must_use]
+pub fn escape_selector_regex(name: &str) -> String {
     let mut escaped = String::with_capacity(name.len());
     for character in name.chars() {
         if "\\.^$|?*+()[]{}".contains(character) {
