@@ -8,7 +8,12 @@
   matched across manifests and docs.
 - Write docs, Skills, and comments in plain, direct engineering prose — skip
   defensive disclaimers, walls of text, and jargon filler (e.g. "contracts",
-  "gates", repeating "bounded").
+  "gates", repeating "bounded"). When documenting upstream driver/CUPTI quirks
+  or observation overhead, state the exact condition and workaround neutrally.
+- Keep external user feedback private: never commit unapproved customer
+  hardware specs, internal model/operator names, or proprietary workloads into
+  docs, Skills, examples, or tests (public benchmark hardware and workloads
+  live in `benchmarks/` and `docs/benchmarks.md`).
 - Verify bug reports and review claims against code and tests before changing
   or documenting anything.
 
@@ -33,6 +38,9 @@
 
 - Return malformed data, unexpected I/O, command failures, and cleanup failures
   explicitly; never substitute defaults or partial success.
+- Prefer warnings and actionable failure clues over hard blocks when a check is
+  heuristic (e.g. selector naming traps): explain what may go wrong and emit
+  deterministic hints rather than locking out unexpected valid workloads.
 - Identify processes by PID plus procfs start time and re-verify around attach.
 - Every attach and injection path must restore target state on failure and have
   deterministic cleanup tests.
@@ -56,11 +64,15 @@
 ## Agent Skill
 
 - Use `skills/xprobe-perf-profiling/SKILL.md` for profiling tasks.
-- Keep the Skill short and focused on commands, exact JSON/JSONL artifact
-  shapes, scripting/RSI recipes, and hard runtime limits — not a fixed
-  investigation procedure.
-- Keep reusable analysis deterministic in `analyze_trace.py`; leave
-  orchestration to the caller rather than adding CLI commands or a service.
+- Keep `SKILL.md` scannable with progressive disclosure into `references/*.md`,
+  covering idle/stalls, busy-GPU efficiency, and cross-regime/before-after
+  diffs. Explain cause-and-effect risks instead of hard "must/never" rules or
+  fixed investigation playbooks.
+- Keep reusable analysis in `analyze_trace.py` deterministic and
+  framework-agnostic (measurable timeline, launch-geometry, memory, NVTX, and
+  diff facts — never hardcoded model/kernel heuristics, guessed rooflines
+  without tensor shapes, or "bug" verdicts); leave domain interpretation and
+  orchestration to the caller.
 - Skill tests check links, CLI flags, and cited schema fields instead of
   pinning prose.
 - User docs point to skills.sh (`npx skills add itdevwu/xprobe`), which
@@ -71,7 +83,8 @@
 
 - Start post-release work on a dedicated branch and rebase PRs onto `master`
   (no merge commits).
-- Use emoji conventional commits, e.g. `🐛 fix: restore target registers`.
+- Use emoji conventional commits, e.g. `🐛 fix: restore target registers`, and
+  pass `just lint-commits` (subject ≤ 72 chars, body wrapped ≤ 80 chars).
 - Build Linux release artifacts with `scripts/build-release.sh`: the CUPTI
   Agents in NVIDIA's Rocky Linux 8 CUDA images and the CLI in
   manylinux_2_28, with a `GLIBC_2.28` ceiling for the CLI and every shipped
