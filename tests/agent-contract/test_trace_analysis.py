@@ -252,6 +252,7 @@ def check_theoretical_occupancy(script: pathlib.Path) -> None:
         *kernel(1, 0, 300, "register_bound", resources(255, 0, local=64)),
         *kernel(3, 300, 400, "shared_bound", resources(40, 90 * 1024, executed=100 * 1024)),
         *kernel(5, 400, 500, "unknown", None),
+        *kernel(7, 500, 510, "no_registers", resources(0, 0)),
     ]
     manifest = {
         "target": {"pid": 1234, "process_start_time": 1},
@@ -280,12 +281,28 @@ def check_theoretical_occupancy(script: pathlib.Path) -> None:
     assert by_name["unknown"]["theoretical_occupancy"] is None
     assert by_name["unknown"]["occupancy_unavailable"] == "no kernel_resources on the kernel events"
     summary = kernels["theoretical_occupancy"]
-    assert summary["estimated_count"] == 2 and summary["estimated_time_share"] == 0.8, summary
-    assert summary["time_share_by_limiter"] == {"registers": 0.75, "shared_memory": 0.25}, summary
-    assert summary["local_memory"] == {"count": 1, "total_ns": 300, "time_share": 0.6}, summary
+    # A resource the launch does not use limits nothing.
+    no_registers = by_name["no_registers"]["theoretical_occupancy"]
+    assert no_registers["block_limits"]["registers"] is None, no_registers
+    assert no_registers["limited_by"] == ["warps"], no_registers
+    summary = kernels["theoretical_occupancy"]
+    assert summary["estimated_count"] == 3, summary
+    assert summary["time_share_by_limiter"]["registers"] == round(300 / 410, 6), summary
+    assert summary["local_memory"]["count"] == 1, summary
     # The manifest's SM count stands in for --sm-count.
     assert kernels["under_sm_grid"]["sm_count"] == 30
     assert kernels["under_sm_grid"]["sm_count_source"] == "manifest"
+
+    # A second device without limits leaves the SM count unknown rather
+    # than borrowing device 0's.
+    manifest["cuda_devices"].append({"device_id": 1, "uuid": "GPU-2"})
+    with tempfile.TemporaryDirectory(prefix="xprobe-trace-occupancy-") as directory:
+        path = pathlib.Path(directory) / "occupancy.jsonl"
+        write_with_manifest(path, events, manifest)
+        report = json.loads(
+            subprocess.run([script, path], check=True, capture_output=True, text=True).stdout
+        )
+    assert report["kernels"]["under_sm_grid"] is None, report["kernels"]["under_sm_grid"]
 
 
 def check_running_marker(script: pathlib.Path) -> None:

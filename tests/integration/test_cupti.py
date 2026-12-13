@@ -173,8 +173,7 @@ def check_occupancy(workspace: pathlib.Path, xprobe: pathlib.Path, output_dir: s
         # CUPTI reports the allocated register count, which the compiled
         # count rounds up to.
         assert resources["registers_per_thread"] >= truth[name]["registers"], (name, resources)
-        expected_dynamic = 90 * 1024 if name == "xprobe_occ_shared" else 0
-        assert resources["dynamic_shared_memory_bytes"] == expected_dynamic, (name, resources)
+        assert resources["dynamic_shared_memory_bytes"] == truth[name]["dynamic_shared"], (name, resources)
         block = (cuda["block"]["x"], cuda["block"]["y"], cuda["block"]["z"])
         estimate, reason = analyze_trace.theoretical_occupancy(block, resources, limits)
         assert reason is None, reason

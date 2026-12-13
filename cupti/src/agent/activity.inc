@@ -56,16 +56,19 @@ static void pack_kernel_resources(struct xprobe_cupti_record *record,
         resources->local_per_thread > 0xFFFFFFU) {
         return;
     }
+    /* A carveout that is not whole KiB or exceeds 16 bits of KiB stays 0,
+     * "not reported"; the other resources are still exact. */
     if (resources->shared_executed % 1024U == 0U &&
-        resources->shared_executed / 1024U <= 0xFFU) {
+        resources->shared_executed / 1024U <= 0xFFFFU) {
         executed_kib = resources->shared_executed / 1024U;
     }
     record->callback_domain |= (uint32_t)XPROBE_CUPTI_RECORD_KERNEL_RESOURCES |
-                               (executed_kib << 8) |
+                               ((executed_kib & 0xFFU) << 8) |
                                ((uint32_t)resources->static_shared << 16);
     record->callback_id = (uint32_t)resources->dynamic_shared |
                           ((uint32_t)resources->registers_per_thread << 24);
-    record->runtime_correlation_id = resources->local_per_thread;
+    record->runtime_correlation_id = resources->local_per_thread |
+                                     ((executed_kib >> 8) << 24);
 }
 
 static void enqueue_kernel_record(uint32_t device_id, uint32_t context_id,

@@ -673,12 +673,13 @@ fn decode_kernel_resources(record: &[u8]) -> Option<KernelResources> {
         return None;
     }
     let packed = read_u32(record, 40);
-    let executed_kib = (flags >> 8) & 0xFF;
+    let local = read_u32(record, 68);
+    let executed_kib = ((local >> 24) << 8) | ((flags >> 8) & 0xFF);
     Some(KernelResources {
         registers_per_thread: packed >> 24,
         static_shared_memory_bytes: flags >> 16,
         dynamic_shared_memory_bytes: packed & 0x00FF_FFFF,
-        local_memory_per_thread_bytes: read_u32(record, 68) & 0x00FF_FFFF,
+        local_memory_per_thread_bytes: local & 0x00FF_FFFF,
         shared_memory_executed_bytes: (executed_kib != 0).then_some(executed_kib * 1024),
     })
 }

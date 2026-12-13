@@ -68,7 +68,7 @@ impl fmt::Display for CompletedCaptureError {
             ),
             Self::DeviceMismatch { device_id } => write!(
                 formatter,
-                "completed capture inputs name different GPUs as CUDA device {device_id}"
+                "completed capture inputs name different GPUs, or report different limits, as CUDA device {device_id}"
             ),
             Self::ProcessInstanceMismatch {
                 pid,
@@ -201,12 +201,44 @@ fn decode_json(bytes: &[u8]) -> Result<CompletedCapture, CompletedCaptureError> 
     })
 }
 
+/// One process sees one ordinal-to-UUID mapping. A capture from an older
+/// Agent has no limits; another capture's limits fill them in.
+fn merge_devices(
+    merged: &mut Vec<xprobe_protocol::CudaDevice>,
+    devices: Vec<xprobe_protocol::CudaDevice>,
+) -> Result<(), CompletedCaptureError> {
+    for device in devices {
+        match merged
+            .iter_mut()
+            .find(|known| known.device_id == device.device_id)
+        {
+            Some(known)
+                if known.uuid != device.uuid
+                    || (known.limits.is_some()
+                        && device.limits.is_some()
+                        && known.limits != device.limits) =>
+            {
+                return Err(CompletedCaptureError::DeviceMismatch {
+                    device_id: device.device_id,
+                });
+            }
+            Some(known) => {
+                if known.limits.is_none() {
+                    known.limits = device.limits;
+                }
+            }
+            None => merged.push(device),
+        }
+    }
+    Ok(())
+}
+
 /// Merge captures for one target into a deterministic measurement event stream.
 ///
 /// # Errors
 ///
 /// Returns [`CompletedCaptureError`] when counters overflow or events belong to
-/// different process IDs.
+/// different process IDs or disagree about a CUDA device.
 pub fn merge(
     captures: Vec<CompletedCapture>,
     session_id: &str,
@@ -235,22 +267,7 @@ pub fn merge(
             .record_limit_reached
             .max(capture.record_limit_reached);
         merged.capture_failed |= capture.capture_failed;
-        // One process sees one ordinal-to-UUID mapping.
-        for device in capture.cuda_devices {
-            match merged
-                .cuda_devices
-                .iter()
-                .find(|known| known.device_id == device.device_id)
-            {
-                Some(known) if known.uuid != device.uuid => {
-                    return Err(CompletedCaptureError::DeviceMismatch {
-                        device_id: device.device_id,
-                    });
-                }
-                Some(_) => {}
-                None => merged.cuda_devices.push(device),
-            }
-        }
+        merge_devices(&mut merged.cuda_devices, capture.cuda_devices)?;
         merged.cuda_devices.sort();
         if let Some(cupti) = capture.cupti {
             if let Some(existing) = merged.cupti.as_mut() {
@@ -370,6 +387,52 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn merging_keeps_device_limits_from_any_input() {
+        let limits = |sm_count| xprobe_protocol::CudaDeviceLimits {
+            compute_capability_major: 8,
+            compute_capability_minor: 6,
+            multiprocessor_count: sm_count,
+            warp_size: 32,
+            max_threads_per_multiprocessor: 1536,
+            max_blocks_per_multiprocessor: 16,
+            max_registers_per_multiprocessor: 65536,
+            max_registers_per_block: 65536,
+            max_shared_memory_per_multiprocessor: 102_400,
+            max_shared_memory_per_block_optin: 101_376,
+            reserved_shared_memory_per_block: 1024,
+        };
+        let capture = |limits| CompletedCapture {
+            dropped_records: 0,
+            unknown_records: 0,
+            record_limit_reached: None,
+            capture_failed: false,
+            cupti: None,
+            cuda_devices: vec![xprobe_protocol::CudaDevice {
+                device_id: 0,
+                uuid: "GPU-1".to_owned(),
+                gpu_uuid: None,
+                limits,
+            }],
+            events: vec![event(12, 10)],
+        };
+        // An older Agent's capture first does not drop the other's limits.
+        for inputs in [
+            vec![capture(None), capture(Some(limits(30)))],
+            vec![capture(Some(limits(30))), capture(None)],
+        ] {
+            let merged = merge(inputs, "merged").unwrap();
+            assert_eq!(merged.cuda_devices[0].limits, Some(limits(30)));
+        }
+        assert!(matches!(
+            merge(
+                vec![capture(Some(limits(30))), capture(Some(limits(28)))],
+                "merged"
+            ),
+            Err(CompletedCaptureError::DeviceMismatch { device_id: 0 })
+        ));
     }
 
     #[test]
