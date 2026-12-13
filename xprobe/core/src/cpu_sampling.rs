@@ -136,6 +136,8 @@ pub fn validate(report: &ProcessReport) -> Result<CpuSamplingValidationResult, C
         issues.push(ValidationIssue {
             code: ErrorCode::PermissionDenied,
             message: "CPU sampling is restricted by the effective perf event policy".to_owned(),
+            details: BTreeMap::new(),
+            hints: Vec::new(),
         });
     }
 

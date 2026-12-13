@@ -24,7 +24,18 @@ pub enum CuptiCompatibilityError {
     ConflictingTargetVersions {
         library: &'static str,
         majors: Vec<u32>,
+        /// The mapped files of `library`, one or more per major.
+        paths: Vec<PathBuf>,
     },
+    /// The Agent chosen to settle conflicting majors links a libcupti major
+    /// the target does not map.
+    AgentMajorNotMapped {
+        agent: PathBuf,
+        major: u32,
+        mapped: Vec<u32>,
+    },
+    /// An Agent whose ELF does not link a `libcupti.so.N`.
+    InvalidAgent(PathBuf),
     UnsupportedMajor(u32),
     AmbiguousInstalledVersions(Vec<u32>),
     LibraryNotFound(Option<u32>),
@@ -48,14 +59,79 @@ impl CuptiCompatibilityError {
         match self {
             Self::UnsupportedMajor(_)
             | Self::ConflictingTargetVersions { .. }
+            | Self::AgentMajorNotMapped { .. }
             | Self::AmbiguousInstalledVersions(_) => ErrorCode::UnsupportedCudaVersion,
             Self::LibraryNotFound(_)
+            | Self::InvalidAgent(_)
             | Self::LinkerCache { .. }
             | Self::InvalidLibrary(_)
             | Self::DeletedLibrary(_)
             | Self::Io { .. } => ErrorCode::CuptiNotAvailable,
         }
     }
+
+    /// Structured context for the error JSON `details`.
+    #[must_use]
+    pub fn details(&self) -> BTreeMap<String, serde_json::Value> {
+        let mut details = BTreeMap::new();
+        match self {
+            Self::ConflictingTargetVersions {
+                library,
+                majors,
+                paths,
+            } => {
+                details.insert("library".to_owned(), serde_json::Value::from(*library));
+                details.insert("majors".to_owned(), serde_json::Value::from(majors.clone()));
+                details.insert("paths".to_owned(), path_list(paths));
+            }
+            Self::AgentMajorNotMapped {
+                agent,
+                major,
+                mapped,
+            } => {
+                details.insert(
+                    "agent_path".to_owned(),
+                    serde_json::Value::from(agent.display().to_string()),
+                );
+                details.insert(
+                    "agent_cuda_major".to_owned(),
+                    serde_json::Value::from(*major),
+                );
+                details.insert("majors".to_owned(), serde_json::Value::from(mapped.clone()));
+            }
+            _ => {}
+        }
+        details
+    }
+
+    /// What the user can change to get past the error.
+    #[must_use]
+    pub fn hints(&self) -> Vec<String> {
+        match self {
+            Self::ConflictingTargetVersions { library, .. } => {
+                let mut hints = vec![
+                    "pass measure --agent (or set XPROBE_CUPTI_AGENT_PATH) to the cudaN/libxprobe-cupti.so for the CUDA major the workload runs on; xprobe then traces with the libcupti major that Agent links".to_owned(),
+                ];
+                if *library == "libcupti" {
+                    hints.push("a libcupti of another CUDA major (for example from a leftover nvidia-cuda-cupti-cu12 wheel beside a CUDA 13 build) also causes this; once it is uninstalled and the target restarted, the target maps one major".to_owned());
+                }
+                hints
+            }
+            Self::AgentMajorNotMapped { mapped, .. } => vec![format!(
+                "pass the Agent built for one of the mapped majors {mapped:?}"
+            )],
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn path_list(paths: &[PathBuf]) -> serde_json::Value {
+    serde_json::Value::from(
+        paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>(),
+    )
 }
 
 impl fmt::Display for CuptiCompatibilityError {
@@ -64,11 +140,26 @@ impl fmt::Display for CuptiCompatibilityError {
             Self::ConflictingTargetVersions {
                 library: "libcupti",
                 majors,
+                ..
             } => write!(formatter, "target maps libcupti majors {majors:?}"),
-            Self::ConflictingTargetVersions { library, majors } => write!(
+            Self::ConflictingTargetVersions {
+                library, majors, ..
+            } => write!(
                 formatter,
                 "target maps {library} majors {majors:?} and no libcupti, so the CUDA major to trace is unknown"
             ),
+            Self::AgentMajorNotMapped {
+                agent,
+                major,
+                mapped,
+            } => write!(
+                formatter,
+                "the Agent {} links libcupti.so.{major}, but the target maps libcupti majors {mapped:?}",
+                agent.display()
+            ),
+            Self::InvalidAgent(path) => {
+                write!(formatter, "{} links no libcupti.so.N", path.display())
+            }
             Self::UnsupportedMajor(major) => {
                 write!(
                     formatter,
@@ -126,6 +217,109 @@ pub fn target_major(report: &ProcessReport) -> Result<Option<u32>, CuptiCompatib
     target_major_from_libraries(&report.loaded_libraries, &loaded_cupti(report)?)
 }
 
+/// The CUDA major to trace and, when the target maps two majors, the Agent
+/// whose libcupti settled it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetMajor {
+    pub major: Option<u32>,
+    /// Set only when the target maps more than one major and this Agent's
+    /// `libcupti.so.N` dependency picked one of them.
+    pub settled_by: Option<SettledMajor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledMajor {
+    pub agent: PathBuf,
+    pub library: &'static str,
+    pub majors: Vec<u32>,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Like [`target_major`], but when the target maps more than one major, the
+/// `libcupti.so.N` an Agent links picks the major to trace: the Agent the
+/// target already maps, else `agent`.
+///
+/// # Errors
+///
+/// Returns the conflict when no Agent decides, when the Agent cannot be read,
+/// or when it links a major the target does not map.
+pub fn target_major_with_agent(
+    report: &ProcessReport,
+    agent: Option<&Path>,
+) -> Result<TargetMajor, CuptiCompatibilityError> {
+    match target_major(report) {
+        Ok(major) => Ok(TargetMajor {
+            major,
+            settled_by: None,
+        }),
+        Err(CuptiCompatibilityError::ConflictingTargetVersions {
+            library,
+            majors,
+            paths,
+        }) => {
+            // A mapped Agent is the one measure reuses, so it decides first.
+            let Some(agent) = loaded_agent_path(report).or_else(|| agent.map(Path::to_owned))
+            else {
+                return Err(CuptiCompatibilityError::ConflictingTargetVersions {
+                    library,
+                    majors,
+                    paths,
+                });
+            };
+            let major = agent_cupti_major(&agent)?;
+            if !majors.contains(&major) {
+                return Err(CuptiCompatibilityError::AgentMajorNotMapped {
+                    agent,
+                    major,
+                    mapped: majors,
+                });
+            }
+            ensure_supported(major)?;
+            Ok(TargetMajor {
+                major: Some(major),
+                settled_by: Some(SettledMajor {
+                    agent,
+                    library,
+                    majors,
+                    paths,
+                }),
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The Agent an earlier measure left mapped, read through the target's root.
+/// `None` when no Agent is mapped or its file was deleted.
+fn loaded_agent_path(report: &ProcessReport) -> Option<PathBuf> {
+    let path = report.loaded_libraries.iter().find(|path| {
+        !path.ends_with(" (deleted)")
+            && Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("libxprobe-cupti.so"))
+    })?;
+    let path = Path::new(path);
+    Some(
+        PathBuf::from(format!("/proc/{}/root", report.target.pid))
+            .join(path.strip_prefix("/").unwrap_or(path)),
+    )
+}
+
+/// The `libcupti.so.N` major an Agent links, from its `DT_NEEDED` entries.
+fn agent_cupti_major(path: &Path) -> Result<u32, CuptiCompatibilityError> {
+    let invalid = || CuptiCompatibilityError::InvalidAgent(path.to_owned());
+    dynamic_strings(path, object::elf::DT_NEEDED)
+        .map_err(|error| match error {
+            CuptiCompatibilityError::InvalidLibrary(_) => invalid(),
+            error => error,
+        })?
+        .iter()
+        .find_map(|name| library_major(Path::new(name), "libcupti.so."))
+        .filter(|major| *major < 100)
+        .ok_or_else(invalid)
+}
+
 fn target_major_from_libraries(
     libraries: &[String],
     loaded_cupti: &[LoadedCupti],
@@ -143,9 +337,22 @@ fn target_major_from_libraries(
     };
     let observed = observed.into_iter().collect::<Vec<_>>();
     if observed.len() > 1 {
+        let paths = if library == "libcupti" {
+            loaded_cupti
+                .iter()
+                .map(|cupti| cupti.path.clone())
+                .collect()
+        } else {
+            libraries
+                .iter()
+                .filter(|library| library_major(Path::new(library), "libcudart.so.").is_some())
+                .map(PathBuf::from)
+                .collect()
+        };
         return Err(CuptiCompatibilityError::ConflictingTargetVersions {
             library,
             majors: observed,
+            paths,
         });
     }
     let major = observed.first().copied();
@@ -216,6 +423,15 @@ struct LoadedCupti {
 }
 
 fn soname_major(path: &Path) -> Result<u32, CuptiCompatibilityError> {
+    dynamic_strings(path, object::elf::DT_SONAME)?
+        .first()
+        .and_then(|name| library_major(Path::new(name), "libcupti.so."))
+        .filter(|major| *major < 100)
+        .ok_or_else(|| CuptiCompatibilityError::InvalidLibrary(path.to_owned()))
+}
+
+/// The strings of every dynamic entry with `tag` in a 64-bit ELF.
+fn dynamic_strings(path: &Path, tag: u32) -> Result<Vec<String>, CuptiCompatibilityError> {
     use object::read::elf::{Dyn, ElfFile64};
     let file = fs::File::open(path).map_err(|source| CuptiCompatibilityError::Io {
         path: path.to_owned(),
@@ -233,17 +449,17 @@ fn soname_major(path: &Path) -> Result<u32, CuptiCompatibilityError> {
     let strings = sections
         .strings(endian, elf.data(), link)
         .map_err(|_| invalid())?;
-    let entry = dynamic
+    dynamic
         .iter()
-        .find(|entry| entry.tag32(endian) == Some(object::elf::DT_SONAME))
-        .ok_or_else(invalid)?;
-    let offset = u32::try_from(entry.d_val(endian)).map_err(|_| invalid())?;
-    let soname = strings.get(offset).map_err(|()| invalid())?;
-    std::str::from_utf8(soname)
-        .ok()
-        .and_then(|name| library_major(Path::new(name), "libcupti.so."))
-        .filter(|major| *major < 100)
-        .ok_or_else(invalid)
+        .filter(|entry| entry.tag32(endian) == Some(tag))
+        .map(|entry| {
+            let offset = u32::try_from(entry.d_val(endian)).map_err(|_| invalid())?;
+            let name = strings.get(offset).map_err(|()| invalid())?;
+            std::str::from_utf8(name)
+                .map(str::to_owned)
+                .map_err(|_| invalid())
+        })
+        .collect()
 }
 
 /// Locate the CUPTI library matching the target process.
@@ -420,6 +636,7 @@ mod tests {
     use super::{
         CuptiCompatibilityError, LoadedCupti, library_major, other_runtime_majors,
         parse_linker_cache, soname_major, target_major, target_major_from_libraries,
+        target_major_with_agent,
     };
 
     #[test]
@@ -514,6 +731,101 @@ mod tests {
             soname_major(&other),
             Err(CuptiCompatibilityError::InvalidLibrary(_))
         ));
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A shared library at `directory/file` that links `needed`, which must
+    /// be a library in `directory` with that SONAME.
+    fn linking_library(directory: &Path, file: &str, needed: Option<&str>) -> PathBuf {
+        let source = directory.join("agent.c");
+        fs::write(&source, "int xprobe_agent;\n").unwrap();
+        let path = directory.join(file);
+        let mut command = std::process::Command::new("cc");
+        command
+            .args(["-shared", "-fPIC", "-Wl,--no-as-needed", "-o"])
+            .arg(&path)
+            .arg(&source);
+        if let Some(needed) = needed {
+            command.arg("-L").arg(directory).arg(format!("-l:{needed}"));
+        }
+        assert!(command.status().unwrap().success());
+        path
+    }
+
+    #[test]
+    fn an_agent_settles_two_mapped_cupti_majors() {
+        let directory = std::env::temp_dir().join(format!("xprobe-agent-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        for major in [11, 12, 13] {
+            shared_library(
+                &directory,
+                &format!("libcupti.so.{major}"),
+                &format!("libcupti.so.{major}"),
+            );
+        }
+        let agent13 = linking_library(&directory, "agent13.so", Some("libcupti.so.13"));
+        let agent12 = linking_library(&directory, "agent12.so", Some("libcupti.so.12"));
+        let agent11 = linking_library(&directory, "agent11.so", Some("libcupti.so.11"));
+        let no_cupti = linking_library(&directory, "plain.so", None);
+
+        let mut report = crate::inspect::run(std::process::id()).unwrap();
+        report.loaded_libraries = vec![
+            "/venv/nvidia/cu13/lib/libcupti.so.13".to_owned(),
+            "/venv/nvidia/cuda_cupti/lib/libcupti.so.12".to_owned(),
+        ];
+
+        let conflict = target_major_with_agent(&report, None).unwrap_err();
+        let details = conflict.details();
+        assert_eq!(details["library"], "libcupti");
+        assert_eq!(details["majors"], serde_json::json!([12, 13]));
+        assert_eq!(
+            details["paths"],
+            serde_json::json!([
+                "/venv/nvidia/cu13/lib/libcupti.so.13",
+                "/venv/nvidia/cuda_cupti/lib/libcupti.so.12"
+            ])
+        );
+        assert_eq!(conflict.hints().len(), 2);
+
+        let settled = target_major_with_agent(&report, Some(&agent13)).unwrap();
+        assert_eq!(settled.major, Some(13));
+        let by = settled.settled_by.unwrap();
+        assert_eq!((by.agent, by.majors), (agent13.clone(), vec![12, 13]));
+
+        assert!(matches!(
+            target_major_with_agent(&report, Some(&agent11)),
+            Err(CuptiCompatibilityError::AgentMajorNotMapped { major: 11, .. })
+        ));
+        assert!(matches!(
+            target_major_with_agent(&report, Some(&no_cupti)),
+            Err(CuptiCompatibilityError::InvalidAgent(_))
+        ));
+        assert!(matches!(
+            target_major_with_agent(&report, Some(&directory.join("missing.so"))),
+            Err(CuptiCompatibilityError::Io { .. })
+        ));
+
+        // The Agent the target already maps is the one measure reuses, so it
+        // decides over an explicit one; a deleted one does not.
+        let mapped = directory.join("libxprobe-cupti.so");
+        fs::copy(&agent12, &mapped).unwrap();
+        report
+            .loaded_libraries
+            .push(mapped.to_string_lossy().into_owned());
+        let reused = target_major_with_agent(&report, Some(&agent13)).unwrap();
+        assert_eq!(reused.major, Some(12));
+        *report.loaded_libraries.last_mut().unwrap() = format!("{} (deleted)", mapped.display());
+        assert_eq!(
+            target_major_with_agent(&report, Some(&agent13))
+                .unwrap()
+                .major,
+            Some(13)
+        );
+
+        // One mapped major needs no Agent and records nothing.
+        report.loaded_libraries = vec!["/usr/lib/libcupti.so.13".to_owned()];
+        let single = target_major_with_agent(&report, Some(&agent12)).unwrap();
+        assert_eq!((single.major, single.settled_by), (Some(13), None));
         fs::remove_dir_all(&directory).unwrap();
     }
 

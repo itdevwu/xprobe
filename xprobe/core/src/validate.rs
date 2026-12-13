@@ -168,7 +168,9 @@ struct Endpoint {
 /// Validate whether two selectors can be collected and correlated now.
 ///
 /// This function only reads process and binary metadata. It does not attach a
-/// probe, initialize CUPTI, or mutate the target.
+/// probe, initialize CUPTI, or mutate the target. `agent` is the Agent that
+/// measure would inject; when the target maps two CUDA majors, the libcupti
+/// it links picks one.
 ///
 /// # Errors
 ///
@@ -179,6 +181,7 @@ pub fn run(
     start_selector: &str,
     end_selector: &str,
     match_policy: &str,
+    agent: Option<&Path>,
 ) -> Result<ValidationResult, ValidateError> {
     inspect::verify_target(&report.target)?;
     let start = resolve_endpoint(report, start_selector, "start")?;
@@ -226,6 +229,7 @@ pub fn run(
     );
     check_cupti_compatibility(
         report,
+        agent,
         &requirements,
         needs_graph_trace,
         &mut issues,
@@ -301,6 +305,7 @@ fn recommend_policy(start: &Endpoint, end: &Endpoint) -> PolicyRecommendation {
 
 fn check_cupti_compatibility(
     report: &ProcessReport,
+    agent: Option<&Path>,
     requirements: &ValidationRequirements,
     needs_graph_trace: bool,
     issues: &mut Vec<ValidationIssue>,
@@ -309,9 +314,21 @@ fn check_cupti_compatibility(
     if !requirements.needs_cupti {
         return;
     }
-    match cupti_compat::target_major(report) {
-        Err(error) => issues.push(issue(error.code(), error.to_string())),
-        Ok(Some(major)) => {
+    match cupti_compat::target_major_with_agent(report, agent) {
+        Err(error) => issues.push(ValidationIssue {
+            code: error.code(),
+            message: error.to_string(),
+            details: error.details(),
+            hints: error.hints(),
+        }),
+        Ok(cupti_compat::TargetMajor { major: None, .. }) => {}
+        Ok(cupti_compat::TargetMajor {
+            major: Some(major),
+            settled_by,
+        }) => {
+            if let Some(settled) = settled_by {
+                warnings.push(settled_major_warning(major, &settled));
+            }
             if needs_graph_trace && major < 13 {
                 warnings.push(warning(
                     "GRAPH_RECORDS_AT_STOP_ONLY",
@@ -339,8 +356,39 @@ fn check_cupti_compatibility(
                 warnings.push(extra);
             }
         }
-        Ok(None) => {}
     }
+}
+
+/// The target maps two CUDA majors and the Agent's libcupti picked one.
+#[must_use]
+pub fn settled_major_warning(major: u32, settled: &cupti_compat::SettledMajor) -> Warning {
+    let mut warning = warning(
+        "CUDA_MAJOR_FROM_AGENT",
+        &format!(
+            "the target maps {} majors {:?}; xprobe traces CUDA {major}, the libcupti major that {} links",
+            settled.library,
+            settled.majors,
+            settled.agent.display()
+        ),
+    );
+    warning
+        .details
+        .insert("cuda_major".to_owned(), serde_json::Value::from(major));
+    warning.details.insert(
+        "agent_path".to_owned(),
+        serde_json::Value::from(settled.agent.display().to_string()),
+    );
+    warning.details.insert(
+        "paths".to_owned(),
+        serde_json::Value::from(
+            settled
+                .paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>(),
+        ),
+    );
+    warning
 }
 
 fn resolve_endpoint(
@@ -1289,7 +1337,12 @@ fn check_selector_breadth(endpoint: &Endpoint, name: &str, warnings: &mut Vec<Wa
 }
 
 fn issue(code: ErrorCode, message: String) -> ValidationIssue {
-    ValidationIssue { code, message }
+    ValidationIssue {
+        code,
+        message,
+        details: BTreeMap::new(),
+        hints: Vec::new(),
+    }
 }
 
 /// What an Agent loaded by an earlier measure leaves in the target.
@@ -1536,6 +1589,7 @@ mod tests {
             "cuda:runtime_api:cudaLaunchKernel:exit",
             "cuda:kernel_start:name~test.*",
             "exact",
+            None,
         )
         .unwrap();
         assert!(result.valid);
@@ -1583,6 +1637,7 @@ mod tests {
             "cuda:launch_api:exit",
             "cuda:kernel_start:name~test.*",
             "exact",
+            None,
         )
         .unwrap();
         assert!(result.valid, "{:?}", result.issues);
@@ -1606,7 +1661,7 @@ mod tests {
                 "cuda:kernel_start",
             ),
         ] {
-            let result = run(&report, from, to, "exact").unwrap();
+            let result = run(&report, from, to, "exact", None).unwrap();
             assert!(result.valid, "{from} -> {to}: {:?}", result.issues);
             assert_eq!(
                 result.policy_recommendation.reason,
@@ -1625,6 +1680,7 @@ mod tests {
             "cuda:driver_api:cuMemcpyHtoDAsync_v2:exit",
             "cuda:memcpy_start",
             "exact",
+            None,
         )
         .unwrap();
         assert!(driver.valid, "{:?}", driver.issues);
@@ -1635,8 +1691,14 @@ mod tests {
                 .any(|warning| warning.code == "DRIVER_API_CORRELATION")
         );
         // Two different activities never share an ID.
-        let copy_after_kernel =
-            run(&report, "cuda:kernel_end", "cuda:memcpy_start", "exact").unwrap();
+        let copy_after_kernel = run(
+            &report,
+            "cuda:kernel_end",
+            "cuda:memcpy_start",
+            "exact",
+            None,
+        )
+        .unwrap();
         assert!(!copy_after_kernel.valid);
     }
 
@@ -1654,6 +1716,7 @@ mod tests {
             "cuda:kernel_start:name~test.*",
             "cuda:kernel_end:name~test.*",
             "exact",
+            None,
         )
         .unwrap();
         assert!(result.valid);
@@ -1693,7 +1756,14 @@ mod tests {
             ]
             .map(str::to_owned),
         );
-        let result = run(&report, "cuda:kernel_start", "cuda:kernel_end", "exact").unwrap();
+        let result = run(
+            &report,
+            "cuda:kernel_start",
+            "cuda:kernel_end",
+            "exact",
+            None,
+        )
+        .unwrap();
         assert!(result.valid, "{:?}", result.issues);
         let extra = result
             .warnings
@@ -1724,15 +1794,45 @@ mod tests {
     }
 
     #[test]
+    fn two_cupti_majors_name_their_files_and_how_to_pick_one() {
+        let mut report = loaded_cuda_report(13);
+        report
+            .loaded_libraries
+            .push("/venv/nvidia/cuda_cupti/lib/libcupti.so.12".to_owned());
+        let result = run(
+            &report,
+            "cuda:kernel_start",
+            "cuda:kernel_end",
+            "exact",
+            None,
+        )
+        .unwrap();
+        let issue = &result.issues[0];
+        assert_eq!(
+            issue.code,
+            xprobe_protocol::ErrorCode::UnsupportedCudaVersion
+        );
+        assert_eq!(
+            issue.details["paths"],
+            serde_json::json!([
+                "/usr/local/cuda/lib64/libcupti.so.13",
+                "/venv/nvidia/cuda_cupti/lib/libcupti.so.12"
+            ])
+        );
+        assert!(issue.hints.iter().any(|hint| hint.contains("--agent")));
+    }
+
+    #[test]
     fn graph_endpoints_need_their_own_capture() {
         let report = loaded_cuda_report(13);
-        let graph = run(&report, "cuda:graph_start", "cuda:graph_end", "exact").unwrap();
+        let graph = run(&report, "cuda:graph_start", "cuda:graph_end", "exact", None).unwrap();
         assert!(graph.valid, "{:?}", graph.issues);
         let launch = run(
             &report,
             "cuda:runtime_api:cudaGraphLaunch:entry",
             "cuda:graph_end",
             "exact",
+            None,
         )
         .unwrap();
         assert!(launch.valid, "{:?}", launch.issues);
@@ -1742,6 +1842,7 @@ mod tests {
             "cuda:graph_start",
             "cuda:kernel_end",
             "first-after",
+            None,
         )
         .unwrap();
         assert!(!mixed.valid);
@@ -1753,6 +1854,7 @@ mod tests {
             "cuda:graph_end",
             "cuda:graph_start",
             "stream-order",
+            None,
         )
         .unwrap();
         assert!(!stream_order.valid);
@@ -1770,6 +1872,7 @@ mod tests {
                 "cuda:graph_start",
                 "cuda:graph_end",
                 "exact",
+                None,
             )
             .unwrap()
             .warnings
@@ -1783,6 +1886,7 @@ mod tests {
             "cuda:kernel_start",
             "cuda:kernel_end",
             "exact",
+            None,
         )
         .unwrap();
         assert!(
@@ -1852,6 +1956,7 @@ mod tests {
             "cuda:nvtx_range_start:domain=serving:name~^step$",
             "cuda:nvtx_range_end:domain=batch:name~^step$",
             "exact",
+            None,
         )
         .unwrap();
         assert!(
@@ -1865,6 +1970,7 @@ mod tests {
             "cuda:nvtx_range_start:domain=serving:name~^step$",
             "cuda:nvtx_range_end:domain=serving:name~^step$",
             "exact",
+            None,
         )
         .unwrap();
         assert!(matched.issues.is_empty(), "{:?}", matched.issues);
@@ -1878,6 +1984,7 @@ mod tests {
             "cuda:nvtx_range_start:name~^forward$",
             "cuda:nvtx_range_end:name~^forward$",
             "exact",
+            None,
         )
         .unwrap();
 
@@ -1975,6 +2082,7 @@ mod tests {
             "cuda:runtime_api:cudaLaunchKernel:entry",
             "cuda:kernel_start:name~test.*",
             "exact",
+            None,
         )
         .unwrap();
         assert!(result.valid);

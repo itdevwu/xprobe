@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
+    path::Path,
 };
 
 use xprobe_protocol::{
@@ -99,6 +100,7 @@ pub const fn policy_text(policy: MatchPolicy) -> &'static str {
 pub fn run(
     report: &ProcessReport,
     spec: &MeasurementGraphSpec,
+    agent: Option<&Path>,
 ) -> Result<MeasurementGraphValidationResult, GraphValidateError> {
     inspect::verify_target(&report.target)?;
     let mut issues = structural_issues(report, spec);
@@ -114,12 +116,10 @@ pub fn run(
         else {
             continue;
         };
-        let result =
-            validate::run(report, from, to, policy_text(edge.match_policy)).map_err(|source| {
-                GraphValidateError::Edge {
-                    edge: edge.name.clone(),
-                    source,
-                }
+        let result = validate::run(report, from, to, policy_text(edge.match_policy), agent)
+            .map_err(|source| GraphValidateError::Edge {
+                edge: edge.name.clone(),
+                source,
             })?;
         for (name, endpoint) in [(&edge.from, &result.start), (&edge.to, &result.end)] {
             if !endpoints.iter().any(|existing| &existing.name == name) {
@@ -134,6 +134,8 @@ pub fn run(
             name: Some(edge.name.clone()),
             code: issue.code,
             message: issue.message,
+            details: issue.details,
+            hints: issue.hints,
         }));
         warnings.extend(result.warnings);
         requirements = Some(match requirements {
@@ -192,6 +194,8 @@ fn graph_issue(message: String) -> GraphValidationIssue {
         name: None,
         code: ErrorCode::InvalidEventSelector,
         message,
+        details: BTreeMap::new(),
+        hints: Vec::new(),
     }
 }
 
@@ -206,6 +210,8 @@ fn structural_issues(
             name: None,
             code: ErrorCode::TargetReused,
             message: "graph target identity does not match the process".to_owned(),
+            details: BTreeMap::new(),
+            hints: Vec::new(),
         });
     }
     if spec.edges.is_empty() || spec.edges.len() > GRAPH_MAX_EDGES {
@@ -230,6 +236,8 @@ fn structural_issues(
             name: None,
             code: ErrorCode::SessionLimitExceeded,
             message: "timeout, duration, max_events, and samples must be positive".to_owned(),
+            details: BTreeMap::new(),
+            hints: Vec::new(),
         });
     }
     if spec.duration_ms.is_none() && spec.edges.iter().any(|edge| edge.samples.is_none()) {
@@ -239,6 +247,8 @@ fn structural_issues(
             code: ErrorCode::SessionLimitExceeded,
             message: "set duration_ms or samples on every edge so the capture is bounded"
                 .to_owned(),
+            details: BTreeMap::new(),
+            hints: Vec::new(),
         });
     }
     let mut names = BTreeSet::new();
@@ -250,6 +260,8 @@ fn structural_issues(
                 name: Some(edge.name.clone()),
                 code: ErrorCode::InvalidEventSelector,
                 message: "edge names must be non-empty and unique".to_owned(),
+                details: BTreeMap::new(),
+                hints: Vec::new(),
             });
         }
         for endpoint in [&edge.from, &edge.to] {
@@ -260,6 +272,8 @@ fn structural_issues(
                     name: Some(edge.name.clone()),
                     code: ErrorCode::InvalidEventSelector,
                     message: format!("edge references unknown endpoint {endpoint:?}"),
+                    details: BTreeMap::new(),
+                    hints: Vec::new(),
                 });
             }
         }
@@ -274,6 +288,8 @@ fn structural_issues(
             name: Some(name.clone()),
             code: ErrorCode::InvalidEventSelector,
             message: "endpoint is not used by any edge".to_owned(),
+            details: BTreeMap::new(),
+            hints: Vec::new(),
         });
     }
     issues
@@ -323,6 +339,8 @@ fn slot_issues(endpoints: &[&ValidatedEndpoint], stream_order: bool) -> Vec<Grap
         name: None,
         code: ErrorCode::SessionLimitExceeded,
         message,
+        details: BTreeMap::new(),
+        hints: Vec::new(),
     };
     let mut issues = Vec::new();
     let linux = endpoints
@@ -454,10 +472,14 @@ mod tests {
             for (edge, policy) in graph.edges.iter_mut().zip(policies) {
                 edge.match_policy = *policy;
             }
-            run(&report, &graph).unwrap().issues.iter().any(|issue| {
-                issue.scope == GraphIssueScope::Graph
-                    && issue.message == crate::validate::GRAPH_KERNEL_MIX
-            })
+            run(&report, &graph, None)
+                .unwrap()
+                .issues
+                .iter()
+                .any(|issue| {
+                    issue.scope == GraphIssueScope::Graph
+                        && issue.message == crate::validate::GRAPH_KERNEL_MIX
+                })
         };
         let graph = [("g0", "cuda:graph_start"), ("g1", "cuda:graph_end")];
         let exact = [MatchPolicy::Exact, MatchPolicy::Exact];
@@ -512,7 +534,7 @@ mod tests {
             ]
             .map(|(name, selector)| (name.to_owned(), selector.to_owned())),
         );
-        let result = run(&report, &graph).unwrap();
+        let result = run(&report, &graph, None).unwrap();
         assert!(!result.valid);
         assert!(result.issues.iter().any(|issue| {
             issue.scope == GraphIssueScope::Graph
