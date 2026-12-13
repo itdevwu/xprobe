@@ -1,5 +1,9 @@
 //! `validate --spec` and `measure --spec` for multi-edge measurement graphs.
 
+use super::evidence::{
+    EvidenceOutput, export_measurement_capture, finish_measurement_failure, protocol_export_format,
+};
+
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
@@ -17,17 +21,14 @@ use xprobe_protocol::{
 };
 
 use crate::{
-    EvidenceOutput, ExportFormatArg,
+    ExportFormatArg,
     coverage::CaptureRecord,
-    export_measurement_capture,
     failure::{CommandFailure, emit_command_failure, measurement_failure},
-    finish_measurement_failure,
     live::{
         LiveCapture, LiveCollection, LiveEvaluator, LiveMeasureRequest, LiveOutcome, LivePlan,
         apply_collection_summary, checked_live_capture, collect_live, configured_agent,
         validate_live_limits,
     },
-    protocol_export_format,
 };
 
 /// Parse a graph spec, failing with the spec path on malformed input.

@@ -5,6 +5,8 @@
 //! fire stays here, on the same span rules `measure` uses, so the hot path is
 //! unchanged and every trigger rule is deterministic Rust.
 
+use super::evidence::export_measurement_capture;
+
 use self::engine::{CutWindow, TriggerEngine};
 
 use std::fs::DirBuilder;
@@ -28,7 +30,7 @@ use crate::live::{
     match_policy_name, refresh_live_sources, single_edge_plan, start_live_collection,
     stop_cupti_agent,
 };
-use crate::{ExportFormatArg, export_measurement_capture, private_artifact_dir};
+use crate::{ExportFormatArg, private_artifact_dir};
 
 mod engine;
 
