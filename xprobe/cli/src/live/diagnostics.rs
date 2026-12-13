@@ -1,0 +1,251 @@
+//! Capture warnings and the clues attached to an unmatched capture.
+
+use std::collections::BTreeMap;
+
+use xprobe_collector::cupti;
+use xprobe_protocol::{ErrorCode, Event, Warning};
+
+use super::LiveCollection;
+use crate::failure::CommandFailure;
+
+/// CUPTI before 13.0.1 turns kernel tracing off at STOP only while no CUDA
+/// Graph launch is inside the driver; this capture could not, so the target
+/// keeps tracing kernels until the next capture turns it off.
+/// What the last CUPTI capture reports about itself: kernel tracing left on,
+/// and NVTX ranges it could not name.
+pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
+    let capture = collection.latest_cuda.as_ref();
+    collection
+        .agent_major_warning
+        .clone()
+        .into_iter()
+        .chain(kernel_activity_warning(collection))
+        .chain(
+            capture
+                .filter(|capture| capture.nvtx_routing == cupti::NvtxRouting::AttachedAfterStart)
+                .map(|_| Warning {
+                    code: "NVTX_ATTACHED_AFTER_START".to_owned(),
+                    message: "the Agent attached to the target's NVTX libraries at ARM because the target did not start with NVTX_INJECTION64_PATH: ranges opened before then are not paired, registered strings and domains created before then have no name (their ranges report the default domain), and NVTX v3 copies in libraries without a symbol table are not attached".to_owned(),
+                    details: BTreeMap::new(),
+                }),
+        )
+        .chain(capture.and_then(|capture| {
+            count_warning(
+                "CUPTI_RECORDS_BEFORE_ARM",
+                "records_before_arm",
+                capture.clock.records_before_arm,
+                "CUPTI activity records ended before ARM by CUPTI's clock and were left out",
+            )
+        }))
+        .chain(capture.and_then(|capture| {
+            count_warning(
+                "NVTX_RANGES_UNNAMED",
+                "unnamed_ranges",
+                capture.nvtx_unnamed_ranges,
+                "NVTX ranges had no name the Agent could read: a registered string registered before the Agent saw it (online attach, or before NVTX_INJECTION64_PATH took effect), a string registered after the Agent's string table filled, or a wide-character name; name selectors cannot match them",
+            )
+        }))
+        .chain(capture.and_then(|capture| {
+            count_warning(
+                "NVTX_DOMAIN_UNKNOWN",
+                "unknown_domain_ranges",
+                capture.nvtx_unknown_domain_ranges,
+                "NVTX ranges were not recorded because the Agent did not record their domain: more than 255 domain names, a name longer than 127 bytes, more than 4096 domain handles (a target that calls nvtxDomainCreateA for every range), or a registration dropped while another thread held the Agent's lock",
+            )
+        }))
+        .collect()
+}
+
+fn count_warning(code: &str, key: &str, count: u64, message: &str) -> Option<Warning> {
+    (count != 0).then(|| {
+        let mut details = BTreeMap::new();
+        details.insert(key.to_owned(), serde_json::Value::from(count));
+        Warning {
+            code: code.to_owned(),
+            message: format!("{count} {message}"),
+            details,
+        }
+    })
+}
+
+fn kernel_activity_warning(collection: &LiveCollection) -> Option<Warning> {
+    collection
+        .latest_cuda
+        .as_ref()
+        .is_some_and(|capture| {
+            capture.kernel_activity_after_stop == cupti::KernelActivityAfterStop::LeftOn
+        })
+        .then(|| Warning {
+            code: "CUPTI_KERNEL_ACTIVITY_LEFT_ON".to_owned(),
+            message: "CUPTI before 13.0.1 could not turn kernel tracing off safely after this capture; the target keeps tracing kernels, at about 0.3-0.9 us per kernel launch or CUDA Graph node, until the next capture turns it off. The target's stderr names the reason".to_owned(),
+            details: BTreeMap::new(),
+        })
+}
+
+pub(crate) fn injection_warning(collection: &LiveCollection) -> Warning {
+    let mut details = BTreeMap::new();
+    if let Some(major) = collection.agent_major {
+        details.insert("cuda_major".to_owned(), serde_json::Value::from(major));
+    }
+    if let Some(path) = collection.agent_path.as_deref() {
+        details.insert(
+            "agent_path".to_owned(),
+            serde_json::Value::from(path.display().to_string()),
+        );
+    }
+    if let Some(path) = collection.cupti_path.as_deref() {
+        details.insert(
+            "cupti_path".to_owned(),
+            serde_json::Value::from(path.display().to_string()),
+        );
+    }
+    Warning {
+        code: "CUPTI_AGENT_INJECTED".to_owned(),
+        message: "xprobe injected the CUPTI agent and left the shared object mapped".to_owned(),
+        details,
+    }
+}
+
+/// `KERNEL_SELECTOR_MAY_NOT_MATCH` warnings for a set of selectors, once each.
+pub(crate) fn kernel_selector_warning_set<'a>(
+    selectors: impl IntoIterator<Item = &'a str>,
+) -> Vec<Warning> {
+    let mut warnings: Vec<Warning> = Vec::new();
+    for selector in selectors {
+        for found in xprobe_core::validate::kernel_selector_warnings(selector) {
+            if !warnings
+                .iter()
+                .any(|existing| existing.message == found.message)
+            {
+                warnings.push(found);
+            }
+        }
+    }
+    warnings
+}
+
+/// When a kernel `name~` selector matched nothing, point at names that exist:
+/// hints for the kernels the events hold, or, live, the inventory that lists
+/// them. Hints use the failing selector's own boundary.
+pub(crate) fn kernel_selector_clues(
+    mut error: CommandFailure,
+    events: &[Event],
+    pid: Option<u32>,
+) -> CommandFailure {
+    let selector = |key: &str| {
+        error
+            .details
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let selectors = [selector("start_selector"), selector("end_selector")];
+    let Some(boundary) = selectors.iter().flatten().find_map(|selector| {
+        ["cuda:kernel_start:name~", "cuda:kernel_end:name~"]
+            .into_iter()
+            .find(|prefix| selector.starts_with(prefix))
+    }) else {
+        return error;
+    };
+    // Errors carry no warnings: say here why the selector may have missed.
+    for warning in kernel_selector_warning_set(selectors.iter().flatten().map(String::as_str)) {
+        error = error.with_hint(warning.message);
+    }
+    let mut counts = BTreeMap::<(&str, bool), u64>::new();
+    for event in events {
+        if !matches!(
+            event.event_type,
+            xprobe_protocol::EventType::GpuKernelStart | xprobe_protocol::EventType::GpuKernelEnd
+        ) {
+            continue;
+        }
+        if let Some(name) = event
+            .cuda
+            .as_ref()
+            .and_then(|cuda| cuda.kernel_name.as_deref())
+        {
+            let complete = event
+                .attributes
+                .get(xprobe_protocol::NAME_COMPLETE_ATTRIBUTE)
+                .and_then(serde_json::Value::as_bool)
+                != Some(false);
+            *counts.entry((name, complete)).or_default() += 1;
+        }
+    }
+    if counts.is_empty() {
+        return match pid {
+            Some(pid) => error.with_hint(format!(
+                "no kernel with a matching name ran; `xprobe measure --pid {pid} --from cuda:kernel_start --to cuda:kernel_end --match exact --aggregate --duration-ms 1000` lists the kernels with start_selector_hint"
+            )),
+            None => error.with_hint("the input holds no kernel with a matching name"),
+        };
+    }
+    let mut seen = counts.into_iter().collect::<Vec<_>>();
+    seen.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+    let hints = seen
+        .iter()
+        .take(5)
+        .map(|((name, complete), _)| {
+            serde_json::Value::from(format!(
+                "{boundary}^{}{}",
+                xprobe_core::gpu_aggregate::escape_selector_regex(name),
+                if *complete { "$" } else { "" }
+            ))
+        })
+        .collect::<Vec<_>>();
+    error = error.with_detail("kernel_selector_hints", serde_json::Value::Array(hints));
+    error.with_hint("kernel_selector_hints lists selectors for the kernels the events hold")
+}
+
+/// Name what the Agent left out when nothing matched. CUPTI's clock placing
+/// every record of the capture before ARM is a clock failure, not an empty
+/// capture.
+pub(super) fn explain_unmatched(
+    mut error: CommandFailure,
+    collection: &LiveCollection,
+) -> CommandFailure {
+    let Some(capture) = collection.latest_cuda.as_ref() else {
+        return error;
+    };
+    let clock = capture.clock;
+    if error.code == ErrorCode::ClockAlignmentFailed {
+        if clock.records_before_arm != 0 {
+            error = error.with_detail("records_before_arm", clock.records_before_arm);
+        }
+        return error;
+    }
+    if error.code != ErrorCode::NoMatchedSamples {
+        return error;
+    }
+    error = kernel_selector_clues(error, &capture.events, Some(collection.report.target.pid));
+    for (key, value) in [
+        ("records_before_arm", clock.records_before_arm),
+        ("records_after_stop", clock.records_after_stop),
+        ("nvtx_unnamed_ranges", capture.nvtx_unnamed_ranges),
+        (
+            "nvtx_unknown_domain_ranges",
+            capture.nvtx_unknown_domain_ranges,
+        ),
+    ] {
+        if value != 0 {
+            error = error.with_detail(key, value);
+        }
+    }
+    let cuda_events = error
+        .details
+        .get("cuda_events")
+        .and_then(serde_json::Value::as_u64);
+    if clock.records_before_arm != 0 && cuda_events == Some(0) {
+        error.code = ErrorCode::ClockAlignmentFailed;
+        error.message = format!(
+            "all {} CUPTI activity records fell before ARM by CUPTI's clock, and none inside the capture",
+            clock.records_before_arm
+        );
+        error = error.with_hint("retry, or capture a longer --duration-ms");
+    } else if clock.records_before_arm != 0 || clock.records_after_stop != 0 {
+        error = error.with_hint(
+            "the Agent left out activity outside the capture window by CUPTI's clock (records_before_arm, records_after_stop)",
+        );
+    }
+    error
+}
