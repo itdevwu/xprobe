@@ -32,12 +32,13 @@ __global__ void xprobe_occ_local(const float *in, float *out, int n)
     out[blockIdx.x * blockDim.x + threadIdx.x] = scratch[index] + scratch[(index * 7) & 255];
 }
 
-__global__ void xprobe_occ_shared(const float *in, float *out, int n)
+__global__ void xprobe_occ_shared(const float *in, float *out, int n, size_t shared_bytes)
 {
     extern __shared__ float tile[];
-    for (int i = threadIdx.x; i < 90 * 256; i += blockDim.x) tile[i] = in[i % n];
+    const int count = (int)(shared_bytes / sizeof(float));
+    for (int i = threadIdx.x; i < count; i += blockDim.x) tile[i] = in[i % n];
     __syncthreads();
-    out[blockIdx.x * blockDim.x + threadIdx.x] = tile[(threadIdx.x * 31) % (90 * 256)];
+    out[blockIdx.x * blockDim.x + threadIdx.x] = tile[(threadIdx.x * 31) % count];
 }
 
 template <typename Kernel>
@@ -47,8 +48,8 @@ static int report(const char *name, Kernel kernel, int block, size_t shared)
     cudaFuncAttributes attributes;
     CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, block, shared));
     CHECK(cudaFuncGetAttributes(&attributes, kernel));
-    std::printf("{\"name\":\"%s\",\"blocks_per_sm\":%d,\"registers\":%d,\"local\":%zu,\"static_shared\":%zu}\n",
-                name, blocks, attributes.numRegs, attributes.localSizeBytes, attributes.sharedSizeBytes);
+    std::printf("{\"name\":\"%s\",\"blocks_per_sm\":%d,\"registers\":%d,\"local\":%zu,\"static_shared\":%zu,\"dynamic_shared\":%zu}\n",
+                name, blocks, attributes.numRegs, attributes.localSizeBytes, attributes.sharedSizeBytes, shared);
     return 0;
 }
 
@@ -59,12 +60,16 @@ int main()
     CHECK(cudaMalloc(&in, n * sizeof(float)));
     CHECK(cudaMalloc(&out, 64 * 1024 * sizeof(float)));
     CHECK(cudaMemset(in, 0, n * sizeof(float)));
-    const size_t shared = 90 * 1024;
+    // As much dynamic shared memory as one block may opt in to (90 KiB on
+    // 8.6, 64 KiB on 7.5), so one block fills the SM.
+    int optin = 0;
+    CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
+    const size_t shared = (size_t)optin < 90 * 1024 ? (size_t)optin : 90 * 1024;
     CHECK(cudaFuncSetAttribute(xprobe_occ_shared, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared));
     for (int round = 0; round < 3; ++round) {
         xprobe_occ_registers<<<64, 256>>>(in, out, n);
         xprobe_occ_local<<<64, 128>>>(in, out, n);
-        xprobe_occ_shared<<<64, 128, shared>>>(in, out, n);
+        xprobe_occ_shared<<<64, 128, shared>>>(in, out, n, shared);
     }
     CHECK(cudaDeviceSynchronize());
     if (report("xprobe_occ_registers", xprobe_occ_registers, 256, 0) ||

@@ -528,6 +528,8 @@ static int enable_api_callbacks(CUpti_CallbackDomain domain, uint32_t callback_c
  * first write. No device table is sent while the driver cannot. */
 static _Atomic int device_warning_emitted;
 
+static _Atomic int device_limits_warning_emitted;
+
 static void device_warning(const char *message)
 {
     if (atomic_exchange_explicit(&device_warning_emitted, 1, memory_order_relaxed) == 0) {
@@ -536,38 +538,48 @@ static void device_warning(const char *message)
 }
 
 /* The limits a theoretical occupancy needs. Returns 0, leaving the entry's
- * limits unset, when any attribute is unavailable. */
+ * limits unset, when any attribute is unavailable, and says which once. */
 static int read_device_limits(CUresult (*get_attribute)(int *, CUdevice_attribute, CUdevice),
                               CUdevice device, struct xprobe_cupti_device_entry *entry)
 {
+#define XPROBE_LIMIT(attribute, field) {attribute, #attribute, &entry->field}
     const struct {
         CUdevice_attribute attribute;
+        const char *name;
         uint32_t *value;
     } limits[] = {
-        {CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, &entry->compute_capability_major},
-        {CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, &entry->compute_capability_minor},
-        {CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, &entry->multiprocessor_count},
-        {CU_DEVICE_ATTRIBUTE_WARP_SIZE, &entry->warp_size},
-        {CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR,
-         &entry->max_threads_per_multiprocessor},
-        {CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR,
-         &entry->max_blocks_per_multiprocessor},
-        {CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR,
-         &entry->max_registers_per_multiprocessor},
-        {CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK, &entry->max_registers_per_block},
-        {CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
-         &entry->max_shared_memory_per_multiprocessor},
-        {CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-         &entry->max_shared_memory_per_block_optin},
-        {CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK,
-         &entry->reserved_shared_memory_per_block},
+        XPROBE_LIMIT(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, compute_capability_major),
+        XPROBE_LIMIT(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, compute_capability_minor),
+        XPROBE_LIMIT(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, multiprocessor_count),
+        XPROBE_LIMIT(CU_DEVICE_ATTRIBUTE_WARP_SIZE, warp_size),
+        XPROBE_LIMIT(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR,
+                     max_threads_per_multiprocessor),
+        XPROBE_LIMIT(CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR,
+                     max_blocks_per_multiprocessor),
+        XPROBE_LIMIT(CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR,
+                     max_registers_per_multiprocessor),
+        XPROBE_LIMIT(CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK, max_registers_per_block),
+        XPROBE_LIMIT(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+                     max_shared_memory_per_multiprocessor),
+        XPROBE_LIMIT(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+                     max_shared_memory_per_block_optin),
+        XPROBE_LIMIT(CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK,
+                     reserved_shared_memory_per_block),
     };
+#undef XPROBE_LIMIT
 
     for (size_t index = 0U; index < sizeof(limits) / sizeof(limits[0]); ++index) {
         int value = 0;
+        CUresult result = get_attribute(&value, limits[index].attribute, device);
 
-        if (get_attribute(&value, limits[index].attribute, device) != CUDA_SUCCESS ||
-            value < 0) {
+        if (result != CUDA_SUCCESS || value < 0) {
+            if (atomic_exchange_explicit(&device_limits_warning_emitted, 1,
+                                         memory_order_relaxed) == 0) {
+                fprintf(stderr,
+                        "xprobe CUPTI: cuDeviceGetAttribute(%s) on device %d returned "
+                        "%d (value %d); its occupancy limits are unavailable\n",
+                        limits[index].name, (int)entry->ordinal, (int)result, value);
+            }
             return 0;
         }
         *limits[index].value = (uint32_t)value;

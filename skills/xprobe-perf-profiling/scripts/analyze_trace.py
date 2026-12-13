@@ -425,17 +425,18 @@ def theoretical_occupancy(
         return None, f"no allocation units for compute capability {major}.{minor}"
     warp = limits["warp_size"]
     threads = dimension_product(block)
+    if not threads or not warp or not limits["max_threads_per_multiprocessor"]:
+        return None, "zero threads per block, warp size, or threads per SM"
     warps_per_block = -(-threads // warp)
     max_warps = limits["max_threads_per_multiprocessor"] // warp
-    unlimited = limits["max_blocks_per_multiprocessor"]
     by_warps = max_warps // warps_per_block
+    # A resource the launch does not use limits nothing (None).
     registers = resources["registers_per_thread"]
+    by_registers = None
     if registers:
         per_warp = round_up(registers * warp, units["registers"])
         per_partition = limits["max_registers_per_multiprocessor"] // REGISTER_SUBPARTITIONS
         by_registers = (per_partition // per_warp) * REGISTER_SUBPARTITIONS // warps_per_block
-    else:
-        by_registers = unlimited
     shared_per_block = round_up(
         resources["static_shared_memory_bytes"]
         + resources["dynamic_shared_memory_bytes"]
@@ -444,14 +445,14 @@ def theoretical_occupancy(
     )
     executed = resources.get("shared_memory_executed_bytes")
     shared_per_sm = executed or limits["max_shared_memory_per_multiprocessor"]
-    by_shared = shared_per_sm // shared_per_block if shared_per_block else unlimited
+    by_shared = shared_per_sm // shared_per_block if shared_per_block else None
     block_limits = {
         "warps": by_warps,
-        "blocks": unlimited,
+        "blocks": limits["max_blocks_per_multiprocessor"],
         "registers": by_registers,
         "shared_memory": by_shared,
     }
-    blocks = min(block_limits.values())
+    blocks = min(value for value in block_limits.values() if value is not None)
     return {
         "compute_capability": f"{major}.{minor}",
         "blocks_per_sm": blocks,
@@ -460,6 +461,8 @@ def theoretical_occupancy(
         "max_warps_per_sm": max_warps,
         "occupancy": round(blocks * warps_per_block / max_warps, 6) if max_warps else None,
         "limited_by": sorted(name for name, value in block_limits.items() if value == blocks),
+        # From compute capability 9.0, blocks using many named barriers can
+        # be limited further; CUPTI does not report the barrier count.
         "block_limits": block_limits,
         "shared_memory_per_block_bytes": shared_per_block,
         "shared_memory_per_sm_bytes": shared_per_sm,
@@ -1291,8 +1294,13 @@ def device_uuids(manifest: dict | None) -> dict:
 
 
 def manifest_sm_count(manifest: dict | None) -> int | None:
-    """The SM count every device in the manifest shares, if they report one."""
-    counts = {limits["multiprocessor_count"] for limits in device_limits(manifest).values()}
+    """The SM count every device in the manifest reports, when they all
+    report limits and share one; otherwise None, so no launch is compared
+    against another GPU's count."""
+    devices = (manifest or {}).get("cuda_devices", [])
+    if not devices or any(not device.get("limits") for device in devices):
+        return None
+    counts = {device["limits"]["multiprocessor_count"] for device in devices}
     return counts.pop() if len(counts) == 1 else None
 
 
@@ -1830,11 +1838,13 @@ def diff_traces(
                 base["kernels"]["short_kernels"]["time_share"],
                 candidate["kernels"]["short_kernels"]["time_share"],
             ),
+            # Each trace's share is against its own SM count, from
+            # --sm-count or its manifest.
             "under_sm_grid_time_share": metric_delta(
                 base["kernels"]["under_sm_grid"]["time_share"],
                 candidate["kernels"]["under_sm_grid"]["time_share"],
             )
-            if sm_count is not None
+            if base["kernels"]["under_sm_grid"] and candidate["kernels"]["under_sm_grid"]
             else None,
             "memcpy_total_ns": metric_delta(
                 base["memcpy"]["duration"]["total_ns"],

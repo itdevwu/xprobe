@@ -542,14 +542,15 @@ fn rejects_unknown_feature_flags() {
 /// A kernel record with resources packed as the Agent writes them.
 fn kernel_with_resources(kind: u32, timestamp: u64, flags: u32) -> [u8; RECORD_SIZE] {
     let mut kernel = record(kind, timestamp, 5, "gemm");
-    // 100 KiB carveout, 2048 B static, 70000 B dynamic, 168 registers,
-    // 96 B local memory per thread.
-    let (executed_kib, static_shared, dynamic_shared, registers) =
-        (100_u32, 2048_u32, 70_000_u32, 168_u32);
-    let domain = flags | (executed_kib << 8) | (static_shared << 16);
+    // 328 KiB carveout (low byte in callback_domain, high byte above the
+    // local memory), 2048 B static, 70000 B dynamic, 168 registers, 96 B
+    // local memory per thread.
+    let (executed_kib, static_shared, dynamic_shared, registers, local) =
+        (328_u32, 2048_u32, 70_000_u32, 168_u32, 96_u32);
+    let domain = flags | ((executed_kib & 0xFF) << 8) | (static_shared << 16);
     kernel[36..40].copy_from_slice(&domain.to_le_bytes());
     kernel[40..44].copy_from_slice(&(dynamic_shared | (registers << 24)).to_le_bytes());
-    kernel[68..72].copy_from_slice(&96_u32.to_le_bytes());
+    kernel[68..72].copy_from_slice(&(local | ((executed_kib >> 8) << 24)).to_le_bytes());
     kernel
 }
 
@@ -560,7 +561,7 @@ fn decodes_kernel_resources_from_unused_record_fields() {
         static_shared_memory_bytes: 2048,
         dynamic_shared_memory_bytes: 70_000,
         local_memory_per_thread_bytes: 96,
-        shared_memory_executed_bytes: Some(100 * 1024),
+        shared_memory_executed_bytes: Some(328 * 1024),
     };
     let mut bytes = normalized_capture(&[
         kernel_with_resources(3, 0, super::START_UNKNOWN | super::RECORD_KERNEL_RESOURCES),

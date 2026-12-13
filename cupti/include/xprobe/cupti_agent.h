@@ -191,13 +191,15 @@ enum { XPROBE_CUPTI_RECORD_START_UNKNOWN = 1 };
 /* With XPROBE_CUPTI_FEATURE_KERNEL_RESOURCES, a kernel start or end record
  * whose callback_domain has this bit carries the kernel's resources in fields
  * kernel records do not otherwise use:
- *   callback_domain bits 8-15:  shared memory carveout executed, in KiB
- *                               (0: not reported)
+ *   callback_domain bits 8-15:  low byte of the shared memory carveout
+ *                               executed, in KiB (0 overall: not reported)
  *   callback_domain bits 16-31: static shared memory per block, bytes
  *   callback_id bits 0-23:      dynamic shared memory per block, bytes
  *   callback_id bits 24-31:     registers per thread
- *   runtime_correlation_id bits 0-23: local memory per thread, bytes
- * A kernel whose values do not fit has no bit and no resources. */
+ *   runtime_correlation_id bits 0-23:  local memory per thread, bytes
+ *   runtime_correlation_id bits 24-31: high byte of the carveout in KiB
+ * A kernel whose registers, shared memory, or local memory do not fit has
+ * no bit and no resources; a carveout that does not fit is not reported. */
 enum { XPROBE_CUPTI_RECORD_KERNEL_RESOURCES = 2 };
 
 /* With XPROBE_CUPTI_FEATURE_DEVICE_TABLE, the header is followed by this
