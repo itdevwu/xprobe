@@ -33,5 +33,18 @@ nvcc \
 
 XPROBE_CUPTI_OUTPUT="$1" CUDA_INJECTION64_PATH="${agent}" "${fixture}"
 chmod 0644 "$1"
+
+# Kernels limited by registers, warps, and shared memory, with what the CUDA
+# occupancy API reports for each.
+occupancy_fixture="${build_dir}/xprobe-occupancy"
+occupancy="$(dirname "$1")/occupancy.bin"
+nvcc \
+  -std=c++17 -O2 \
+  -gencode="arch=compute_${compute_arch},code=sm_${compute_arch}" \
+  /workspace/cupti/tests/occupancy_fixture.cu \
+  -o "${occupancy_fixture}"
+XPROBE_CUPTI_OUTPUT="${occupancy}" CUDA_INJECTION64_PATH="${agent}" "${occupancy_fixture}" \
+  >"$(dirname "$1")/occupancy-truth.jsonl"
+chmod 0644 "${occupancy}" "$(dirname "$1")/occupancy-truth.jsonl"
 nvidia-smi --query-gpu=uuid --format=csv,noheader >"$(dirname "$1")/gpu-uuids.txt"
 chmod 0644 "$(dirname "$1")/gpu-uuids.txt"

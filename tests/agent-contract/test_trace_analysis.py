@@ -150,6 +150,7 @@ def main() -> None:
     check_rank_comparison(script)
     check_capture_edges(script)
     check_running_marker(script)
+    check_theoretical_occupancy(script)
     check_graph_replays(script)
     check_busy_metrics_and_cross_stream_gaps(script)
     check_nvtx_summary(script)
@@ -207,6 +208,84 @@ def write_with_manifest(path: pathlib.Path, events: list[dict], manifest: dict) 
         },
     }
     path.with_name(path.name + ".manifest.json").write_text(json.dumps(manifest))
+
+
+def check_theoretical_occupancy(script: pathlib.Path) -> None:
+    """Occupancy comes from kernel_resources and the manifest's device
+    limits; a kernel without resources is counted as unavailable."""
+    limits = {
+        "compute_capability_major": 8,
+        "compute_capability_minor": 6,
+        "multiprocessor_count": 30,
+        "warp_size": 32,
+        "max_threads_per_multiprocessor": 1536,
+        "max_blocks_per_multiprocessor": 16,
+        "max_registers_per_multiprocessor": 65536,
+        "max_registers_per_block": 65536,
+        "max_shared_memory_per_multiprocessor": 102400,
+        "max_shared_memory_per_block_optin": 101376,
+        "reserved_shared_memory_per_block": 1024,
+    }
+
+    def kernel(sequence, start, end, name, resources):
+        events = pair(
+            sequence, "kernel", start, end, stream_id=7, correlation_id=sequence,
+            kernel_name=name, grid=(64, 1, 1), block=(128, 1, 1),
+        )
+        if resources is not None:
+            for item in events:
+                item["cuda"]["kernel_resources"] = resources
+        return events
+
+    def resources(registers, dynamic, local=0, executed=None):
+        value = {
+            "registers_per_thread": registers,
+            "static_shared_memory_bytes": 0,
+            "dynamic_shared_memory_bytes": dynamic,
+            "local_memory_per_thread_bytes": local,
+        }
+        if executed is not None:
+            value["shared_memory_executed_bytes"] = executed
+        return value
+
+    events = [
+        *kernel(1, 0, 300, "register_bound", resources(255, 0, local=64)),
+        *kernel(3, 300, 400, "shared_bound", resources(40, 90 * 1024, executed=100 * 1024)),
+        *kernel(5, 400, 500, "unknown", None),
+    ]
+    manifest = {
+        "target": {"pid": 1234, "process_start_time": 1},
+        "window": {"start_ns": 0, "end_ns": 500},
+        "all_gpu_activity": True,
+        "dropped_records": 0,
+        "unknown_records": 0,
+        "record_limit_reached": None,
+        "capture_failed": False,
+        "cuda_devices": [{"device_id": 0, "uuid": "GPU-1", "limits": limits}],
+    }
+    with tempfile.TemporaryDirectory(prefix="xprobe-trace-occupancy-") as directory:
+        path = pathlib.Path(directory) / "occupancy.jsonl"
+        write_with_manifest(path, events, manifest)
+        report = json.loads(
+            subprocess.run([script, path], check=True, capture_output=True, text=True).stdout
+        )
+    kernels = report["kernels"]
+    by_name = {item["name"]: item["launch_variants"][0] for item in kernels["by_name"]}
+    register_bound = by_name["register_bound"]["theoretical_occupancy"]
+    assert (register_bound["blocks_per_sm"], register_bound["occupancy"]) == (2, 0.166667)
+    assert register_bound["limited_by"] == ["registers"], register_bound
+    shared_bound = by_name["shared_bound"]["theoretical_occupancy"]
+    assert (shared_bound["blocks_per_sm"], shared_bound["limited_by"]) == (1, ["shared_memory"])
+    assert shared_bound["shared_memory_per_sm_source"] == "executed"
+    assert by_name["unknown"]["theoretical_occupancy"] is None
+    assert by_name["unknown"]["occupancy_unavailable"] == "no kernel_resources on the kernel events"
+    summary = kernels["theoretical_occupancy"]
+    assert summary["estimated_count"] == 2 and summary["estimated_time_share"] == 0.8, summary
+    assert summary["time_share_by_limiter"] == {"registers": 0.75, "shared_memory": 0.25}, summary
+    assert summary["local_memory"] == {"count": 1, "total_ns": 300, "time_share": 0.6}, summary
+    # The manifest's SM count stands in for --sm-count.
+    assert kernels["under_sm_grid"]["sm_count"] == 30
+    assert kernels["under_sm_grid"]["sm_count_source"] == "manifest"
 
 
 def check_running_marker(script: pathlib.Path) -> None:

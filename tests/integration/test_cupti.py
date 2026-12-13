@@ -72,17 +72,17 @@ def read_capture(path: pathlib.Path) -> tuple[dict[str, int], list[dict[str, int
     assert header["abi_version"] == 4
     assert header["header_size"] == HEADER.size
     assert header["record_size"] == RECORD.size
-    # Transfer records (2), memory kinds (16), the device table (128), and
-    # the clock table (4096) are always present; host-monotonic time (1) and
-    # peer copies (32) depend on the capture.
-    assert header["feature_flags"] & ~(1 | 32) == 2 | 16 | 128 | 4096, header
+    # Transfer records (2), memory kinds (16), the device table (128), the
+    # clock table (4096), and kernel resources (8192) are always present;
+    # host-monotonic time (1) and peer copies (32) depend on the capture.
+    assert header["feature_flags"] & ~(1 | 32) == 2 | 16 | 128 | 4096 | 8192, header
     count, entry_size = struct.unpack_from("<2I", data, HEADER.size)
-    assert entry_size == 48 and 0 < count <= 64, (count, entry_size)
-    header["device_uuids"] = [
-        data[HEADER.size + 8 + index * 48 + 8 : HEADER.size + 8 + index * 48 + 24].hex()
-        for index in range(count)
-    ]
-    start = HEADER.size + 8 + count * 48
+    assert entry_size == 96 and 0 < count <= 64, (count, entry_size)
+    entries = [HEADER.size + 8 + index * entry_size for index in range(count)]
+    header["device_uuids"] = [data[entry + 8 : entry + 24].hex() for entry in entries]
+    # Every device reports its limits (flag 2).
+    assert all(struct.unpack_from("<I", data, entry + 4)[0] & 2 for entry in entries)
+    start = HEADER.size + 8 + count * entry_size
     # The clock table: records left out before ARM and after STOP.
     before_arm, after_stop = struct.unpack_from("<QQ", data, start)
     header["records_before_arm"] = before_arm
@@ -132,6 +132,55 @@ def measure(
         raise SystemExit(completed.returncode)
     assert completed.stderr == ""
     return json.loads(completed.stdout)
+
+
+def check_occupancy(workspace: pathlib.Path, xprobe: pathlib.Path, output_dir: str) -> None:
+    """Each kernel's resources and the device limits give the blocks per SM
+    that the CUDA occupancy API reports for the same launch."""
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(workspace / "skills/xprobe-perf-profiling/scripts"))
+    import analyze_trace
+
+    capture = pathlib.Path(output_dir) / "occupancy.bin"
+    truth = {
+        item["name"]: item
+        for item in map(json.loads, (pathlib.Path(output_dir) / "occupancy-truth.jsonl").read_text().splitlines())
+    }
+    measured = subprocess.run(
+        [
+            xprobe, "measure", "--input", capture,
+            "--from", "cuda:kernel_start:name~^_Z.*xprobe_occ_",
+            "--to", "cuda:kernel_end:name~^_Z.*xprobe_occ_",
+            "--match", "exact", "--json", "--non-interactive", "--no-color",
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    limits = json.loads(measured.stdout)["collection"]["cuda_devices"][0]["limits"]
+    decoded = subprocess.run(
+        [
+            xprobe, "dev", "cupti", "--input", capture, "--session-id", "xp_occupancy",
+            "--json", "--non-interactive", "--no-color",
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    checked = set()
+    for event in map(json.loads, decoded.stdout.splitlines()):
+        cuda = event.get("cuda") or {}
+        if event["event_type"] != "gpu_kernel_start" or "xprobe_occ_" not in (cuda.get("kernel_name") or ""):
+            continue
+        name = next(name for name in truth if name in cuda["kernel_name"])
+        resources = cuda["kernel_resources"]
+        # CUPTI reports the allocated register count, which the compiled
+        # count rounds up to.
+        assert resources["registers_per_thread"] >= truth[name]["registers"], (name, resources)
+        expected_dynamic = 90 * 1024 if name == "xprobe_occ_shared" else 0
+        assert resources["dynamic_shared_memory_bytes"] == expected_dynamic, (name, resources)
+        block = (cuda["block"]["x"], cuda["block"]["y"], cuda["block"]["z"])
+        estimate, reason = analyze_trace.theoretical_occupancy(block, resources, limits)
+        assert reason is None, reason
+        assert estimate["blocks_per_sm"] == truth[name]["blocks_per_sm"], (name, estimate, truth[name])
+        checked.add(name)
+    assert checked == set(truth), (checked, truth)
 
 
 def main() -> None:
@@ -186,6 +235,7 @@ def main() -> None:
             sys.stderr.write(completed.stderr)
             raise SystemExit(completed.returncode)
         header, records = read_capture(capture)
+        check_occupancy(workspace, xprobe, output_dir)
         decoded = subprocess.run(
             [
                 xprobe,
@@ -244,6 +294,14 @@ def main() -> None:
         assert [device["device_id"] for device in devices] == list(range(len(visible)))
         assert all(device["uuid"].replace("GPU-", "").replace("-", "") in header["device_uuids"]
                    for device in devices)
+        # The limits a theoretical occupancy needs come with each device.
+        assert all(
+            device["limits"]["compute_capability_major"] >= 7
+            and device["limits"]["multiprocessor_count"] > 0
+            and device["limits"]["warp_size"] == 32
+            and device["limits"]["max_registers_per_multiprocessor"] > 0
+            for device in devices
+        ), devices
         cross_domain = subprocess.run(
             [
                 xprobe,
@@ -378,6 +436,17 @@ def main() -> None:
         for record in records
         if record["kind"] in {3, 4}
     )
+    # Each kernel record carries its resources (bit 2): registers in the top
+    # byte of callback_id, and no shared or local memory for this kernel.
+    assert all(
+        record["callback_domain"] & 2
+        and record["callback_id"] >> 24 > 0
+        and record["callback_id"] & 0xFFFFFF == 0
+        and record["callback_domain"] >> 16 == 0
+        and record["runtime_correlation_id"] == 0
+        for record in records
+        if record["kind"] in {3, 4}
+    ), [record for record in records if record["kind"] in {3, 4}]
     transfer_records = [
         record for record in records if record["kind"] in {5, 6, 7, 8}
     ]
@@ -456,6 +525,19 @@ def main() -> None:
         for event in events
         if event["event_type"] in {"gpu_kernel_start", "gpu_kernel_end"}
     )
+    kernel_resources = [
+        event["cuda"].get("kernel_resources")
+        for event in events
+        if event["event_type"] in {"gpu_kernel_start", "gpu_kernel_end"}
+    ]
+    assert kernel_resources and all(
+        resources is not None
+        and resources["registers_per_thread"] > 0
+        and resources["static_shared_memory_bytes"] == 0
+        and resources["dynamic_shared_memory_bytes"] == 0
+        and resources["local_memory_per_thread_bytes"] == 0
+        for resources in kernel_resources
+    ), kernel_resources
     transfer_events = [
         event
         for event in events
