@@ -52,6 +52,7 @@ fn kernel(start: u64, end: u64, sequence: u64) -> Vec<Event> {
             block: None,
             bytes: None,
             memcpy_kind: None,
+            kernel_resources: None,
         }),
         nvtx: None,
         attributes: BTreeMap::new(),

@@ -283,6 +283,17 @@
             "null"
           ]
         },
+        "limits": {
+          "description": "The device attributes a theoretical occupancy needs, from\n`cuDeviceGetAttribute`; absent when the driver did not report them.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CudaDeviceLimits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "uuid": {
           "description": "`GPU-…`, or `MIG-…` for a MIG instance, as `nvidia-smi -L` prints.",
           "type": "string"
@@ -292,6 +303,84 @@
       "required": [
         "device_id",
         "uuid"
+      ]
+    },
+    "CudaDeviceLimits": {
+      "description": "Per-device limits from `cuDeviceGetAttribute`. Under MIG they describe\nthe instance.",
+      "type": "object",
+      "properties": {
+        "compute_capability_major": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "compute_capability_minor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_blocks_per_multiprocessor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_registers_per_block": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_registers_per_multiprocessor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_shared_memory_per_block_optin": {
+          "description": "Bytes a block can use after opting in.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_shared_memory_per_multiprocessor": {
+          "description": "Bytes.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_threads_per_multiprocessor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "multiprocessor_count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "reserved_shared_memory_per_block": {
+          "description": "Bytes the driver reserves for each block.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "warp_size": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "compute_capability_major",
+        "compute_capability_minor",
+        "multiprocessor_count",
+        "warp_size",
+        "max_threads_per_multiprocessor",
+        "max_blocks_per_multiprocessor",
+        "max_registers_per_multiprocessor",
+        "max_registers_per_block",
+        "max_shared_memory_per_multiprocessor",
+        "max_shared_memory_per_block_optin",
+        "reserved_shared_memory_per_block"
       ]
     },
     "MemcpyKind": {

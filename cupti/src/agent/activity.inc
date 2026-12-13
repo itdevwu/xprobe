@@ -33,10 +33,46 @@ static void mark_running_start(struct xprobe_cupti_record *record, int running)
     }
 }
 
+/* A kernel's resources as CUPTI reports them. */
+struct xprobe_kernel_resources {
+    uint16_t registers_per_thread;
+    int32_t static_shared;
+    int32_t dynamic_shared;
+    uint32_t local_per_thread;
+    uint32_t shared_executed;
+};
+
+/* Pack resources into fields kernel records leave unused; see
+ * XPROBE_CUPTI_RECORD_KERNEL_RESOURCES. Values that do not fit are left out
+ * rather than truncated. */
+static void pack_kernel_resources(struct xprobe_cupti_record *record,
+                                  const struct xprobe_kernel_resources *resources)
+{
+    uint32_t executed_kib = 0U;
+
+    if (resources->registers_per_thread > 0xFFU || resources->static_shared < 0 ||
+        resources->static_shared > 0xFFFF || resources->dynamic_shared < 0 ||
+        resources->dynamic_shared > 0xFFFFFF ||
+        resources->local_per_thread > 0xFFFFFFU) {
+        return;
+    }
+    if (resources->shared_executed % 1024U == 0U &&
+        resources->shared_executed / 1024U <= 0xFFU) {
+        executed_kib = resources->shared_executed / 1024U;
+    }
+    record->callback_domain |= (uint32_t)XPROBE_CUPTI_RECORD_KERNEL_RESOURCES |
+                               (executed_kib << 8) |
+                               ((uint32_t)resources->static_shared << 16);
+    record->callback_id = (uint32_t)resources->dynamic_shared |
+                          ((uint32_t)resources->registers_per_thread << 24);
+    record->runtime_correlation_id = resources->local_per_thread;
+}
+
 static void enqueue_kernel_record(uint32_t device_id, uint32_t context_id,
                                   uint32_t stream_id, uint32_t correlation_id,
                                   int32_t grid_x, int32_t grid_y, int32_t grid_z,
                                   int32_t block_x, int32_t block_y, int32_t block_z,
+                                  const struct xprobe_kernel_resources *resources,
                                   const char *name, uint32_t kind,
                                   uint64_t timestamp_ns, int running)
 {
@@ -54,6 +90,7 @@ static void enqueue_kernel_record(uint32_t device_id, uint32_t context_id,
     record.block_x = (uint32_t)block_x;
     record.block_y = (uint32_t)block_y;
     record.block_z = (uint32_t)block_z;
+    pack_kernel_resources(&record, resources);
     copy_name(record.name, name);
     enqueue_record(&record);
 }
@@ -177,12 +214,17 @@ static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
                 normalize_activity_timestamp((kernel)->end), 0U);                   \
             return;                                                                \
         }                                                                          \
+        struct xprobe_kernel_resources xprobe_resources = {                       \
+            (kernel)->registersPerThread, (kernel)->staticSharedMemory,            \
+            (kernel)->dynamicSharedMemory, (kernel)->localMemoryPerThread,         \
+            (kernel)->sharedMemoryExecuted};                                       \
         enqueue_kernel_record(                                                     \
             (kernel)->deviceId, (kernel)->contextId, (kernel)->streamId,           \
             (kernel)->correlationId, (kernel)->gridX, (kernel)->gridY,             \
             (kernel)->gridZ, (kernel)->blockX, (kernel)->blockY,                   \
-            (kernel)->blockZ, (kernel)->name, XPROBE_CUPTI_GPU_KERNEL_START,       \
-            (kernel)->start, xprobe_in_capture == XPROBE_ACTIVITY_RUNNING);        \
+            (kernel)->blockZ, &xprobe_resources, (kernel)->name,                   \
+            XPROBE_CUPTI_GPU_KERNEL_START, (kernel)->start,                        \
+            xprobe_in_capture == XPROBE_ACTIVITY_RUNNING);                         \
         if (xprobe_in_capture == XPROBE_ACTIVITY_RUNNING) {                         \
             return;                                                                \
         }                                                                          \
@@ -190,8 +232,8 @@ static int activity_in_capture(uint64_t start_ns, uint64_t end_ns)
             (kernel)->deviceId, (kernel)->contextId, (kernel)->streamId,           \
             (kernel)->correlationId, (kernel)->gridX, (kernel)->gridY,             \
             (kernel)->gridZ, (kernel)->blockX, (kernel)->blockY,                   \
-            (kernel)->blockZ, (kernel)->name, XPROBE_CUPTI_GPU_KERNEL_END,         \
-            (kernel)->end, 0);                                                      \
+            (kernel)->blockZ, &xprobe_resources, (kernel)->name,                   \
+            XPROBE_CUPTI_GPU_KERNEL_END, (kernel)->end, 0);                        \
     } while (0)
 
 static void enqueue_kernel_activity(const CUpti_Activity *activity)

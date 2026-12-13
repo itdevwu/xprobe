@@ -214,6 +214,7 @@ static void initialize_output_header(struct xprobe_cupti_output_header *header,
     }
     header->feature_flags |= XPROBE_CUPTI_FEATURE_MEMORY_KINDS;
     header->feature_flags |= XPROBE_CUPTI_FEATURE_CLOCK_TABLE;
+    header->feature_flags |= XPROBE_CUPTI_FEATURE_KERNEL_RESOURCES;
     if ((enabled_activity_mask & XPROBE_CUPTI_ACTIVITY_KERNEL) != 0U &&
         atomic_load_explicit(&stop_timestamp_ns, memory_order_relaxed) != 0U) {
         header->feature_flags |= XPROBE_CUPTI_FEATURE_KERNEL_ACTIVITY_ON;

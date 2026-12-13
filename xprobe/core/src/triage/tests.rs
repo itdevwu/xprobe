@@ -100,6 +100,7 @@ fn gpu_findings_cover_only_gpus_the_target_used() {
         device_id: 0,
         uuid: "GPU-mine".to_owned(),
         gpu_uuid: None,
+        limits: None,
     }];
     let evidence = TriageEvidence {
         target: &target,

@@ -35,8 +35,8 @@ pub use error::{ErrorCode, ErrorResponse, XprobeError};
 pub use event::{
     ActivityBoundary, ArgumentValue, CUDA_LAUNCH_APIS, CUDA_RECORD_NAME_MAX_BYTES, ClockDomain,
     CudaEvent, DST_MEMORY_ATTRIBUTE, Dim3, Event, EventSource, EventType, GRAPH_ID_ATTRIBUTE,
-    HostEvent, HostProbeKind, MemcpyKind, MemoryKind, NAME_COMPLETE_ATTRIBUTE, NvtxEvent,
-    NvtxRangeKind, SRC_MEMORY_ATTRIBUTE, START_UNKNOWN_ATTRIBUTE, activity_boundary,
+    HostEvent, HostProbeKind, KernelResources, MemcpyKind, MemoryKind, NAME_COMPLETE_ATTRIBUTE,
+    NvtxEvent, NvtxRangeKind, SRC_MEMORY_ATTRIBUTE, START_UNKNOWN_ATTRIBUTE, activity_boundary,
     is_cuda_launch_api, split_nvtx_domain, start_unknown,
 };
 pub use export::{ExportFormat, TraceExportResult};
@@ -53,11 +53,11 @@ pub use measurement::{
     AggregateActivity, AggregateCollectionSummary, AggregateDuration, AggregateGroup,
     AggregateInventory, AggregateInventoryResult, CaptureCompleteness, CaptureCoverage,
     ClockAnchor, ClockQuality, CollectionSummary, CorrelationConfidence, CorrelationSummary,
-    CoverageSource, CudaDevice, CuptiCollectionSummary, Evidence, EvidenceArtifact,
-    EvidenceExemplar, EvidenceMode, LatencyRank, LatencyStatistics, MatchPolicy, MatchedEventPair,
-    Measurement, MeasurementMode, MeasurementResult, MeasurementSpec, QualityIssue,
-    QualitySeverity, QualityVerdict, ResultQuality, SampleSummary, SessionStatus, TargetIdentity,
-    WallClock,
+    CoverageSource, CudaDevice, CudaDeviceLimits, CuptiCollectionSummary, Evidence,
+    EvidenceArtifact, EvidenceExemplar, EvidenceMode, LatencyRank, LatencyStatistics, MatchPolicy,
+    MatchedEventPair, Measurement, MeasurementMode, MeasurementResult, MeasurementSpec,
+    QualityIssue, QualitySeverity, QualityVerdict, ResultQuality, SampleSummary, SessionStatus,
+    TargetIdentity, WallClock,
 };
 pub use process::{CgroupEntry, ProcessCredentials, ProcessCudaState, ProcessReport};
 pub use python_sampling::{

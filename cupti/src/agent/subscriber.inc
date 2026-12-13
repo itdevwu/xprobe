@@ -535,6 +535,46 @@ static void device_warning(const char *message)
     }
 }
 
+/* The limits a theoretical occupancy needs. Returns 0, leaving the entry's
+ * limits unset, when any attribute is unavailable. */
+static int read_device_limits(CUresult (*get_attribute)(int *, CUdevice_attribute, CUdevice),
+                              CUdevice device, struct xprobe_cupti_device_entry *entry)
+{
+    const struct {
+        CUdevice_attribute attribute;
+        uint32_t *value;
+    } limits[] = {
+        {CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, &entry->compute_capability_major},
+        {CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, &entry->compute_capability_minor},
+        {CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, &entry->multiprocessor_count},
+        {CU_DEVICE_ATTRIBUTE_WARP_SIZE, &entry->warp_size},
+        {CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR,
+         &entry->max_threads_per_multiprocessor},
+        {CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR,
+         &entry->max_blocks_per_multiprocessor},
+        {CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR,
+         &entry->max_registers_per_multiprocessor},
+        {CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK, &entry->max_registers_per_block},
+        {CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+         &entry->max_shared_memory_per_multiprocessor},
+        {CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+         &entry->max_shared_memory_per_block_optin},
+        {CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK,
+         &entry->reserved_shared_memory_per_block},
+    };
+
+    for (size_t index = 0U; index < sizeof(limits) / sizeof(limits[0]); ++index) {
+        int value = 0;
+
+        if (get_attribute(&value, limits[index].attribute, device) != CUDA_SUCCESS ||
+            value < 0) {
+            return 0;
+        }
+        *limits[index].value = (uint32_t)value;
+    }
+    return 1;
+}
+
 static void read_device_table(void)
 {
     if (device_count != 0U) {
@@ -543,11 +583,13 @@ static void read_device_table(void)
     typedef CUresult (*count_function)(int *);
     typedef CUresult (*get_function)(CUdevice *, int);
     typedef CUresult (*uuid_function)(CUuuid *, CUdevice);
+    typedef CUresult (*attribute_function)(int *, CUdevice_attribute, CUdevice);
     void *driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
     count_function get_count;
     get_function get_device;
     uuid_function get_uuid;
     uuid_function get_gpu_uuid;
+    attribute_function get_attribute;
     int count = 0;
 
     if (driver == NULL) {
@@ -565,6 +607,7 @@ static void read_device_table(void)
     XPROBE_DRIVER_SYMBOL(get_device, "cuDeviceGet");
     XPROBE_DRIVER_SYMBOL(get_uuid, "cuDeviceGetUuid_v2");
     XPROBE_DRIVER_SYMBOL(get_gpu_uuid, "cuDeviceGetUuid");
+    XPROBE_DRIVER_SYMBOL(get_attribute, "cuDeviceGetAttribute");
     if (get_uuid == NULL) {
         get_uuid = get_gpu_uuid;
     }
@@ -599,6 +642,9 @@ static void read_device_table(void)
             memcmp(gpu_uuid.bytes, uuid.bytes, sizeof(uuid.bytes)) != 0) {
             entry->flags = XPROBE_CUPTI_DEVICE_MIG;
             memcpy(entry->gpu_uuid, gpu_uuid.bytes, sizeof(entry->gpu_uuid));
+        }
+        if (get_attribute != NULL && read_device_limits(get_attribute, device, entry) != 0) {
+            entry->flags |= XPROBE_CUPTI_DEVICE_LIMITS;
         }
         ++device_count;
     }

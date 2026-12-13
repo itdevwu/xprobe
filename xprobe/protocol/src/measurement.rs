@@ -279,6 +279,31 @@ pub struct CudaDevice {
     /// The physical GPU's `GPU-…` UUID when `uuid` names a MIG instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_uuid: Option<String>,
+    /// The device attributes a theoretical occupancy needs, from
+    /// `cuDeviceGetAttribute`; absent when the driver did not report them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<CudaDeviceLimits>,
+}
+
+/// Per-device limits from `cuDeviceGetAttribute`. Under MIG they describe
+/// the instance.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CudaDeviceLimits {
+    pub compute_capability_major: u32,
+    pub compute_capability_minor: u32,
+    pub multiprocessor_count: u32,
+    pub warp_size: u32,
+    pub max_threads_per_multiprocessor: u32,
+    pub max_blocks_per_multiprocessor: u32,
+    pub max_registers_per_multiprocessor: u32,
+    pub max_registers_per_block: u32,
+    /// Bytes.
+    pub max_shared_memory_per_multiprocessor: u32,
+    /// Bytes a block can use after opting in.
+    pub max_shared_memory_per_block_optin: u32,
+    /// Bytes the driver reserves for each block.
+    pub reserved_shared_memory_per_block: u32,
 }
 
 /// What is known about which events the capture could have recorded.

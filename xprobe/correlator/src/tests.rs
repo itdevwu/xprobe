@@ -40,6 +40,7 @@ fn event(kind: EventType, timestamp: u64, correlation_id: u32) -> Event {
             block: None,
             bytes: None,
             memcpy_kind: None,
+            kernel_resources: None,
         }),
         nvtx: None,
         attributes: BTreeMap::new(),
