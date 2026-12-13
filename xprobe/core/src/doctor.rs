@@ -1,6 +1,8 @@
 use std::{
     collections::BTreeMap,
+    env,
     error::Error,
+    ffi::OsStr,
     fmt, fs, io,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -304,19 +306,61 @@ fn nvidia_driver_check() -> Result<CheckResult, DoctorError> {
 }
 
 fn cuda_driver_check(nvidia_driver: &CheckResult) -> Result<CheckResult, DoctorError> {
-    let library_present =
-        linker_cache_contains("libcuda.so")? || path_exists("/usr/lib/wsl/lib/libcuda.so.1")?;
-    if !library_present {
+    // The dynamic linker searches LD_LIBRARY_PATH before its cache; GPU
+    // containers such as Colab expose libcuda only there.
+    let found = match library_path_lookup(env::var_os("LD_LIBRARY_PATH").as_deref(), "libcuda.so")?
+    {
+        Some(path) => Some(format!(
+            "libcuda.so found at {} (LD_LIBRARY_PATH)",
+            path.display()
+        )),
+        None if linker_cache_contains("libcuda.so")? => Some("libcuda.so found".to_owned()),
+        None if path_exists("/usr/lib/wsl/lib/libcuda.so.1")? => {
+            Some("libcuda.so found at /usr/lib/wsl/lib/libcuda.so.1".to_owned())
+        }
+        None => None,
+    };
+    let Some(found) = found else {
         return Ok(check(CheckStatus::Unavailable, "libcuda.so not found"));
-    }
+    };
     if nvidia_driver.status == CheckStatus::Available {
-        Ok(check(CheckStatus::Available, "libcuda.so found"))
+        Ok(check(CheckStatus::Available, found))
     } else {
         Ok(check(
             CheckStatus::Restricted,
-            "libcuda.so found, but the NVIDIA runtime is unavailable",
+            format!("{found}, but the NVIDIA runtime is unavailable"),
         ))
     }
+}
+
+/// The first `NAME.1` or `NAME` in the `LD_LIBRARY_PATH` directories. Empty
+/// entries and entries that are missing or not directories are skipped.
+fn library_path_lookup(
+    library_path: Option<&OsStr>,
+    name: &str,
+) -> Result<Option<PathBuf>, DoctorError> {
+    let Some(library_path) = library_path else {
+        return Ok(None);
+    };
+    for directory in env::split_paths(library_path) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        for file in [format!("{name}.1"), name.to_owned()] {
+            let path = directory.join(file);
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => return Ok(Some(path)),
+                Ok(_) => {}
+                Err(source)
+                    if matches!(
+                        source.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(source) => return Err(io_error(&path, source)),
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn cuda_toolkit_check() -> Result<CheckResult, DoctorError> {
@@ -425,8 +469,40 @@ mod tests {
 
     use super::{
         CAP_BPF, CAP_PERFMON, CAP_SYS_ADMIN, ebpf_permission_check, has_capability,
-        parse_status_field, parse_status_hex,
+        library_path_lookup, parse_status_field, parse_status_hex,
     };
+
+    #[test]
+    fn finds_libcuda_through_ld_library_path() {
+        let root = std::env::temp_dir().join(format!("xprobe-libcuda-{}", std::process::id()));
+        let empty = root.join("empty");
+        let driver = root.join("lib64-nvidia");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&driver).unwrap();
+        let not_a_directory = root.join("file");
+        std::fs::write(&not_a_directory, "").unwrap();
+        std::fs::write(driver.join("libcuda.so.1"), "").unwrap();
+
+        let search = std::env::join_paths([
+            std::path::Path::new(""),
+            &root.join("missing"),
+            &not_a_directory,
+            &empty,
+            &driver,
+        ])
+        .unwrap();
+        assert_eq!(
+            library_path_lookup(Some(&search), "libcuda.so").unwrap(),
+            Some(driver.join("libcuda.so.1"))
+        );
+        let without = std::env::join_paths([&empty]).unwrap();
+        assert_eq!(
+            library_path_lookup(Some(&without), "libcuda.so").unwrap(),
+            None
+        );
+        assert_eq!(library_path_lookup(None, "libcuda.so").unwrap(), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn parses_proc_status_fields() {
