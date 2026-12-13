@@ -2,7 +2,7 @@
 
 `libxprobe-cupti.so` runs inside a CUDA target process to collect Runtime/Driver API callbacks, kernel/memcpy/memset activity, and NVTX range boundaries. Users normally drive it through `xprobe measure --pid`; it is not a daemon or persistent profiling session.
 
-Release packages ship separate builds linked to `libcupti.so.12` and `libcupti.so.13`. `measure` takes the major from the target's loaded `libcupti` (its file name, or its SONAME for a toolkit's calendar-versioned `libcupti.so.2025.x`), else from its `libcudart`, else from the single installed CUPTI major. It fails before ptrace attach when that library is mapped in two majors, when the major is unsupported, or when the `.so` is missing.
+Release packages ship separate builds linked to `libcupti.so.12` and `libcupti.so.13`. `measure` takes the major from the target's loaded `libcupti` (its file name, or its SONAME for a toolkit's calendar-versioned `libcupti.so.2025.x`), else from its `libcudart`, else from the single installed CUPTI major. When that library is mapped in two majors, the `libcupti.so.N` linked by the Agent passed with `--agent` (or `XPROBE_CUPTI_AGENT_PATH`, or an Agent the target already maps) picks the major, with the warning `CUDA_MAJOR_FROM_AGENT`. It fails before ptrace attach when two majors are mapped and no Agent picks one, when the major is unsupported, or when the `.so` is missing.
 
 ## Measurement lifecycle
 

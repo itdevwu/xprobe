@@ -1091,7 +1091,13 @@ fn run_validate(args: ValidateArgs) -> ExitCode {
         );
     };
 
-    match validate::run(&report, &from, &to, &match_policy) {
+    match validate::run(
+        &report,
+        &from,
+        &to,
+        &match_policy,
+        live::configured_agent(None).as_deref(),
+    ) {
         Ok(result) => {
             if json {
                 println!(

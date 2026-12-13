@@ -151,6 +151,16 @@
         "code": {
           "$ref": "#/$defs/ErrorCode"
         },
+        "details": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "hints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "message": {
           "type": "string"
         }

@@ -124,7 +124,8 @@ A read-only check of target identity, probe resolution, CUDA filters, correlatio
   - `injection_required`: `measure` will inject the Agent; sets `target_mutation: true` and warns `TARGET_PROCESS_WILL_BE_MODIFIED`.
   - `startup_required`: a CUDA Graph selector needs the Agent loaded at startup; `valid: false`. With the Agent already loaded, a graph selector warns `GRAPH_TRACE_REQUIRED_AT_STARTUP`.
 - An NVTX selector on a target that may not have started with `NVTX_INJECTION64_PATH` (the Agent is not loaded, or was injected) warns `NVTX_ATTACHED_AFTER_START`.
-- The CUDA major comes from the target's loaded `libcupti` (by file name, or by SONAME for calendar-versioned files), or from its `libcudart` when no CUPTI is loaded. A `libcudart` of another major beside a loaded `libcupti` gives the warning `EXTRA_CUDA_RUNTIME`. A major other than 12 or 13, or two majors of the deciding library, returns `UNSUPPORTED_CUDA_VERSION`.
+- The CUDA major comes from the target's loaded `libcupti` (by file name, or by SONAME for calendar-versioned files), or from its `libcudart` when no CUPTI is loaded. A `libcudart` of another major beside a loaded `libcupti` gives the warning `EXTRA_CUDA_RUNTIME`. A major other than 12 or 13 returns `UNSUPPORTED_CUDA_VERSION`.
+- When the deciding library is mapped in two majors (for example a leftover `nvidia-cuda-cupti-cu12` wheel beside a CUDA 13 build), the `libcupti.so.N` the Agent links picks one: the Agent the target already maps, else `measure --agent` or `XPROBE_CUPTI_AGENT_PATH` (`validate` reads the variable too). The result warns `CUDA_MAJOR_FROM_AGENT`. With no Agent named, or one linking a major the target does not map, it returns `UNSUPPORTED_CUDA_VERSION` with `details.paths` (the mapped files) and hints; validation issues carry the same `details` and `hints`.
 
 ## Correlation policies
 

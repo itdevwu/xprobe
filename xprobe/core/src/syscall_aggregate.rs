@@ -106,6 +106,8 @@ pub fn validate(
         issues.push(ValidationIssue {
             code: ErrorCode::PermissionDenied,
             message: "syscall aggregation requires effective eBPF tracepoint privileges".to_owned(),
+            details: BTreeMap::new(),
+            hints: Vec::new(),
         });
     }
     inspect::verify_target(&report.target)?;

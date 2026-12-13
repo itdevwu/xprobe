@@ -188,6 +188,8 @@ pub(crate) struct LiveCollection {
     pub(crate) agent_major: Option<u32>,
     pub(crate) agent_path: Option<PathBuf>,
     pub(crate) cupti_path: Option<PathBuf>,
+    /// Set when the target maps two CUDA majors and the Agent picked one.
+    pub(crate) agent_major_warning: Option<Warning>,
     pub(crate) capture_plan: CapturePlan,
     /// Ring records overwritten before a snapshot read them.
     pub(crate) ring_overwritten: u64,
@@ -491,10 +493,13 @@ pub(crate) fn single_edge_plan(request: &LiveMeasureRequest) -> Result<LivePlan,
         &request.options.start_selector,
         &request.options.end_selector,
         request.match_policy_text,
+        configured_agent(request.agent_path.as_deref()).as_deref(),
     )
     .map_err(|error| CommandFailure::new(error.code(), error.to_string(), error.recoverable()))?;
     if let Some(issue) = validation.issues.first() {
-        let failure = CommandFailure::new(issue.code, issue.message.clone(), true);
+        let mut failure = CommandFailure::new(issue.code, issue.message.clone(), true);
+        failure.details.extend(issue.details.clone());
+        failure.hints.extend(issue.hints.iter().cloned());
         // Only a policy problem is fixed by another --match.
         if issue.code != ErrorCode::InvalidCorrelationPolicy {
             return Err(failure);
@@ -615,6 +620,7 @@ pub(crate) fn start_live_collection(
         agent_major: activation.major,
         agent_path: activation.agent_path,
         cupti_path: activation.cupti_path,
+        agent_major_warning: activation.agent_major_warning,
         capture_plan: CapturePlan {
             start_ns: capture_start_ns,
             selectors,
@@ -908,12 +914,44 @@ pub(crate) struct CuptiActivation {
     pub(crate) major: Option<u32>,
     pub(crate) agent_path: Option<PathBuf>,
     pub(crate) cupti_path: Option<PathBuf>,
+    pub(crate) agent_major_warning: Option<Warning>,
 }
 
 pub(crate) struct AgentSelection {
     pub(crate) path: PathBuf,
     pub(crate) major: Option<u32>,
     pub(crate) cupti_path: Option<PathBuf>,
+    pub(crate) major_warning: Option<Warning>,
+}
+
+/// The Agent named by `--agent`, else by `XPROBE_CUPTI_AGENT_PATH`.
+pub(crate) fn configured_agent(explicit: Option<&Path>) -> Option<PathBuf> {
+    explicit
+        .map(Path::to_owned)
+        .or_else(|| std::env::var_os("XPROBE_CUPTI_AGENT_PATH").map(PathBuf::from))
+}
+
+fn compat_failure(error: &cupti_compat::CuptiCompatibilityError) -> CommandFailure {
+    let mut failure = CommandFailure::new(error.code(), error.to_string(), true);
+    failure.details = error.details();
+    failure.hints = error.hints();
+    failure
+}
+
+/// The CUDA major to trace, with the warning to report when the Agent picked
+/// it among two mapped majors.
+fn selected_major(
+    report: &ProcessReport,
+    agent: Option<&Path>,
+) -> Result<(Option<u32>, Option<Warning>), CommandFailure> {
+    let target = cupti_compat::target_major_with_agent(report, agent)
+        .map_err(|error| compat_failure(&error))?;
+    let warning = target
+        .settled_by
+        .as_ref()
+        .zip(target.major)
+        .map(|(settled, major)| validate::settled_major_warning(major, settled));
+    Ok((target.major, warning))
 }
 
 pub(crate) fn prepare_cupti_activation(
@@ -936,6 +974,7 @@ pub(crate) fn prepare_cupti_activation(
             major: None,
             agent_path: None,
             cupti_path: None,
+            agent_major_warning: None,
         });
     }
     if let Some(socket) = request.cupti_socket.clone() {
@@ -946,6 +985,7 @@ pub(crate) fn prepare_cupti_activation(
             major: None,
             agent_path: None,
             cupti_path: None,
+            agent_major_warning: None,
         });
     }
 
@@ -955,11 +995,12 @@ pub(crate) fn prepare_cupti_activation(
         std::process::id()
     ));
     let selection = if report.cuda.xprobe_cupti_loaded {
+        let (major, major_warning) = selected_major(report, None)?;
         AgentSelection {
             path: PathBuf::new(),
-            major: cupti_compat::target_major(report)
-                .map_err(|error| CommandFailure::new(error.code(), error.to_string(), true))?,
+            major,
             cupti_path: None,
+            major_warning,
         }
     } else {
         resolve_agent_path(report, request.agent_path.as_deref())?
@@ -997,6 +1038,7 @@ pub(crate) fn prepare_cupti_activation(
         major: selection.major,
         agent_path: activation.injected.then_some(selection.path),
         cupti_path: selection.cupti_path,
+        agent_major_warning: selection.major_warning,
     })
 }
 
@@ -1004,24 +1046,16 @@ pub(crate) fn resolve_agent_path(
     report: &ProcessReport,
     configured: Option<&Path>,
 ) -> Result<AgentSelection, CommandFailure> {
-    if let Some(path) = configured {
+    if let Some(path) = configured_agent(configured) {
+        let (major, major_warning) = selected_major(report, Some(&path))?;
         return Ok(AgentSelection {
-            path: path.to_owned(),
-            major: cupti_compat::target_major(report)
-                .map_err(|error| CommandFailure::new(error.code(), error.to_string(), true))?,
+            path,
+            major,
             cupti_path: None,
+            major_warning,
         });
     }
-    if let Some(path) = std::env::var_os("XPROBE_CUPTI_AGENT_PATH") {
-        return Ok(AgentSelection {
-            path: PathBuf::from(path),
-            major: cupti_compat::target_major(report)
-                .map_err(|error| CommandFailure::new(error.code(), error.to_string(), true))?,
-            cupti_path: None,
-        });
-    }
-    let cupti = cupti_compat::resolve_library(report)
-        .map_err(|error| CommandFailure::new(error.code(), error.to_string(), true))?;
+    let cupti = cupti_compat::resolve_library(report).map_err(|error| compat_failure(&error))?;
     let executable = std::env::current_exe().map_err(|error| {
         CommandFailure::new(
             ErrorCode::CuptiNotAvailable,
@@ -1065,6 +1099,7 @@ pub(crate) fn resolve_agent_path(
         path,
         major: Some(cupti.major),
         cupti_path: Some(cupti.path),
+        major_warning: None,
     })
 }
 
@@ -1607,8 +1642,11 @@ pub(crate) fn validate_aggregate_capture(
 /// and NVTX ranges it could not name.
 pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
     let capture = collection.latest_cuda.as_ref();
-    kernel_activity_warning(collection)
+    collection
+        .agent_major_warning
+        .clone()
         .into_iter()
+        .chain(kernel_activity_warning(collection))
         .chain(
             capture
                 .filter(|capture| capture.nvtx_routing == cupti::NvtxRouting::AttachedAfterStart)
@@ -2310,7 +2348,7 @@ mod tests {
                 xprobe_core::graph::STREAM_ORDER_FILTERS,
             ),
         ] {
-            let validation = validate::run(&report, from, to, policy).expect("validate");
+            let validation = validate::run(&report, from, to, policy, None).expect("validate");
             assert!(validation.valid, "{from} -> {to}: {:?}", validation.issues);
             let endpoints = [validation.start, validation.end];
             let stream_order = policy == "stream-order";

@@ -24,7 +24,8 @@ use crate::{
     finish_measurement_failure,
     live::{
         LiveCapture, LiveCollection, LiveEvaluator, LiveMeasureRequest, LiveOutcome, LivePlan,
-        apply_collection_summary, checked_live_capture, collect_live, validate_live_limits,
+        apply_collection_summary, checked_live_capture, collect_live, configured_agent,
+        validate_live_limits,
     },
     protocol_export_format,
 };
@@ -49,11 +50,12 @@ pub(crate) fn parse_spec(
 
 fn validate_graph(
     spec: &MeasurementGraphSpec,
+    agent: Option<&Path>,
 ) -> Result<MeasurementGraphValidationResult, CommandFailure> {
     let report = inspect::run(spec.target.pid).map_err(|error| {
         CommandFailure::new(error.code(), error.to_string(), error.recoverable())
     })?;
-    graph::run(&report, spec).map_err(|error| {
+    graph::run(&report, spec, configured_agent(agent).as_deref()).map_err(|error| {
         let edge = error.edge().map(str::to_owned);
         let failure = CommandFailure::new(error.code(), error.to_string(), error.recoverable());
         match edge {
@@ -64,7 +66,7 @@ fn validate_graph(
 }
 
 pub(crate) fn run_validate_graph(spec: &MeasurementGraphSpec, json: bool) -> ExitCode {
-    match validate_graph(spec) {
+    match validate_graph(spec, None) {
         Ok(result) => {
             if json {
                 println!(
@@ -226,18 +228,20 @@ fn collect_graph(
     cupti_socket: Option<PathBuf>,
     agent_path: Option<PathBuf>,
 ) -> Result<(GraphExecution, MeasurementGraphSpec, TargetIdentity), CommandFailure> {
-    let validation = validate_graph(&spec)?;
+    let validation = validate_graph(&spec, agent_path.as_deref())?;
     if let Some(issue) = validation.issues.first() {
         let scope = match (issue.scope, issue.name.as_deref()) {
             (GraphIssueScope::Graph, _) | (_, None) => "graph".to_owned(),
             (GraphIssueScope::Endpoint, Some(name)) => format!("endpoint {name:?}"),
             (GraphIssueScope::Edge, Some(name)) => format!("edge {name:?}"),
         };
-        return Err(
-            CommandFailure::new(issue.code, format!("{scope}: {}", issue.message), true)
-                .with_detail("issues", validation.issues.len() as u64)
-                .with_hint("run validate --spec to see every graph issue"),
-        );
+        let mut failure =
+            CommandFailure::new(issue.code, format!("{scope}: {}", issue.message), true);
+        failure.details.extend(issue.details.clone());
+        failure.hints.extend(issue.hints.iter().cloned());
+        return Err(failure
+            .with_detail("issues", validation.issues.len() as u64)
+            .with_hint("run validate --spec to see every graph issue"));
     }
     let report = inspect::run(spec.target.pid).map_err(|error| {
         CommandFailure::new(error.code(), error.to_string(), error.recoverable())
