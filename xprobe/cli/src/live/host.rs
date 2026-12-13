@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use xprobe_collector::{linux, linux::LinuxCaptureRequest, uprobe, uprobe::UprobeRequest};
+use xprobe_collector::{
+    linux::{self, LinuxCaptureRequest},
+    uprobe::{self, UprobeRequest},
+};
 use xprobe_core::inspect;
 use xprobe_correlator::MeasureOptions;
 use xprobe_protocol::{

@@ -1,5 +1,7 @@
 //! `measure --triage`: one bounded window of concurrent inventories.
 
+use super::evidence::private_artifact_dir;
+
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
@@ -27,7 +29,6 @@ use crate::{
     failure::{CommandFailure, emit_command_failure},
     inventory::{cpu_inventory, syscall_inventory},
     live::{LiveMeasureRequest, collect_live_aggregate},
-    private_artifact_dir,
     python::{PythonSampleRequest, python_sample},
     render::print_triage_result,
 };
