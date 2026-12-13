@@ -22,7 +22,7 @@ import re
 import sys
 
 
-ANALYSIS_VERSION = "1.8"
+ANALYSIS_VERSION = "1.9"
 DEFAULT_TINY_KERNEL_US = 10.0
 DEFAULT_SMALL_MEMCPY_BYTES = 1024
 
@@ -177,6 +177,8 @@ def pair_activities(events: list[dict]) -> tuple[list[dict], int, int]:
                 "duration_ns": end_ns - start_ns,
                 "grid": dimensions(cuda, "grid"),
                 "block": dimensions(cuda, "block"),
+                "resources": cuda.get("kernel_resources")
+                or (event.get("cuda") or {}).get("kernel_resources"),
                 "bytes": cuda.get("bytes"),
                 "src_memory": attributes.get("src_memory"),
                 "dst_memory": attributes.get("dst_memory"),
@@ -386,12 +388,133 @@ def dimensions_object(value: tuple[int, int, int] | None) -> dict | None:
     return {"x": value[0], "y": value[1], "z": value[2]}
 
 
+# Allocation units the CUDA occupancy calculator uses and the driver does not
+# report, by compute capability major: registers per warp are allocated in
+# 256-register units and shared memory per block in 256- (7.x) or 128-byte
+# units. Registers are split across four SM sub-partitions.
+ALLOCATION_UNITS = {
+    7: {"registers": 256, "shared_memory": 256},
+    8: {"registers": 256, "shared_memory": 128},
+    9: {"registers": 256, "shared_memory": 128},
+    10: {"registers": 256, "shared_memory": 128},
+    11: {"registers": 256, "shared_memory": 128},
+    12: {"registers": 256, "shared_memory": 128},
+}
+REGISTER_SUBPARTITIONS = 4
+
+
+def round_up(value: int, unit: int) -> int:
+    return -(-value // unit) * unit
+
+
+def theoretical_occupancy(
+    block: tuple | None, resources: dict | None, limits: dict | None
+) -> tuple[dict | None, str | None]:
+    """Resident blocks per SM from a launch's block size and resources and
+    the device's limits, the way the CUDA occupancy calculator counts them.
+    Thread block clusters and other launch attributes are not modeled."""
+    if resources is None:
+        return None, "no kernel_resources on the kernel events"
+    if limits is None:
+        return None, "no device limits in the capture manifest"
+    if block is None:
+        return None, "no block dimensions on the kernel events"
+    major, minor = limits["compute_capability_major"], limits["compute_capability_minor"]
+    units = ALLOCATION_UNITS.get(major)
+    if units is None:
+        return None, f"no allocation units for compute capability {major}.{minor}"
+    warp = limits["warp_size"]
+    threads = dimension_product(block)
+    warps_per_block = -(-threads // warp)
+    max_warps = limits["max_threads_per_multiprocessor"] // warp
+    unlimited = limits["max_blocks_per_multiprocessor"]
+    by_warps = max_warps // warps_per_block
+    registers = resources["registers_per_thread"]
+    if registers:
+        per_warp = round_up(registers * warp, units["registers"])
+        per_partition = limits["max_registers_per_multiprocessor"] // REGISTER_SUBPARTITIONS
+        by_registers = (per_partition // per_warp) * REGISTER_SUBPARTITIONS // warps_per_block
+    else:
+        by_registers = unlimited
+    shared_per_block = round_up(
+        resources["static_shared_memory_bytes"]
+        + resources["dynamic_shared_memory_bytes"]
+        + limits["reserved_shared_memory_per_block"],
+        units["shared_memory"],
+    )
+    executed = resources.get("shared_memory_executed_bytes")
+    shared_per_sm = executed or limits["max_shared_memory_per_multiprocessor"]
+    by_shared = shared_per_sm // shared_per_block if shared_per_block else unlimited
+    block_limits = {
+        "warps": by_warps,
+        "blocks": unlimited,
+        "registers": by_registers,
+        "shared_memory": by_shared,
+    }
+    blocks = min(block_limits.values())
+    return {
+        "compute_capability": f"{major}.{minor}",
+        "blocks_per_sm": blocks,
+        "warps_per_block": warps_per_block,
+        "active_warps_per_sm": blocks * warps_per_block,
+        "max_warps_per_sm": max_warps,
+        "occupancy": round(blocks * warps_per_block / max_warps, 6) if max_warps else None,
+        "limited_by": sorted(name for name, value in block_limits.items() if value == blocks),
+        "block_limits": block_limits,
+        "shared_memory_per_block_bytes": shared_per_block,
+        "shared_memory_per_sm_bytes": shared_per_sm,
+        "shared_memory_per_sm_source": "executed" if executed else "device_maximum",
+    }, None
+
+
+def resources_key(resources: dict | None) -> tuple | None:
+    return None if resources is None else tuple(sorted(resources.items()))
+
+
+def occupancy_summary(kernels: list[dict], estimates: list[tuple[dict, dict | None, str | None]]) -> dict:
+    """Kernel time by what limits its theoretical occupancy, and kernels that
+    use local memory, over the kernels whose resources are known."""
+    total = sum(item["duration_ns"] for item in kernels)
+    by_limiter: dict[str, int] = collections.defaultdict(int)
+    unavailable: dict[str, int] = collections.defaultdict(int)
+    estimated_ns = 0
+    for interval, estimate, reason in estimates:
+        if estimate is None:
+            unavailable[reason] += 1
+            continue
+        estimated_ns += interval["duration_ns"]
+        for limiter in estimate["limited_by"]:
+            by_limiter[limiter] += interval["duration_ns"]
+    local = [
+        item for item in kernels
+        if item["resources"] and item["resources"]["local_memory_per_thread_bytes"] > 0
+    ]
+    local_ns = sum(item["duration_ns"] for item in local)
+    return {
+        "estimated_count": len(estimates) - sum(unavailable.values()),
+        "estimated_time_share": round(estimated_ns / total, 6) if total else None,
+        # A kernel limited by two resources counts under both.
+        "time_share_by_limiter": {
+            name: round(ns / estimated_ns, 6) for name, ns in sorted(by_limiter.items())
+        } if estimated_ns else {},
+        "unavailable": dict(sorted(unavailable.items())),
+        "local_memory": {
+            "count": len(local),
+            "total_ns": local_ns,
+            "time_share": round(local_ns / total, 6) if total else None,
+        },
+    }
+
+
 def kernel_report(
     intervals: list[dict],
     *,
     tiny_kernel_ns: int = round(DEFAULT_TINY_KERNEL_US * 1_000),
     sm_count: int | None = None,
+    sm_count_source: str = "--sm-count",
+    device_limits: dict | None = None,
 ) -> dict:
+    device_limits = device_limits or {}
     kernels = [interval for interval in intervals if interval["kind"] == "kernel"]
     names = sorted({interval["name"] for interval in kernels})
     total = sum(interval["duration_ns"] for interval in kernels)
@@ -399,11 +522,24 @@ def kernel_report(
     for interval in kernels:
         grouped[interval["name"]].append(interval)
 
+    def limits_of(interval: dict) -> dict | None:
+        return device_limits.get((interval["pid"], interval["device_id"]))
+
+    estimates = []
     reports = []
     for name, group in grouped.items():
         variants = collections.defaultdict(list)
         for interval in group:
-            variants[(interval["grid"], interval["block"])].append(interval["duration_ns"])
+            limits = limits_of(interval)
+            key = (
+                interval["grid"],
+                interval["block"],
+                resources_key(interval["resources"]),
+                None if limits is None else tuple(sorted(limits.items())),
+            )
+            variants[key].append(interval["duration_ns"])
+            estimate, reason = theoretical_occupancy(interval["block"], interval["resources"], limits)
+            estimates.append((interval, estimate, reason))
         reports.append(
             {
                 "name": name,
@@ -415,14 +551,8 @@ def kernel_report(
                 else None,
                 "selector_hint": selector_hint(name, names),
                 "launch_variants": [
-                    {
-                        "grid": dimensions_object(grid),
-                        "block": dimensions_object(block),
-                        "grid_blocks": dimension_product(grid),
-                        "threads_per_block": dimension_product(block),
-                        "duration": duration_summary(durations),
-                    }
-                    for (grid, block), durations in sorted(
+                    launch_variant(grid, block, resources, limits, durations)
+                    for (grid, block, resources, limits), durations in sorted(
                         variants.items(), key=lambda item: repr(item[0])
                     )
                 ],
@@ -441,6 +571,7 @@ def kernel_report(
         below_ns = sum(item["duration_ns"] for item in below)
         under_sm = {
             "sm_count": sm_count,
+            "sm_count_source": sm_count_source,
             "with_grid_count": len(with_grid),
             "count": len(below),
             "total_ns": below_ns,
@@ -459,7 +590,25 @@ def kernel_report(
             "time_share": round(short_ns / total, 6) if total else None,
         },
         "under_sm_grid": under_sm,
+        "theoretical_occupancy": occupancy_summary(kernels, estimates),
         "by_name": reports,
+    }
+
+
+def launch_variant(grid, block, resources, limits, durations: list[int]) -> dict:
+    resources = None if resources is None else dict(resources)
+    estimate, reason = theoretical_occupancy(
+        block, resources, None if limits is None else dict(limits)
+    )
+    return {
+        "grid": dimensions_object(grid),
+        "block": dimensions_object(block),
+        "grid_blocks": dimension_product(grid),
+        "threads_per_block": dimension_product(block),
+        "resources": resources,
+        "theoretical_occupancy": estimate,
+        "occupancy_unavailable": reason,
+        "duration": duration_summary(durations),
     }
 
 
@@ -1141,6 +1290,24 @@ def device_uuids(manifest: dict | None) -> dict:
     return {(pid, device["device_id"]): device["uuid"] for device in manifest.get("cuda_devices", [])}
 
 
+def manifest_sm_count(manifest: dict | None) -> int | None:
+    """The SM count every device in the manifest shares, if they report one."""
+    counts = {limits["multiprocessor_count"] for limits in device_limits(manifest).values()}
+    return counts.pop() if len(counts) == 1 else None
+
+
+def device_limits(manifest: dict | None) -> dict:
+    """Each device's cuDeviceGetAttribute limits by (pid, device_id)."""
+    if manifest is None:
+        return {}
+    pid = manifest["target"]["pid"]
+    return {
+        (pid, device["device_id"]): device["limits"]
+        for device in manifest.get("cuda_devices", [])
+        if device.get("limits")
+    }
+
+
 def analyze(
     path: pathlib.Path,
     *,
@@ -1292,7 +1459,9 @@ def analyze(
         "kernels": kernel_report(
             intervals,
             tiny_kernel_ns=tiny_kernel_ns,
-            sm_count=sm_count,
+            sm_count=sm_count if sm_count is not None else manifest_sm_count(manifest),
+            sm_count_source="--sm-count" if sm_count is not None else "manifest",
+            device_limits=device_limits(manifest),
         ),
         "memcpy": memcpy_report(
             intervals,
@@ -1757,7 +1926,7 @@ def main() -> None:
     parser.add_argument("--comm-kernel", default=DEFAULT_COMM_KERNEL, metavar="REGEX",
                         help="kernel names counted as communication (default: nccl, which also matches mangled names)")
     parser.add_argument("--sm-count", type=positive, default=None, metavar="N",
-                        help="GPU SM count for kernels.under_sm_grid (grid_blocks < N)")
+                        help="GPU SM count for kernels.under_sm_grid (grid_blocks < N); defaults to the SM count the capture manifest reports when every device shares one")
     parser.add_argument("--tiny-kernel-us", type=non_negative_float, default=DEFAULT_TINY_KERNEL_US, metavar="US",
                         help="duration threshold in microseconds for kernels.short_kernels (default: 10.0)")
     parser.add_argument("--small-memcpy-bytes", type=non_negative_int, default=DEFAULT_SMALL_MEMCPY_BYTES, metavar="BYTES",
