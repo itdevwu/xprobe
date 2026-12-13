@@ -532,11 +532,113 @@ fn places_activity_running_at_stop_after_its_streams_last_end() {
 #[test]
 fn rejects_unknown_feature_flags() {
     let mut bytes = capture(&[]);
-    bytes[20..24].copy_from_slice(&8192_u32.to_le_bytes());
+    bytes[20..24].copy_from_slice(&16384_u32.to_le_bytes());
     assert_eq!(
         decode_capture(&bytes, "xp_test"),
-        Err(CuptiDecodeError::UnsupportedFeatureFlags(8192))
+        Err(CuptiDecodeError::UnsupportedFeatureFlags(16384))
     );
+}
+
+/// A kernel record with resources packed as the Agent writes them.
+fn kernel_with_resources(kind: u32, timestamp: u64, flags: u32) -> [u8; RECORD_SIZE] {
+    let mut kernel = record(kind, timestamp, 5, "gemm");
+    // 100 KiB carveout, 2048 B static, 70000 B dynamic, 168 registers,
+    // 96 B local memory per thread.
+    let (executed_kib, static_shared, dynamic_shared, registers) =
+        (100_u32, 2048_u32, 70_000_u32, 168_u32);
+    let domain = flags | (executed_kib << 8) | (static_shared << 16);
+    kernel[36..40].copy_from_slice(&domain.to_le_bytes());
+    kernel[40..44].copy_from_slice(&(dynamic_shared | (registers << 24)).to_le_bytes());
+    kernel[68..72].copy_from_slice(&96_u32.to_le_bytes());
+    kernel
+}
+
+#[test]
+fn decodes_kernel_resources_from_unused_record_fields() {
+    let resources = xprobe_protocol::KernelResources {
+        registers_per_thread: 168,
+        static_shared_memory_bytes: 2048,
+        dynamic_shared_memory_bytes: 70_000,
+        local_memory_per_thread_bytes: 96,
+        shared_memory_executed_bytes: Some(100 * 1024),
+    };
+    let mut bytes = normalized_capture(&[
+        kernel_with_resources(3, 0, super::START_UNKNOWN | super::RECORD_KERNEL_RESOURCES),
+        kernel_with_resources(4, 300, super::RECORD_KERNEL_RESOURCES),
+        kernel_with_resources(4, 400, 0),
+    ]);
+    let flags = super::FEATURE_HOST_MONOTONIC_TIMESTAMPS | super::FEATURE_KERNEL_RESOURCES;
+    bytes[20..24].copy_from_slice(&flags.to_le_bytes());
+    let decoded = decode_capture(&bytes, "xp_test").unwrap();
+    let cuda = |index: usize| decoded.events[index].cuda.as_ref().unwrap();
+    // A running start keeps its unknown-start mark beside the resources.
+    assert!(xprobe_protocol::start_unknown(&decoded.events[0]));
+    assert_eq!(cuda(0).kernel_resources, Some(resources));
+    assert_eq!(cuda(1).kernel_resources, Some(resources));
+    assert_eq!(
+        cuda(1).grid,
+        Some(xprobe_protocol::Dim3 { x: 2, y: 3, z: 4 })
+    );
+    // The packed fields are not callback or runtime correlation IDs.
+    assert_eq!(
+        (cuda(1).callback_id, cuda(1).runtime_correlation_id),
+        (None, None)
+    );
+    // A record without the bit has no resources.
+    assert_eq!(cuda(2).kernel_resources, None);
+
+    // Without the feature flag, an older Agent's fields are not resources.
+    let mut older = bytes.clone();
+    older[20..24].copy_from_slice(&super::FEATURE_HOST_MONOTONIC_TIMESTAMPS.to_le_bytes());
+    let decoded = decode_capture(&older, "xp_test").unwrap();
+    assert_eq!(
+        decoded.events[1].cuda.as_ref().unwrap().kernel_resources,
+        None
+    );
+}
+
+#[test]
+fn decodes_device_limits_from_long_entries() {
+    let plain = capture(&[record(1, 100, 1, "cudaLaunchKernel")]);
+    let mut bytes = plain[..HEADER_SIZE].to_vec();
+    let flags = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) | super::FEATURE_DEVICE_TABLE;
+    bytes[20..24].copy_from_slice(&flags.to_le_bytes());
+    bytes.extend_from_slice(&2_u32.to_le_bytes());
+    bytes.extend_from_slice(&96_u32.to_le_bytes());
+    let limits = [
+        8_u32, 6, 30, 32, 1536, 16, 65536, 65536, 102_400, 101_376, 1024,
+    ];
+    for ordinal in 0_u32..2 {
+        bytes.extend_from_slice(&ordinal.to_le_bytes());
+        // Only device 0 reports its limits.
+        bytes.extend_from_slice(&(if ordinal == 0 { 2_u32 } else { 0 }).to_le_bytes());
+        bytes.extend_from_slice(&[0x11; 16]);
+        bytes.extend_from_slice(&[0; 24]);
+        for value in limits {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0; 4]);
+    }
+    bytes.extend_from_slice(&plain[HEADER_SIZE..]);
+    let decoded = decode_capture(&bytes, "xp_test").unwrap();
+    assert_eq!(decoded.events.len(), 1);
+    assert_eq!(
+        decoded.devices[0].limits,
+        Some(xprobe_protocol::CudaDeviceLimits {
+            compute_capability_major: 8,
+            compute_capability_minor: 6,
+            multiprocessor_count: 30,
+            warp_size: 32,
+            max_threads_per_multiprocessor: 1536,
+            max_blocks_per_multiprocessor: 16,
+            max_registers_per_multiprocessor: 65536,
+            max_registers_per_block: 65536,
+            max_shared_memory_per_multiprocessor: 102_400,
+            max_shared_memory_per_block_optin: 101_376,
+            reserved_shared_memory_per_block: 1024,
+        })
+    );
+    assert_eq!(decoded.devices[1].limits, None);
 }
 
 #[test]
@@ -569,6 +671,7 @@ fn decodes_the_device_table_before_the_records() {
             device_id: 1,
             uuid: "MIG-10111213-1415-1617-1819-1a1b1c1d1e1f".to_owned(),
             gpu_uuid: Some("GPU-ffffffff-ffff-ffff-ffff-ffffffffffff".to_owned()),
+            limits: None,
         }
     );
     // A table whose ordinals skip one is malformed.

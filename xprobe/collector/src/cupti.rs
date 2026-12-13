@@ -42,18 +42,25 @@ const FEATURE_KERNEL_ACTIVITY_ON: u32 = 1 << 9;
 const FEATURE_NVTX_TABLE: u32 = 1 << 10;
 const FEATURE_NVTX_ATTACHED: u32 = 1 << 11;
 const FEATURE_CLOCK_TABLE: u32 = 1 << 12;
+const FEATURE_KERNEL_RESOURCES: u32 = 1 << 13;
 const CLOCK_TABLE_SIZE: usize = 16;
 /// NVTX table: domain count, entry size, unnamed-range count, then entries.
 const NVTX_TABLE_HEADER: usize = 24;
 const NVTX_DOMAIN_ENTRY_SIZE: usize = 136;
 const MAX_NVTX_DOMAINS: usize = 255;
 /// Domain ID of a range whose domain the Agent's table never saw.
-/// Device table: count and entry size, then 32-byte entries.
+/// Device table: count and entry size, then the entries: 48 bytes, or 96
+/// with the device limits.
 const DEVICE_TABLE_HEADER: usize = 8;
 const DEVICE_ENTRY_SIZE: usize = 48;
+const DEVICE_ENTRY_SIZE_WITH_LIMITS: usize = 96;
 const DEVICE_MIG: u32 = 1;
-/// `callback_domain` of an activity start whose time CUPTI did not report.
+const DEVICE_LIMITS: u32 = 2;
+/// `callback_domain` bit of an activity start whose time CUPTI did not
+/// report.
 const START_UNKNOWN: u32 = 1;
+/// `callback_domain` bit of a kernel record that carries its resources.
+const RECORD_KERNEL_RESOURCES: u32 = 2;
 use xprobe_protocol::start_unknown;
 
 /// Give each activity that was running at STOP with an unknown start the
@@ -136,7 +143,8 @@ const SUPPORTED_FEATURES: u32 = FEATURE_DEVICE_TABLE
     | FEATURE_KERNEL_ACTIVITY_ON
     | FEATURE_NVTX_TABLE
     | FEATURE_NVTX_ATTACHED
-    | FEATURE_CLOCK_TABLE;
+    | FEATURE_CLOCK_TABLE
+    | FEATURE_KERNEL_RESOURCES;
 const UNKNOWN_U32: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

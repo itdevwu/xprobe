@@ -182,6 +182,17 @@
             "null"
           ]
         },
+        "kernel_resources": {
+          "description": "A kernel's registers, shared and local memory as CUPTI reported them,\non kernel start and end events.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KernelResources"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "memcpy_kind": {
           "anyOf": [
             {
@@ -480,6 +491,51 @@
         "tracepoint",
         "syscall",
         "usdt"
+      ]
+    },
+    "KernelResources": {
+      "description": "What one kernel launch used, from its CUPTI kernel activity record.",
+      "type": "object",
+      "properties": {
+        "dynamic_shared_memory_bytes": {
+          "description": "Dynamic shared memory per block requested at launch, in bytes.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "local_memory_per_thread_bytes": {
+          "description": "Local memory per thread, in bytes; nonzero when the compiler placed\ndata in local memory, such as spilled registers or local arrays.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "registers_per_thread": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "shared_memory_executed_bytes": {
+          "description": "The shared memory carveout per SM the launch ran with, in bytes, when\nCUPTI reported it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "static_shared_memory_bytes": {
+          "description": "Static shared memory per block, in bytes.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "registers_per_thread",
+        "static_shared_memory_bytes",
+        "dynamic_shared_memory_bytes",
+        "local_memory_per_thread_bytes"
       ]
     },
     "MemcpyKind": {

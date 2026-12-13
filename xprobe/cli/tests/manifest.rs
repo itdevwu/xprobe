@@ -57,6 +57,7 @@ fn kernel(event_type: EventType, timestamp: u64, correlation_id: u32, name: &str
             block: None,
             bytes: None,
             memcpy_kind: None,
+            kernel_resources: None,
         }),
         nvtx: None,
         attributes: BTreeMap::new(),

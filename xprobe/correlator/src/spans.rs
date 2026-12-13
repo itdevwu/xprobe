@@ -251,6 +251,7 @@ mod tests {
                 block: None,
                 bytes: None,
                 memcpy_kind: None,
+                kernel_resources: None,
             }),
             nvtx: None,
             attributes: BTreeMap::new(),

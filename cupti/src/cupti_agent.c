@@ -354,7 +354,7 @@ _Static_assert(sizeof(struct xprobe_cupti_device_table) == 8U, "device table hea
 _Static_assert(sizeof(struct xprobe_cupti_nvtx_table) == 24U, "NVTX table header");
 _Static_assert(sizeof(struct xprobe_cupti_clock_table) == 16U, "clock table");
 _Static_assert(sizeof(struct xprobe_cupti_nvtx_domain_entry) == 136U, "NVTX domain entry");
-_Static_assert(sizeof(struct xprobe_cupti_device_entry) == 48U, "device table entry");
+_Static_assert(sizeof(struct xprobe_cupti_device_entry) == 96U, "device table entry");
 _Static_assert(sizeof(((CUuuid *)0)->bytes) == 16U, "CUuuid size");
 _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, contextId) == 36U, "PtoP4 contextId");
 _Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, streamId) == 40U, "PtoP4 streamId");

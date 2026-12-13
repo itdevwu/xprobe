@@ -39,10 +39,11 @@ def read_capture(path: pathlib.Path) -> tuple[dict[str, int], list[dict[str, int
     assert header["header_size"] == HEADER.size, header
     assert header["record_size"] == RECORD.size, header
     start = HEADER.size
-    # A device table of 48-byte entries may follow the header.
+    # A device table of 48-byte, or 96-byte with limits, entries may follow
+    # the header.
     if header["feature_flags"] & 128:
         count, entry_size = struct.unpack_from("<2I", data, HEADER.size)
-        assert entry_size == 48 and 0 < count <= 64, (count, entry_size)
+        assert entry_size in (48, 96) and 0 < count <= 64, (count, entry_size)
         start += 8 + count * entry_size
     # The clock table (4096): records left out by time.
     if header["feature_flags"] & 4096:

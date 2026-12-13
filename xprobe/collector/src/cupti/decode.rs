@@ -5,21 +5,21 @@ use std::{collections::BTreeMap, str};
 use serde_json::Value;
 use xprobe_protocol::{
     ClockDomain, CudaEvent, DST_MEMORY_ATTRIBUTE, Dim3, Event, EventSource, EventType,
-    GRAPH_ID_ATTRIBUTE, MemcpyKind, MemoryKind, NAME_COMPLETE_ATTRIBUTE, NvtxEvent, NvtxRangeKind,
-    SRC_MEMORY_ATTRIBUTE, START_UNKNOWN_ATTRIBUTE, SchemaVersion,
+    GRAPH_ID_ATTRIBUTE, KernelResources, MemcpyKind, MemoryKind, NAME_COMPLETE_ATTRIBUTE,
+    NvtxEvent, NvtxRangeKind, SRC_MEMORY_ATTRIBUTE, START_UNKNOWN_ATTRIBUTE, SchemaVersion,
 };
 
 use super::{
     ABI_VERSION, CLOCK_TABLE_SIZE, CUPTI_NAME_CAPACITY, CuptiAggregateActivity,
     CuptiAggregateGroup, CuptiCapture, CuptiCaptureState, CuptiClockReport, CuptiDecodeError,
-    CuptiStopReason, DEVICE_ENTRY_SIZE, DEVICE_MIG, DEVICE_TABLE_HEADER, FEATURE_AGGREGATE_RECORDS,
-    FEATURE_CLOCK_TABLE, FEATURE_DEVICE_TABLE, FEATURE_GRAPH_TRACE,
-    FEATURE_HOST_MONOTONIC_TIMESTAMPS, FEATURE_KERNEL_ACTIVITY_ON, FEATURE_MEMORY_KINDS,
-    FEATURE_NVTX_ATTACHED, FEATURE_NVTX_RECORDS, FEATURE_NVTX_TABLE, FEATURE_PEER_MEMCPY,
-    FEATURE_RING_RECORDS, FEATURE_TRANSFER_RECORDS, HEADER_SIZE, HEADER_SIZE_U32,
-    KernelActivityAfterStop, MAX_DEVICES, MAX_NVTX_DOMAINS, NVTX_DOMAIN_ENTRY_SIZE,
-    NVTX_TABLE_HEADER, NvtxRouting, OUTPUT_MAGIC, RECORD_SIZE, RECORD_SIZE_U32, START_UNKNOWN,
-    SUPPORTED_FEATURES, UNKNOWN_U32,
+    CuptiStopReason, DEVICE_ENTRY_SIZE, DEVICE_ENTRY_SIZE_WITH_LIMITS, DEVICE_LIMITS, DEVICE_MIG,
+    DEVICE_TABLE_HEADER, FEATURE_AGGREGATE_RECORDS, FEATURE_CLOCK_TABLE, FEATURE_DEVICE_TABLE,
+    FEATURE_GRAPH_TRACE, FEATURE_HOST_MONOTONIC_TIMESTAMPS, FEATURE_KERNEL_ACTIVITY_ON,
+    FEATURE_KERNEL_RESOURCES, FEATURE_MEMORY_KINDS, FEATURE_NVTX_ATTACHED, FEATURE_NVTX_RECORDS,
+    FEATURE_NVTX_TABLE, FEATURE_PEER_MEMCPY, FEATURE_RING_RECORDS, FEATURE_TRANSFER_RECORDS,
+    HEADER_SIZE, HEADER_SIZE_U32, KernelActivityAfterStop, MAX_DEVICES, MAX_NVTX_DOMAINS,
+    NVTX_DOMAIN_ENTRY_SIZE, NVTX_TABLE_HEADER, NvtxRouting, OUTPUT_MAGIC, RECORD_KERNEL_RESOURCES,
+    RECORD_SIZE, RECORD_SIZE_U32, START_UNKNOWN, SUPPORTED_FEATURES, UNKNOWN_U32,
 };
 
 /// Decode an xprobe CUPTI binary capture into versioned protocol events.
@@ -163,7 +163,8 @@ fn decode_device_table(
         ))?;
     let count = usize::try_from(read_u32(table, 0))
         .map_err(|_| CuptiDecodeError::InvalidDeviceTable("device count overflows"))?;
-    if read_u32(table, 4) as usize != DEVICE_ENTRY_SIZE {
+    let entry_size = read_u32(table, 4) as usize;
+    if entry_size != DEVICE_ENTRY_SIZE && entry_size != DEVICE_ENTRY_SIZE_WITH_LIMITS {
         return Err(CuptiDecodeError::InvalidDeviceTable(
             "unexpected entry size",
         ));
@@ -174,17 +175,20 @@ fn decode_device_table(
         ));
     }
     let start = HEADER_SIZE + DEVICE_TABLE_HEADER;
-    let end = start + count * DEVICE_ENTRY_SIZE;
+    let end = start + count * entry_size;
     let entries = bytes
         .get(start..end)
         .ok_or(CuptiDecodeError::InvalidDeviceTable("truncated entries"))?;
     let mut devices = Vec::with_capacity(count);
-    for entry in entries.chunks_exact(DEVICE_ENTRY_SIZE) {
-        let mig = read_u32(entry, 4) & DEVICE_MIG != 0;
+    for entry in entries.chunks_exact(entry_size) {
+        let flags = read_u32(entry, 4);
+        let mig = flags & DEVICE_MIG != 0;
         devices.push(xprobe_protocol::CudaDevice {
             device_id: read_u32(entry, 0),
             uuid: format_uuid(if mig { "MIG" } else { "GPU" }, &entry[8..24]),
             gpu_uuid: mig.then(|| format_uuid("GPU", &entry[24..40])),
+            limits: (entry_size == DEVICE_ENTRY_SIZE_WITH_LIMITS && flags & DEVICE_LIMITS != 0)
+                .then(|| decode_device_limits(entry)),
         });
     }
     if devices
@@ -197,6 +201,24 @@ fn decode_device_table(
         ));
     }
     Ok((devices, end))
+}
+
+/// The `cuDeviceGetAttribute` values after a device entry's first 48 bytes.
+fn decode_device_limits(entry: &[u8]) -> xprobe_protocol::CudaDeviceLimits {
+    let value = |index: usize| read_u32(entry, DEVICE_ENTRY_SIZE + 4 * index);
+    xprobe_protocol::CudaDeviceLimits {
+        compute_capability_major: value(0),
+        compute_capability_minor: value(1),
+        multiprocessor_count: value(2),
+        warp_size: value(3),
+        max_threads_per_multiprocessor: value(4),
+        max_blocks_per_multiprocessor: value(5),
+        max_registers_per_multiprocessor: value(6),
+        max_registers_per_block: value(7),
+        max_shared_memory_per_multiprocessor: value(8),
+        max_shared_memory_per_block_optin: value(9),
+        reserved_shared_memory_per_block: value(10),
+    }
 }
 
 const fn nvtx_routing(feature_flags: u32) -> NvtxRouting {
@@ -567,7 +589,7 @@ fn decode_record(
     let (source, event_type) = decode_record_kind(kind, index, feature_flags)?;
     let timestamp_raw = read_u64(record, 0);
     // Only a start flagged as running at STOP may lack its time.
-    let unknown_start = matches!(kind, 3 | 5 | 7 | 11) && read_u32(record, 36) == START_UNKNOWN;
+    let unknown_start = matches!(kind, 3 | 5 | 7 | 11) && read_u32(record, 36) & START_UNKNOWN != 0;
     if timestamp_raw == 0 && !unknown_start {
         return Err(CuptiDecodeError::InvalidTimestamp { index, kind });
     }
@@ -620,11 +642,12 @@ fn decode_record(
             context_id: optional_unknown(read_u32(record, 24)),
             stream_id: optional_unknown(read_u32(record, 28)).map(u64::from),
             correlation_id: optional_nonzero(read_u32(record, 32)),
-            runtime_correlation_id: optional_nonzero(read_u32(record, 68)),
+            // Kernel records reuse these two fields for their resources.
+            runtime_correlation_id: optional_nonzero(read_u32(record, 68)).filter(|_| !is_kernel),
             // On GPU activity the field only marks activity running at STOP.
             callback_domain: optional_nonzero(read_u32(record, 36))
                 .filter(|_| !matches!(kind, 3..=8 | 11 | 12)),
-            callback_id: optional_nonzero(read_u32(record, 40)),
+            callback_id: optional_nonzero(read_u32(record, 40)).filter(|_| !is_kernel),
             kernel_name: is_kernel.then(|| name.to_owned()),
             kernel_name_mangled: None,
             start_ns: is_start.then_some(timestamp_ns),
@@ -633,9 +656,30 @@ fn decode_record(
             block: is_kernel.then(|| decode_dim(record, 56)).flatten(),
             bytes: is_transfer.then(|| read_split_u64(record, 44)),
             memcpy_kind: is_memcpy.then(|| decode_memcpy_kind(read_u32(record, 52))),
+            kernel_resources: (is_kernel && feature_flags & FEATURE_KERNEL_RESOURCES != 0)
+                .then(|| decode_kernel_resources(record))
+                .flatten(),
         }),
         nvtx,
         attributes,
+    })
+}
+
+/// A kernel's resources, packed into fields kernel records do not otherwise
+/// use; see `XPROBE_CUPTI_RECORD_KERNEL_RESOURCES` in the Agent header.
+fn decode_kernel_resources(record: &[u8]) -> Option<KernelResources> {
+    let flags = read_u32(record, 36);
+    if flags & RECORD_KERNEL_RESOURCES == 0 {
+        return None;
+    }
+    let packed = read_u32(record, 40);
+    let executed_kib = (flags >> 8) & 0xFF;
+    Some(KernelResources {
+        registers_per_thread: packed >> 24,
+        static_shared_memory_bytes: flags >> 16,
+        dynamic_shared_memory_bytes: packed & 0x00FF_FFFF,
+        local_memory_per_thread_bytes: read_u32(record, 68) & 0x00FF_FFFF,
+        shared_memory_executed_bytes: (executed_kib != 0).then_some(executed_kib * 1024),
     })
 }
 

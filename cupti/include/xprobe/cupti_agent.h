@@ -48,7 +48,8 @@ enum xprobe_cupti_feature {
      * created before the attach are missing or unnamed. */
     XPROBE_CUPTI_FEATURE_NVTX_ATTACHED = 1U << 11,
     /* A clock table follows the NVTX table (or the tables before it). */
-    XPROBE_CUPTI_FEATURE_CLOCK_TABLE = 1U << 12
+    XPROBE_CUPTI_FEATURE_CLOCK_TABLE = 1U << 12,
+    XPROBE_CUPTI_FEATURE_KERNEL_RESOURCES = 1U << 13
 };
 
 enum xprobe_cupti_capture_mode {
@@ -187,6 +188,18 @@ enum { XPROBE_CUPTI_MAX_DEVICES = 64 };
  * previous end: it marks the stream busy, not a measured start. */
 enum { XPROBE_CUPTI_RECORD_START_UNKNOWN = 1 };
 
+/* With XPROBE_CUPTI_FEATURE_KERNEL_RESOURCES, a kernel start or end record
+ * whose callback_domain has this bit carries the kernel's resources in fields
+ * kernel records do not otherwise use:
+ *   callback_domain bits 8-15:  shared memory carveout executed, in KiB
+ *                               (0: not reported)
+ *   callback_domain bits 16-31: static shared memory per block, bytes
+ *   callback_id bits 0-23:      dynamic shared memory per block, bytes
+ *   callback_id bits 24-31:     registers per thread
+ *   runtime_correlation_id bits 0-23: local memory per thread, bytes
+ * A kernel whose values do not fit has no bit and no resources. */
+enum { XPROBE_CUPTI_RECORD_KERNEL_RESOURCES = 2 };
+
 /* With XPROBE_CUPTI_FEATURE_DEVICE_TABLE, the header is followed by this
  * table and `device_count` entries, then the records. */
 struct xprobe_cupti_device_table {
@@ -195,6 +208,8 @@ struct xprobe_cupti_device_table {
 };
 
 enum { XPROBE_CUPTI_DEVICE_MIG = 1 };
+/* The entry's limits are valid: every cuDeviceGetAttribute call succeeded. */
+enum { XPROBE_CUPTI_DEVICE_LIMITS = 2 };
 
 struct xprobe_cupti_device_entry {
     /* The CUDA device ordinal, as in each record's device_id. */
@@ -207,6 +222,20 @@ struct xprobe_cupti_device_entry {
     /* The physical GPU's UUID (cuDeviceGetUuid), valid with the MIG flag. */
     uint8_t gpu_uuid[16];
     uint64_t reserved;
+    /* cuDeviceGetAttribute values, valid with XPROBE_CUPTI_DEVICE_LIMITS. A
+     * reader also accepts 48-byte entries, which end before these. */
+    uint32_t compute_capability_major;
+    uint32_t compute_capability_minor;
+    uint32_t multiprocessor_count;
+    uint32_t warp_size;
+    uint32_t max_threads_per_multiprocessor;
+    uint32_t max_blocks_per_multiprocessor;
+    uint32_t max_registers_per_multiprocessor;
+    uint32_t max_registers_per_block;
+    uint32_t max_shared_memory_per_multiprocessor;
+    uint32_t max_shared_memory_per_block_optin;
+    uint32_t reserved_shared_memory_per_block;
+    uint32_t reserved_limits;
 };
 
 struct xprobe_cupti_record {

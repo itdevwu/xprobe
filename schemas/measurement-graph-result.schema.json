@@ -305,6 +305,17 @@
             "null"
           ]
         },
+        "limits": {
+          "description": "The device attributes a theoretical occupancy needs, from\n`cuDeviceGetAttribute`; absent when the driver did not report them.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CudaDeviceLimits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "uuid": {
           "description": "`GPU-…`, or `MIG-…` for a MIG instance, as `nvidia-smi -L` prints.",
           "type": "string"
@@ -314,6 +325,84 @@
       "required": [
         "device_id",
         "uuid"
+      ]
+    },
+    "CudaDeviceLimits": {
+      "description": "Per-device limits from `cuDeviceGetAttribute`. Under MIG they describe\nthe instance.",
+      "type": "object",
+      "properties": {
+        "compute_capability_major": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "compute_capability_minor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_blocks_per_multiprocessor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_registers_per_block": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_registers_per_multiprocessor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_shared_memory_per_block_optin": {
+          "description": "Bytes a block can use after opting in.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_shared_memory_per_multiprocessor": {
+          "description": "Bytes.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_threads_per_multiprocessor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "multiprocessor_count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "reserved_shared_memory_per_block": {
+          "description": "Bytes the driver reserves for each block.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "warp_size": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "compute_capability_major",
+        "compute_capability_minor",
+        "multiprocessor_count",
+        "warp_size",
+        "max_threads_per_multiprocessor",
+        "max_blocks_per_multiprocessor",
+        "max_registers_per_multiprocessor",
+        "max_registers_per_block",
+        "max_shared_memory_per_multiprocessor",
+        "max_shared_memory_per_block_optin",
+        "reserved_shared_memory_per_block"
       ]
     },
     "CudaEvent": {
@@ -405,6 +494,17 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "kernel_resources": {
+          "description": "A kernel's registers, shared and local memory as CUPTI reported them,\non kernel start and end events.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KernelResources"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "memcpy_kind": {
@@ -894,6 +994,51 @@
         "tracepoint",
         "syscall",
         "usdt"
+      ]
+    },
+    "KernelResources": {
+      "description": "What one kernel launch used, from its CUPTI kernel activity record.",
+      "type": "object",
+      "properties": {
+        "dynamic_shared_memory_bytes": {
+          "description": "Dynamic shared memory per block requested at launch, in bytes.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "local_memory_per_thread_bytes": {
+          "description": "Local memory per thread, in bytes; nonzero when the compiler placed\ndata in local memory, such as spilled registers or local arrays.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "registers_per_thread": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "shared_memory_executed_bytes": {
+          "description": "The shared memory carveout per SM the launch ran with, in bytes, when\nCUPTI reported it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "static_shared_memory_bytes": {
+          "description": "Static shared memory per block, in bytes.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "registers_per_thread",
+        "static_shared_memory_bytes",
+        "dynamic_shared_memory_bytes",
+        "local_memory_per_thread_bytes"
       ]
     },
     "LatencyRank": {

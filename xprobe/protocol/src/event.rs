@@ -131,6 +131,28 @@ pub struct CudaEvent {
     pub block: Option<Dim3>,
     pub bytes: Option<u64>,
     pub memcpy_kind: Option<MemcpyKind>,
+    /// A kernel's registers, shared and local memory as CUPTI reported them,
+    /// on kernel start and end events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_resources: Option<KernelResources>,
+}
+
+/// What one kernel launch used, from its CUPTI kernel activity record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelResources {
+    pub registers_per_thread: u32,
+    /// Static shared memory per block, in bytes.
+    pub static_shared_memory_bytes: u32,
+    /// Dynamic shared memory per block requested at launch, in bytes.
+    pub dynamic_shared_memory_bytes: u32,
+    /// Local memory per thread, in bytes; nonzero when the compiler placed
+    /// data in local memory, such as spilled registers or local arrays.
+    pub local_memory_per_thread_bytes: u32,
+    /// The shared memory carveout per SM the launch ran with, in bytes, when
+    /// CUPTI reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_memory_executed_bytes: Option<u32>,
 }
 
 #[derive(
