@@ -91,7 +91,7 @@ xprobe measure --pid 4242 --trigger-idle-ms 10 --pre-ms 50 --post-ms 50 \
 
 ### Pipe into one-off scripts & RSI loops
 
-When stdout is piped, every command emits one JSON object alongside raw trace files and a `.manifest.json` (`CLOCK_MONOTONIC` window, UTC `wall_clock` anchors, and `cuda_devices` GPU UUIDs):
+When stdout is piped, every command emits one JSON object alongside raw trace files and a `.manifest.json` (`CLOCK_MONOTONIC` window, UTC `wall_clock` anchors, and `cuda_devices` UUIDs and limits):
 
 ```bash
 # Capture once, diff metrics across iterations, or join traces in Python
@@ -116,10 +116,10 @@ Because concurrent captures on one host share `CLOCK_MONOTONIC`, you can also jo
 | `validate` | Dry-run selectors, policies, or graph specs without attaching |
 | `measure` | Capture latency pairs, measurement graphs, inventories, triggers, or offline `--input` traces |
 
-- **Live CUDA attach**: `measure --pid` automatically loads the matching CUDA 12 or 13 CUPTI Agent via ptrace (requires same mount namespace and ptrace permission), reports the injection on stderr and in JSON, disables collection on stop, and leaves the `.so` mapped for safe reuse.
-- **NVTX ranges**: `measure` attaches to a running target's NVTX libraries, so `torch.cuda.nvtx` and ASCII names work without a restart. Strings registered (the Python `nvtx` package, NVTX3 `registered_string`) and domains created before the attach have no name; to name them, start the target with `NVTX_INJECTION64_PATH` set to the Agent.
-- **CUDA Graph replays**: `cuda:graph_start|graph_end` time each replay as a whole at a fraction of kernel tracing's cost; start the target with `XPROBE_CUPTI_GRAPH_TRACE=1` and `CUDA_INJECTION64_PATH` set to the Agent, since CUPTI traces only graphs instantiated after it starts.
-- **Clock safety**: GPU-only durations work on all supported CUDA majors; cross CPU/GPU subtraction enforces runtime clock alignment and returns `CLOCK_ALIGNMENT_FAILED` instead of silently mixing unaligned clocks.
+- **Live CUDA attach**: `measure --pid` loads the matching CUDA 12 or 13 CUPTI Agent via ptrace (same mount namespace and ptrace permission required), stops collection logically, and leaves the `.so` mapped for reuse.
+- **NVTX ranges**: attaches live to running NVTX libraries (ASCII names work without a restart; pre-registered strings and pre-existing domains need `NVTX_INJECTION64_PATH` at startup).
+- **CUDA Graph replays**: `cuda:graph_start|graph_end` times each replay as a whole at low overhead; requires `XPROBE_CUPTI_GRAPH_TRACE=1` and `CUDA_INJECTION64_PATH` at startup.
+- **Clocks**: GPU-only spans work on all supported CUDA majors; cross CPU/GPU subtraction checks runtime clock alignment and returns `CLOCK_ALIGNMENT_FAILED` if unaligned.
 
 ## 📋 Support
 
@@ -134,7 +134,7 @@ Because concurrent captures on one host share `CLOCK_MONOTONIC`, you can also jo
 
 ## 🧪 Datasets
 
-- **[AI Optimizing AI Infra](https://huggingface.co/datasets/itdevwu/ai-optimizing-ai-infra)** (CC BY 4.0) — 30 untrimmed CPU and GPU performance engineering sessions in [ATIF-v1.6](https://github.com/laude-institute/harbor) across vLLM, SGLang, PyTorch, Diffusers, Triton, and host eBPF/Python workloads, captured across multiple coding-agent harnesses ([interactive report](https://docs.itdevwu.com/xprobe/reports/ai-optimizing-ai-infra.html) · [Hugging Face](https://huggingface.co/datasets/itdevwu/ai-optimizing-ai-infra)).
+- **[AI Optimizing AI Infra](https://huggingface.co/datasets/itdevwu/ai-optimizing-ai-infra)** (CC BY 4.0) — 30 untrimmed CPU and GPU performance engineering sessions in [ATIF-v1.6](https://github.com/laude-institute/harbor) across vLLM, SGLang, PyTorch, Diffusers, Triton, and host eBPF/Python workloads ([Report](https://docs.itdevwu.com/xprobe/reports/ai-optimizing-ai-infra.html)).
 
 ## 📚 Documentation
 
@@ -151,4 +151,4 @@ Full documentation: [English](https://docs.itdevwu.com/en/xprobe) · [中文](ht
 - [Releasing](docs/releasing.md)
 - [JSON Schemas](schemas/)
 
-Implemented behavior is defined by code, tests, and schemas. Licensed under Apache-2.0. README visuals embed subsets of [Maple Mono](https://github.com/subframe7536/maple-font) and [Geist](https://vercel.com/font) (SIL OFL-1.1).
+Licensed under Apache-2.0. README visuals embed subsets of [Maple Mono](https://github.com/subframe7536/maple-font) and [Geist](https://vercel.com/font) (SIL OFL-1.1).
