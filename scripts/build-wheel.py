@@ -61,15 +61,15 @@ def metadata(version: str, readme: str) -> str:
         "Metadata-Version: 2.1",
         f"Name: {NAME}",
         f"Version: {version}",
-        "Summary: Find out why your CPU, Python, or CUDA process is slow in two "
-        "commands: a bounded Linux profiler for AI coding agents.",
+        "Summary: Live Linux CPU, Python, syscall, and CUDA profiler for AI "
+        "agents and engineers.",
         "Home-page: https://github.com/itdevwu/xprobe",
         "Author: itdevwu",
         "License: Apache-2.0",
         f"Keywords: {KEYWORDS}",
         "Requires-Python: >=3.8",
         "Project-URL: Source, https://github.com/itdevwu/xprobe",
-        "Project-URL: Documentation, https://github.com/itdevwu/xprobe/tree/master/docs",
+        "Project-URL: Documentation, https://docs.itdevwu.com/en/xprobe",
         "Project-URL: Issues, https://github.com/itdevwu/xprobe/issues",
         "Project-URL: Changelog, https://github.com/itdevwu/xprobe/releases",
         *(f"Classifier: {classifier}" for classifier in CLASSIFIERS),
