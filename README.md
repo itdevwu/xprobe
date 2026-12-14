@@ -1,5 +1,10 @@
 <div align="center">
-  <h1>xprobe</h1>
+  <h1>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/xprobe-wordmark-dark.svg">
+      <img src="docs/assets/xprobe-wordmark-light.svg" alt="xprobe" width="240">
+    </picture>
+  </h1>
   <p><strong>Minimizing friction on the path to RSI.</strong></p>
   <p>Live Linux CPU, Python, syscall, and CUDA profiler for AI agents and engineers.</p>
   <p>
