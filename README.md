@@ -35,9 +35,9 @@ Traditional profilers are built for human eyes and GUIs: bulky traces, slow expo
 | Wait & trigger on rare GPU idle bubbles / stream gaps / spikes | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Direct JSON / JSONL output for one-off scripts & RSI loops | ✅ | ❌ | ⚠️ | ❌ | ⚠️ |
 | Multi-process & multi-GPU timeline alignment / rank budgets | ✅ | ⚠️ | ❌ | ✅ | ⚠️ |
-| Visual GUI / kernel roofline & hardware counters | ❌<sup>2</sup> | ❌ | ❌ | ✅ | ✅ |
+| Visual GUI / kernel roofline & hardware counters | ⚠️<sup>2</sup> | ❌ | ❌ | ✅ | ✅ |
 
-<sub>1. CPU, CPython stacks/GIL, syscalls, uprobes, CUDA kernels/copies/APIs, and NVTX ranges attach live (NVTX strings and domains registered before the attach stay unnamed); whole-graph CUDA Graph timing requires the Agent at startup.<br>2. Once a bottleneck is isolated inside a single GPU kernel or needs GUI inspection, hand off to `ncu` or `nsys`.</sub>
+<sub>1. CPU, CPython stacks/GIL, syscalls, uprobes, CUDA kernels/copies/APIs, and NVTX ranges attach live (NVTX strings and domains registered before the attach stay unnamed); whole-graph CUDA Graph timing requires the Agent at startup.<br>2. `--format chrome` opens as a timeline in Perfetto or `chrome://tracing`; for hardware counters and roofline inside one kernel, use `ncu`.</sub>
 
 ## 📦 Install
 
@@ -128,7 +128,7 @@ Because concurrent captures on one host share `CLOCK_MONOTONIC`, you can also jo
 | Platform | Linux x86_64, glibc 2.28+ (RHEL 8, Ubuntu 20.04, Debian 11, and newer), CUDA/CUPTI 12.x & 13.x |
 | Python | External CPython 3.9–3.14 stacks, GIL holder, blocked native waits, and GC USDT |
 | CPU & Linux | PID-scoped perf callchains (ELF + perf-map), uprobes (symbol/C++/offset), syscalls, tracepoints |
-| GPU & CUDA | Runtime/Driver APIs (`cuda:launch_api`), kernels, memcpy (`pageable`/`pinned`), memset, whole CUDA Graphs (`cuda:graph_start\|graph_end`), NVTX v2/v3 ranges with domains |
+| GPU & CUDA | Runtime/Driver APIs (`cuda:launch_api`), kernels (registers, shared/local memory), memcpy (`pageable`/`pinned`), memset, whole CUDA Graphs (`cuda:graph_start\|graph_end`), NVTX v2/v3 ranges with domains |
 | Modes | Exact pairs, 8-edge measurement graphs, coarse aggregates, triggered ring capture, `--triage` snapshot |
 | Correlation | `exact`, `stack-nested`, `stream-order`, `first-after`, `nearest` |
 
