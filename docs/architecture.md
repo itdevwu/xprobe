@@ -100,7 +100,7 @@ Single-edge and measurement-graph live runs share one capture loop (attach, poll
 | `stack-nested` | Per-thread LIFO host entry/return | high |
 | `stream-order` | Activity end to next kernel, copy, or memset start on the same device/context/stream | high |
 
-Live event captures write Event JSONL plus `<artifact>.manifest.json` (schema `1.0`) recording target identity, `CLOCK_MONOTONIC` window, `wall_clock` UTC anchors (`xprobe/core/src/clock.rs`), `all_gpu_activity`, `cuda_devices` UUIDs, losses, and SHA-256 (`--format chrome` requires `--events-out` and writes no manifest). Offline `measure --input` verifies the manifest and re-correlates deterministically.
+Live event captures write Event JSONL plus `<artifact>.manifest.json` (schema `1.0`) recording target identity, `CLOCK_MONOTONIC` window, `wall_clock` UTC anchors (`xprobe/core/src/clock.rs`), `all_gpu_activity`, `cuda_devices` UUIDs and device limits, losses, and SHA-256 (`--format chrome` requires `--events-out` and writes no manifest). Offline `measure --input` verifies the manifest and re-correlates deterministically.
 
 ### Schema versions & errors
 - **Schema `3.0`**: `MeasurementResult`, `AggregateInventoryResult`, `MeasurementGraphSpec`/`ValidationResult`/`Result`, `PythonSampleResult`, `TriageResult`, `TriggerResult`.
