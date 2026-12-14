@@ -37,7 +37,7 @@ Traditional profilers are built for human eyes and GUIs: bulky traces, slow expo
 | Multi-process & multi-GPU timeline alignment / rank budgets | ✅ | ⚠️ | ❌ | ✅ | ⚠️ |
 | Visual GUI / kernel roofline & hardware counters | ⚠️<sup>2</sup> | ❌ | ❌ | ✅ | ✅ |
 
-<sub>1. CPU, CPython stacks/GIL, syscalls, uprobes, CUDA kernels/copies/APIs, and NVTX ranges attach live (NVTX strings and domains registered before the attach stay unnamed); whole-graph CUDA Graph timing requires the Agent at startup.<br>2. `--format chrome` opens as a timeline in Perfetto or `chrome://tracing`; for hardware counters and roofline inside one kernel, use `ncu`.</sub>
+<sub>1. CPU, CPython stacks/GIL, syscalls, uprobes, CUDA kernels/copies/APIs, and NVTX ranges attach live (NVTX strings and domains registered before the attach stay unnamed); whole-graph CUDA Graph timing requires the Agent at startup.<br>2. `--format chrome` opens as a timeline in Perfetto or `chrome://tracing`, with each kernel's grid, block, registers, and shared/local memory in its args; for hardware counters and roofline inside one kernel, use `ncu`.</sub>
 
 ## 📦 Install
 
