@@ -302,7 +302,7 @@ Results follow `schemas/trigger-result.schema.json` (schema `3.0`).
 
 ### Artifacts and offline input
 
-- A live capture always writes the full capture with mode `0600`, to `--events-out PATH` or a private mode-`0700` temporary directory. The default format is JSONL; `--format chrome` requires `--events-out` and writes Chrome Trace Event Format without a `.manifest.json`.
+- A live capture always writes the full capture with mode `0600`, to `--events-out PATH` or a private mode-`0700` temporary directory. The default format is JSONL; `--format chrome` requires `--events-out` and writes Chrome Trace Event Format without a `.manifest.json`; kernel events carry `grid`, `block`, and `kernel_resources` in their args.
 - Beside every Event JSONL, xprobe writes `<artifact>.manifest.json` (`schemas/capture-manifest.schema.json`, schema `1.0`) with the target identity, the `CLOCK_MONOTONIC` window, selectors, `all_gpu_activity`, `peer_copies`, losses, `cuda_devices` UUIDs and limits, `wall_clock` UTC start and end anchors (each between two monotonic reads, with `uncertainty_ns`), size, and SHA-256.
 - If correlation, clock, drop, or capacity checks fail after collection, the artifact is still written and its path is in the JSON error. `TRACE_EXPORT_FAILED` keeps the original error code in `details`.
 - `--input` accepts the CUPTI ABI binary, host-capture JSON, or Event JSONL. Several `--input` files are merged after rejecting mixed targets (one PID with different start times) and duplicate event content.

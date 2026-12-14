@@ -66,7 +66,7 @@ pub fn events_to_chrome_trace(events: &[Event]) -> Result<String, serde_json::Er
 
 fn chrome_event(event: &Event) -> Value {
     let cuda = event.cuda.as_ref();
-    json!({
+    let mut value = json!({
         "name": event_name(event),
         "cat": event_category(&event.source),
         "ph": "i",
@@ -86,7 +86,25 @@ fn chrome_event(event: &Event) -> Value {
             "nvtx": event.nvtx,
             "attributes": event.attributes,
         }
-    })
+    });
+    // Kernel launch geometry and resources, only on events that have them.
+    if let Some(cuda) = cuda {
+        let args = &mut value["args"];
+        for (key, field) in [
+            ("grid", serde_json::to_value(&cuda.grid)),
+            ("block", serde_json::to_value(&cuda.block)),
+            (
+                "kernel_resources",
+                serde_json::to_value(cuda.kernel_resources),
+            ),
+        ] {
+            let field = field.expect("CUDA event fields serialize");
+            if !field.is_null() {
+                args[key] = field;
+            }
+        }
+    }
+    value
 }
 
 fn event_name(event: &Event) -> &str {
@@ -213,6 +231,70 @@ mod tests {
         assert_eq!(document["traceEvents"][0]["ph"], "i");
         assert_eq!(document["traceEvents"][0]["ts"], 10);
         assert_eq!(document["traceEvents"][0]["args"]["timestamp_ns"], 10_999);
+        assert!(
+            document["traceEvents"][0]["args"]
+                .get("kernel_resources")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn chrome_trace_args_carry_kernel_geometry_and_resources() {
+        let resources = xprobe_protocol::KernelResources {
+            registers_per_thread: 64,
+            static_shared_memory_bytes: 0,
+            dynamic_shared_memory_bytes: 49_152,
+            local_memory_per_thread_bytes: 0,
+            shared_memory_executed_bytes: Some(102_400),
+        };
+        let event = Event {
+            schema_version: SchemaVersion::current(),
+            session_id: "xp_test".to_owned(),
+            event_id: "evt_0".to_owned(),
+            sequence: 0,
+            source: EventSource::CuptiActivity,
+            event_type: EventType::GpuKernelStart,
+            pid: 1234,
+            tid: 1234,
+            cpu: None,
+            timestamp_raw: 10,
+            timestamp_ns: 10,
+            clock_domain: ClockDomain::Cupti,
+            timestamp_error_ns: None,
+            process_start_time: None,
+            host: None,
+            cuda: Some(xprobe_protocol::CudaEvent {
+                device_id: Some(0),
+                context_id: Some(1),
+                stream_id: Some(7),
+                correlation_id: Some(5),
+                runtime_correlation_id: None,
+                callback_domain: None,
+                callback_id: None,
+                kernel_name: Some("gemm".to_owned()),
+                kernel_name_mangled: None,
+                start_ns: Some(10),
+                end_ns: None,
+                grid: Some(xprobe_protocol::Dim3 { x: 64, y: 1, z: 1 }),
+                block: Some(xprobe_protocol::Dim3 { x: 128, y: 1, z: 1 }),
+                bytes: None,
+                memcpy_kind: None,
+                kernel_resources: Some(resources),
+            }),
+            nvtx: None,
+            attributes: BTreeMap::new(),
+        };
+
+        let output = events_to_chrome_trace(&[event]).expect("trace must serialize");
+        let document: serde_json::Value = serde_json::from_str(&output).expect("trace JSON");
+        let args = &document["traceEvents"][0]["args"];
+        assert_eq!(args["grid"]["x"], 64);
+        assert_eq!(args["block"]["x"], 128);
+        assert_eq!(args["kernel_resources"]["registers_per_thread"], 64);
+        assert_eq!(
+            args["kernel_resources"]["shared_memory_executed_bytes"],
+            102_400
+        );
     }
 }
 
