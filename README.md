@@ -127,6 +127,10 @@ Because concurrent captures on one host share `CLOCK_MONOTONIC`, you can also jo
 | Modes | Exact pairs, 8-edge measurement graphs, coarse aggregates, triggered ring capture, `--triage` snapshot |
 | Correlation | `exact`, `stack-nested`, `stream-order`, `first-after`, `nearest` |
 
+## 🧪 Datasets
+
+- **[AI Optimizing AI Infra](https://huggingface.co/datasets/itdevwu/ai-optimizing-ai-infra)** (CC BY 4.0) — 30 untrimmed CPU and GPU performance engineering sessions in [ATIF-v1.6](https://github.com/laude-institute/harbor) across vLLM, SGLang, PyTorch, Diffusers, Triton, and host eBPF/Python workloads, captured across multiple coding-agent harnesses ([interactive report](https://docs.itdevwu.com/xprobe/reports/ai-optimizing-ai-infra.html) · [Hugging Face](https://huggingface.co/datasets/itdevwu/ai-optimizing-ai-infra)).
+
 ## 📚 Documentation
 
 Full documentation: [English](https://docs.itdevwu.com/en/xprobe) · [中文](https://docs.itdevwu.com/xprobe)
@@ -137,6 +141,7 @@ Full documentation: [English](https://docs.itdevwu.com/en/xprobe) · [中文](ht
 - [Architecture](docs/architecture.md)
 - [CUPTI agent and injection](docs/cupti-agent.md)
 - [Benchmarks](docs/benchmarks.md)
+- [Datasets (Hugging Face)](https://huggingface.co/datasets/itdevwu/ai-optimizing-ai-infra)
 - [Development and hardware tests](docs/development.md)
 - [Releasing](docs/releasing.md)
 - [JSON Schemas](schemas/)
