@@ -16,6 +16,7 @@ pub mod python_layout;
 pub mod python_sampling;
 pub mod resolve;
 pub mod syscall_aggregate;
+pub mod syscalls;
 pub mod thread_time;
 pub mod triage;
 mod usdt;
