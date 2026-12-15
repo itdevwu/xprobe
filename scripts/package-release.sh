@@ -8,7 +8,13 @@ version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
 [[ -n "${version}" ]] || { echo "workspace version was not found" >&2; exit 1; }
 
 dist_dir=${XPROBE_DIST_DIR:-dist}
-package="xprobe-${version}-linux-x86_64"
+# Packages are built natively, so the host names the architecture.
+case $(uname -m) in
+  x86_64|amd64) arch=x86_64 ;;
+  aarch64|arm64) arch=aarch64 ;;
+  *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+package="xprobe-${version}-linux-${arch}"
 stage="${dist_dir}/${package}"
 agent_cuda12=${XPROBE_CUPTI_AGENT_CUDA12:-build/cuda12/cupti/libxprobe-cupti.so}
 agent_cuda13=${XPROBE_CUPTI_AGENT_CUDA13:-build/cuda13/cupti/libxprobe-cupti.so}

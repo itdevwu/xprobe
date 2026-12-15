@@ -14,7 +14,11 @@ version=${1#v}
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 repository=${XPROBE_RELEASE_REPOSITORY:-itdevwu/xprobe}
-package=xprobe-${version}-linux-x86_64
+case $(uname -m) in
+  aarch64|arm64) arch=aarch64 ;;
+  *) arch=x86_64 ;;
+esac
+package=xprobe-${version}-linux-${arch}
 release_url=https://github.com/${repository}/releases/download/v${version}
 temporary=$(mktemp -d)
 trap 'rm -rf "${temporary}"' EXIT HUP INT TERM
