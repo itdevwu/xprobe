@@ -88,9 +88,11 @@ pub fn run() -> Result<CapabilityReport, DoctorError> {
     let cuda_available = nvidia_driver.status == CheckStatus::Available
         && cuda_driver.status == CheckStatus::Available
         && cupti.status == CheckStatus::Available;
-    let runtime_injection = cfg!(all(target_os = "linux", target_arch = "x86_64"))
-        && (has_capability(effective_capabilities, CAP_SYS_PTRACE)
-            || ptrace_scope.status == CheckStatus::Available);
+    let runtime_injection = cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) && (has_capability(effective_capabilities, CAP_SYS_PTRACE)
+        || ptrace_scope.status == CheckStatus::Available);
 
     let checks = SystemChecks {
         btf,
