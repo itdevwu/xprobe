@@ -65,7 +65,7 @@ CPU sampling, syscall aggregation, and measurement graphs each have their own va
 
 ### Host eBPF (`bpf/`, `xprobe/collector`)
 - **Uprobes**: one PID-scoped `uprobe`/`uretprobe` per unique endpoint.
-- **Syscalls**: shared raw `sys_enter`/`sys_exit` links filtering PID and up to two x86_64 syscall numbers before reading the six scalar ABI registers (entry) and return value (exit). Pointer arguments are never dereferenced.
+- **Syscalls**: shared raw `sys_enter`/`sys_exit` links filtering PID and up to two syscall numbers before reading the six scalar ABI registers (entry) and return value (exit), through the build architecture's `pt_regs` layout (x86_64 or arm64). Names and numbers come from one per-architecture table in `xprobe/core/src/syscalls.rs`. Pointer arguments are never dereferenced.
 - **Tracepoints & CPython GC USDT**: record identity and timestamps only; both endpoint links attach before arming so setup events cannot leak in.
 - **Syscall aggregate**: PID-filtered raw entry/exit programs aggregating into a fixed LRU in-flight map and per-CPU hash map, merged in userspace with selector hints.
 - Rust ownership detaches all links on every return path.
@@ -80,7 +80,7 @@ CPU sampling, syscall aggregation, and measurement graphs each have their own va
   - **Exact**: records matching events up to `--max-events` and returns contiguous deltas on `SNAPSHOT`/`STOP`.
   - **Aggregate**: updates a fixed `--max-groups` hash table in the Agent for kernel, memcpy (with `src_memory`/`dst_memory`), and memset summaries.
   - **Ring (`--trigger-*`)**: keeps the newest `--max-events` records in a ring protected by per-slot CAS ownership bits while the CLI evaluates device idle, stream gap, activity duration, or CUDA edge latency spans on each snapshot and writes `--pre-ms`/`--post-ms` windows around firing spans.
-- Online injection uses Linux x86_64 ptrace (same mount namespace required) to remotely call `malloc`, `free`, `dlopen`, `dlsym`, and `xprobe_cupti_agent_start`, restoring registers and touched stack words on every path. `STOP`/`CLOSE` disable CUPTI logically without ever calling `dlclose`.
+- Online injection uses Linux x86_64 or aarch64 ptrace (same mount namespace required) to remotely call `malloc`, `free`, `dlopen`, `dlsym`, and `xprobe_cupti_agent_start`, restoring registers and touched stack words on every path. The calls run on a thread stopped inside a system call, where the calling convention leaves caller-saved vector registers dead, so only general registers need restoring. `STOP`/`CLOSE` disable CUPTI logically without ever calling `dlclose`.
 - Activity timestamps normalize to `CLOCK_MONOTONIC` when runtime alignment is verified; otherwise GPU-only spans stay in the `cupti` clock and cross CPU/GPU subtraction fails with `CLOCK_ALIGNMENT_FAILED`.
 - NVTX ranges are routed either from startup (`NVTX_INJECTION64_PATH`) or by attaching the target's NVTX libraries when capture starts, which cannot name strings or domains registered before then; see [NVTX ranges](cupti-agent.md#nvtx-ranges).
 - Whole-graph CUDA Graph tracing requires the Agent at startup with `XPROBE_CUPTI_GRAPH_TRACE=1`, so it can trace every graph the target instantiates; see [CUDA Graph tracing](cupti-agent.md#cuda-graph-tracing).
