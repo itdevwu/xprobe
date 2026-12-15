@@ -99,7 +99,9 @@ struct xprobe_raw_tracepoint_context {
     __u64 arguments[2];
 };
 
-struct xprobe_x86_64_registers {
+/* The kernel's struct pt_regs up to the fields read here. */
+#if defined(__TARGET_ARCH_x86)
+struct xprobe_registers {
     __u64 r15;
     __u64 r14;
     __u64 r13;
@@ -122,6 +124,30 @@ struct xprobe_x86_64_registers {
     __u64 sp;
     __u64 ss;
 };
+#define XPROBE_SYSCALL_ARGUMENTS(registers)                                    \
+    {(registers).di, (registers).si, (registers).dx,                           \
+     (registers).r10, (registers).r8, (registers).r9}
+#define XPROBE_SYSCALL_NUMBER(registers) ((__s64)(registers).orig_ax)
+#elif defined(__TARGET_ARCH_arm64)
+/* x0 still holds the first argument at sys_enter; syscallno is an s32 after
+ * orig_x0 (little-endian). */
+struct xprobe_registers {
+    __u64 regs[31];
+    __u64 sp;
+    __u64 pc;
+    __u64 pstate;
+    __u64 orig_x0;
+    __s32 syscallno;
+    __u32 unused;
+};
+#define XPROBE_SYSCALL_ARGUMENTS(registers)                                    \
+    {(registers).regs[0], (registers).regs[1], (registers).regs[2],            \
+     (registers).regs[3], (registers).regs[4], (registers).regs[5]}
+#define XPROBE_SYSCALL_NUMBER(registers) ((__s64)(registers).syscallno)
+#else
+#error "xprobe's eBPF program supports x86_64 and arm64"
+#endif
+
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -361,8 +387,7 @@ int xprobe_handle_syscall_entry(struct xprobe_raw_tracepoint_context *context)
     __u32 key = 0;
     struct xprobe_linux_config *current =
         bpf_map_lookup_elem(&linux_config, &key);
-    struct xprobe_x86_64_registers registers;
-    __u64 values[6];
+    struct xprobe_registers registers;
     __s64 syscall_number = (__s64)context->arguments[1];
     __u32 probe_id;
 
@@ -377,13 +402,11 @@ int xprobe_handle_syscall_entry(struct xprobe_raw_tracepoint_context *context)
         xprobe_count_linux_drop();
         return 0;
     }
-    values[0] = registers.di;
-    values[1] = registers.si;
-    values[2] = registers.dx;
-    values[3] = registers.r10;
-    values[4] = registers.r8;
-    values[5] = registers.r9;
-    return xprobe_emit_linux_event(probe_id, values);
+    {
+        __u64 values[6] = XPROBE_SYSCALL_ARGUMENTS(registers);
+
+        return xprobe_emit_linux_event(probe_id, values);
+    }
 }
 
 SEC("raw_tracepoint")
@@ -392,7 +415,7 @@ int xprobe_handle_syscall_exit(struct xprobe_raw_tracepoint_context *context)
     __u32 key = 0;
     struct xprobe_linux_config *current =
         bpf_map_lookup_elem(&linux_config, &key);
-    struct xprobe_x86_64_registers registers;
+    struct xprobe_registers registers;
     __u64 values[6] = {};
     __u32 probe_id;
 
@@ -404,7 +427,7 @@ int xprobe_handle_syscall_exit(struct xprobe_raw_tracepoint_context *context)
         return 0;
     }
     probe_id = xprobe_syscall_probe_id(current->syscall_exit_numbers,
-                                       (__s64)registers.orig_ax);
+                                       XPROBE_SYSCALL_NUMBER(registers));
     if (!probe_id)
         return 0;
     values[0] = context->arguments[1];
