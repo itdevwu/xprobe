@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn normalizes_known_syscalls_and_selector_hints() {
         let group = normalize_group(&RawSyscallGroup {
-            syscall_number: 9,
+            syscall_number: crate::syscalls::number("mmap").unwrap(),
             count: 4,
             errors: 1,
             total_duration_ns: 100,

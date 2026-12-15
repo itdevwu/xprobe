@@ -11,13 +11,13 @@ find_path(
   XPROBE_CUPTI_INCLUDE_DIR
   NAMES cupti.h
   HINTS "$ENV{CUDA_PATH}" "$ENV{CUDA_HOME}" "/usr/local/cuda"
-  PATH_SUFFIXES include targets/x86_64-linux/include
+  PATH_SUFFIXES include targets/x86_64-linux/include targets/sbsa-linux/include
 )
 find_library(
   XPROBE_CUPTI_LIBRARY
   NAMES cupti
   HINTS "$ENV{CUDA_PATH}" "$ENV{CUDA_HOME}" "/usr/local/cuda"
-  PATH_SUFFIXES lib64 targets/x86_64-linux/lib
+  PATH_SUFFIXES lib64 targets/x86_64-linux/lib targets/sbsa-linux/lib
 )
 
 target_include_directories(
