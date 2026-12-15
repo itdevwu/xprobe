@@ -541,14 +541,14 @@ impl RemoteProcess {
         }
         let registers = arch::call_registers(&saved, function, arguments, frame.stack_pointer);
         if let Err(source) = ptrace::setregs(self.pid, registers) {
-            self.restore_call_state(frame.return_slot, saved_stack, saved)?;
+            self.restore_call_state(frame.return_slot, saved_stack, &saved)?;
             return Err(InjectError::Operation {
                 operation: "write target registers",
                 source,
             });
         }
         if let Err(source) = ptrace::cont(self.pid, None) {
-            self.restore_call_state(frame.return_slot, saved_stack, saved)?;
+            self.restore_call_state(frame.return_slot, saved_stack, &saved)?;
             return Err(InjectError::Operation {
                 operation: "continue target for remote call",
                 source,
@@ -571,7 +571,7 @@ impl RemoteProcess {
         if matches!(&execution, Err(InjectError::TimedOut)) {
             self.ensure_stopped()?;
         }
-        self.restore_call_state(frame.return_slot, saved_stack, saved)?;
+        self.restore_call_state(frame.return_slot, saved_stack, &saved)?;
         execution
     }
 
@@ -579,12 +579,12 @@ impl RemoteProcess {
         &self,
         return_slot: Option<u64>,
         saved_stack: [u8; 8],
-        saved_registers: arch::Registers,
+        saved_registers: &arch::Registers,
     ) -> Result<(), InjectError> {
         if let Some(address) = return_slot {
             self.write_memory(address, &saved_stack)?;
         }
-        ptrace::setregs(self.pid, saved_registers).map_err(|source| InjectError::Operation {
+        ptrace::setregs(self.pid, *saved_registers).map_err(|source| InjectError::Operation {
             operation: "restore target registers",
             source,
         })
