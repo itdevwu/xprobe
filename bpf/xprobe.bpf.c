@@ -129,8 +129,8 @@ struct xprobe_registers {
      (registers).r10, (registers).r8, (registers).r9}
 #define XPROBE_SYSCALL_NUMBER(registers) ((__s64)(registers).orig_ax)
 #elif defined(__TARGET_ARCH_arm64)
-/* x0 still holds the first argument at sys_enter; syscallno is an s32 after
- * orig_x0 (little-endian). */
+/* The first argument is orig_x0, as the kernel's syscall_get_arguments and
+ * libbpf read it; syscallno is an s32 after it (little-endian). */
 struct xprobe_registers {
     __u64 regs[31];
     __u64 sp;
@@ -141,7 +141,7 @@ struct xprobe_registers {
     __u32 unused;
 };
 #define XPROBE_SYSCALL_ARGUMENTS(registers)                                    \
-    {(registers).regs[0], (registers).regs[1], (registers).regs[2],            \
+    {(registers).orig_x0, (registers).regs[1], (registers).regs[2],            \
      (registers).regs[3], (registers).regs[4], (registers).regs[5]}
 #define XPROBE_SYSCALL_NUMBER(registers) ((__s64)(registers).syscallno)
 #else
