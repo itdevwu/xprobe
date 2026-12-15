@@ -146,6 +146,24 @@ def main() -> None:
         kernels = json.loads(read("graph-trace-kernels.json"))
         assert kernels["ok"] is True, kernels
         assert kernels["collection"]["observed_activities"] > 0, kernels["collection"]
+        # After graph captures turned graph tracing off, a kernel capture
+        # records every node: each launch inside the window (not one cut by
+        # its edges) has all 24 node kernels under its correlation ID.
+        node_kernels = json.loads(read("graph-trace-node-kernels.json"))
+        assert node_kernels["ok"] is True, node_kernels
+        launches: dict[int, list[int]] = {}
+        for line in read("graph-trace-node-kernels.jsonl").splitlines():
+            event = json.loads(line)
+            cuda = event.get("cuda") or {}
+            if event["event_type"] == "gpu_kernel_start" and "xprobe_graph_node_kernel" in (
+                cuda.get("kernel_name") or ""
+            ):
+                launches.setdefault(cuda["correlation_id"], []).append(event["timestamp_ns"])
+        ordered = sorted(launches, key=lambda launch: min(launches[launch]))
+        inner = ordered[1:-1]
+        assert len(inner) >= 3, f"{len(ordered)} graph launches in the kernel capture"
+        partial = {launch: len(launches[launch]) for launch in inner if len(launches[launch]) != 24}
+        assert not partial, f"launches missing graph nodes: {partial}"
 
         done = int(read("graph-trace-completed"))
         assert done == rounds, (done, rounds)
@@ -177,6 +195,7 @@ def main() -> None:
                 "replays": replays,
                 "graph_ids_in_duration_capture": len(graph_ids),
                 "kernel_activities": kernels["collection"]["observed_activities"],
+                "complete_graph_launches": len(inner),
             }
         )
     )
