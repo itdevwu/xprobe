@@ -6,7 +6,7 @@ Release packages ship separate builds linked to `libcupti.so.12` and `libcupti.s
 
 ## Measurement lifecycle
 
-1. **Validate & inject**: `validate` is read-only. When it reports `injection_required`, `measure` warns on stderr and uses Linux x86_64 ptrace to call target `dlopen`, `dlsym`, and `xprobe_cupti_agent_start`. Loading opens a mode-0600 Unix control socket without enabling CUPTI yet.
+1. **Validate & inject**: `validate` is read-only. When it reports `injection_required`, `measure` warns on stderr and uses Linux x86_64 or aarch64 ptrace to call target `dlopen`, `dlsym`, and `xprobe_cupti_agent_start` on a thread blocked in a system call. Loading opens a mode-0600 Unix control socket without enabling CUPTI yet.
 2. **ARM**: `measure` sends `ARM` with record capacity and up to eight endpoint filters. The Agent allocates fresh storage, installs filters, and enables only the required callbacks and activity families.
    - API names/domains, memcpy directions, and exact/prefix/suffix/contains kernel or NVTX patterns under 128 bytes filter in the Agent hot path before consuming capacity.
    - Complex kernel regexes use a wider Agent filter and apply full regex matching in Rust.
