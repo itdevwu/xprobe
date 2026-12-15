@@ -16,7 +16,24 @@ use perf_event_open::{
         record::{Record, sample::CallChain},
     },
 };
-const RING_PAGE_EXPONENT: u8 = 3;
+/// Bytes of samples each thread's perf ring holds: eight 4 KiB pages. On a
+/// 64 KiB page kernel one page already holds more, and eight would lock
+/// nine times the memory per thread against the perf mlock limit.
+const RING_BYTES: u64 = 32 * 1024;
+/// The power of two of data pages that holds [`RING_BYTES`], at least one.
+fn ring_page_exponent() -> Result<u8, CpuSamplingError> {
+    let page = nix::unistd::sysconf(nix::unistd::SysconfVar::PAGE_SIZE)
+        .ok()
+        .flatten()
+        .and_then(|page| u64::try_from(page).ok())
+        .filter(|page| page.is_power_of_two())
+        .ok_or(CpuSamplingError::InvalidRequest(
+            "the system page size is unknown",
+        ))?;
+    let pages = (RING_BYTES / page).max(1);
+    Ok(u8::try_from(pages.trailing_zeros()).expect("a page count's exponent fits u8"))
+}
+
 const DRAIN_INTERVAL: Duration = Duration::from_millis(10);
 const ESRCH: i32 = 3;
 
@@ -178,7 +195,7 @@ pub fn collect(request: &CpuSamplingRequest) -> Result<CpuSampleCapture, CpuSamp
             Err(source) => return Err(CpuSamplingError::Open { thread_id, source }),
         };
         let sampler = counter
-            .sampler(RING_PAGE_EXPONENT)
+            .sampler(ring_page_exponent()?)
             .map_err(|source| CpuSamplingError::Ring { thread_id, source })?;
         samplers.push(ThreadSampler {
             thread_id,
