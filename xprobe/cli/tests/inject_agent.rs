@@ -1,6 +1,6 @@
 //! Inject a real CUPTI Agent into a process that does not use CUDA. Nothing
 //! here needs a GPU: a socketed Agent start only opens its control socket,
-//! and libcupti does not link libcuda.
+//! and libcupti does not link libcuda. Without a driver, ARM fails cleanly.
 //!
 //! ```text
 //! XPROBE_TEST_AGENT=build/agent/libxprobe-cupti.so \
@@ -16,7 +16,9 @@ use std::{
     time::Duration,
 };
 
-use xprobe_collector::cupti::{self, CuptiArmConfig, CuptiCaptureMode};
+use xprobe_collector::cupti::{
+    self, CuptiArmConfig, CuptiCaptureMode, CuptiCaptureState, CuptiStopReason,
+};
 use xprobe_core::{inject, inspect};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,17 +47,31 @@ fn injects_the_agent_without_a_gpu() {
     let maps = fs::read_to_string(format!("/proc/{}/maps", child.id())).unwrap();
     assert!(maps.contains("libxprobe-cupti.so"), "the Agent is mapped");
 
-    let snapshot = cupti::snapshot(&socket, TIMEOUT, "xp_inject", 0);
-    eprintln!("snapshot before ARM: {snapshot:?}");
+    // Before ARM the Agent answers without calling CUPTI.
+    let snapshot = cupti::snapshot(&socket, TIMEOUT, "xp_inject", 0).expect("SNAPSHOT");
+    assert_eq!(snapshot.state, CuptiCaptureState::Idle);
+    // ARM enables CUPTI where a driver is installed; without one CUPTI
+    // fails and the Agent reports it instead of failing the target.
     let config = CuptiArmConfig {
         record_capacity: 1024,
         capture_mode: CuptiCaptureMode::Exact,
         filters: cupti::all_activity_filters().to_vec(),
     };
-    let armed = cupti::arm(&socket, TIMEOUT, "xp_inject", &config);
-    eprintln!("ARM without a driver: {armed:?}");
-    let closed = cupti::close(&socket, TIMEOUT, "xp_inject", 0);
-    eprintln!("CLOSE: {closed:?}");
+    let armed = cupti::arm(&socket, TIMEOUT, "xp_inject", &config).expect("ARM reply");
+    assert!(
+        matches!(
+            (armed.state, armed.stop_reason),
+            (CuptiCaptureState::Active, CuptiStopReason::None)
+                | (CuptiCaptureState::Failed, CuptiStopReason::CuptiError)
+        ),
+        "{:?} {:?}",
+        armed.state,
+        armed.stop_reason
+    );
+    if armed.state == CuptiCaptureState::Active {
+        cupti::stop(&socket, TIMEOUT, "xp_inject", 0).expect("STOP");
+    }
+    cupti::close(&socket, TIMEOUT, "xp_inject", 0).expect("CLOSE");
 
     thread::sleep(Duration::from_millis(200));
     assert!(child.try_wait().unwrap().is_none(), "the target survives");
