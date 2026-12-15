@@ -333,6 +333,9 @@ pub struct CuptiCapture {
     pub cupti_dropped_records: u64,
     pub dropped_records: u64,
     pub unknown_records: u64,
+    /// CUPTI memory kinds this xprobe does not know, which decode as
+    /// unknown; a newer CUPTI may add some.
+    pub unrecognized_memory_kinds: Vec<u32>,
     /// The UUID behind each CUDA device ordinal; empty when the Agent's
     /// driver did not report them.
     pub devices: Vec<xprobe_protocol::CudaDevice>,
@@ -418,10 +421,6 @@ pub enum CuptiDecodeError {
         index: usize,
         message: &'static str,
     },
-    InvalidMemcpyRecord {
-        index: usize,
-        message: &'static str,
-    },
     InvalidCaptureState(u32),
     InvalidStopReason(u32),
     InvalidCounters {
@@ -499,12 +498,6 @@ impl fmt::Display for CuptiDecodeError {
             }
             Self::InvalidNvtxRecord { index, message } => {
                 write!(formatter, "CUPTI NVTX record {index} is invalid: {message}")
-            }
-            Self::InvalidMemcpyRecord { index, message } => {
-                write!(
-                    formatter,
-                    "CUPTI memcpy record {index} is invalid: {message}"
-                )
             }
             Self::InvalidAggregateRecord { index, message } => {
                 write!(

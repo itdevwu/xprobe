@@ -97,6 +97,12 @@ pub(super) fn merge_incremental_capture(
     accumulated.nvtx_routing = capture.nvtx_routing;
     accumulated.kernel_activity_after_stop = capture.kernel_activity_after_stop;
     accumulated.peer_memcpy_captured |= capture.peer_memcpy_captured;
+    // Each snapshot reports the kinds in its own records.
+    accumulated
+        .unrecognized_memory_kinds
+        .append(&mut capture.unrecognized_memory_kinds);
+    accumulated.unrecognized_memory_kinds.sort_unstable();
+    accumulated.unrecognized_memory_kinds.dedup();
     accumulated.events.append(&mut capture.events);
     Ok(())
 }

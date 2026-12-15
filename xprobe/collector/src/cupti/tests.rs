@@ -441,11 +441,12 @@ fn decodes_flagged_memcpy_and_memset_activity() {
     let attributes = &decode_capture(&kinds, "xp_test").unwrap().events[0].attributes;
     assert_eq!(attributes["src_memory"], "pageable");
     assert_eq!(attributes["dst_memory"], "device");
+    // A kind a newer CUPTI adds decodes as unknown and is reported.
     kinds[HEADER_SIZE + 56..HEADER_SIZE + 60].copy_from_slice(&99_u32.to_le_bytes());
-    assert!(matches!(
-        decode_capture(&kinds, "xp_test"),
-        Err(CuptiDecodeError::InvalidMemcpyRecord { .. })
-    ));
+    let unrecognized = decode_capture(&kinds, "xp_test").unwrap();
+    assert_eq!(unrecognized.events[0].attributes["src_memory"], "unknown");
+    assert_eq!(unrecognized.events[0].attributes["dst_memory"], "device");
+    assert_eq!(unrecognized.unrecognized_memory_kinds, vec![99]);
 
     let memset_event = &decoded.events[1];
     assert_eq!(memset_event.event_type, EventType::GpuMemsetEnd);
@@ -816,11 +817,17 @@ fn decodes_memcpy_memory_kinds_only_when_reported() {
     let group = &decode_capture(&older, "unused").unwrap().aggregate_groups[0];
     assert_eq!((group.src_memory, group.dst_memory), (None, None));
 
-    let mut invalid = pageable;
-    invalid[52..56].copy_from_slice(&99_u32.to_le_bytes());
-    let mut bytes = aggregate_capture(&[invalid], 2);
+    // A kind a newer CUPTI adds groups as unknown and is reported.
+    let mut newer = pageable;
+    newer[52..56].copy_from_slice(&99_u32.to_le_bytes());
+    let mut bytes = aggregate_capture(&[newer], 2);
     bytes[20..24].copy_from_slice(&features.to_le_bytes());
-    assert!(decode_capture(&bytes, "unused").is_err());
+    let decoded = decode_capture(&bytes, "unused").unwrap();
+    assert_eq!(
+        decoded.aggregate_groups[0].src_memory,
+        Some(MemoryKind::Unknown)
+    );
+    assert_eq!(decoded.unrecognized_memory_kinds, vec![99]);
 }
 
 #[test]
