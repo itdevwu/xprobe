@@ -88,6 +88,12 @@ measure --from cuda:runtime_api:cudaGraphLaunch:entry --to cuda:graph_start \
 measure --from cuda:kernel_start --to cuda:kernel_end --match exact --aggregate \
   --duration-ms 100 --max-groups 16 --timeout-ms 20000 \
   >"${output}/graph-trace-kernels.json" || true
+# Every node of every replay: each graph launch's kernels share its
+# correlation ID, so a launch inside the window has all 24 of them.
+measure --from cuda:kernel_start --to cuda:kernel_end --match exact \
+  --duration-ms 30 --max-events 400000 --timeout-ms 20000 \
+  --events-out "${output}/graph-trace-node-kernels.jsonl" \
+  >"${output}/graph-trace-node-kernels.json" || true
 
 beats() { cat "${traced_heartbeat}" 2>/dev/null || echo 0; }
 completed=0
