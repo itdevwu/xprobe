@@ -27,16 +27,16 @@ PYTORCH_ENV="$(mamba run -n xprobe-pytorch python -c 'import sys; print(sys.pref
 
 ## 3. Package and test locally
 
-A release archive bundles the CLI and one CUPTI Agent per supported CUDA major. Build it with Docker, the same way CI and the release workflow do:
+A release archive bundles the CLI and one CUPTI Agent per supported CUDA major, for x86_64 or aarch64. Build it with Docker on a host of that architecture, the same way CI and the release workflow do:
 
 ```bash
 just package        # scripts/build-release.sh
-tests/install/test_install.sh dist/xprobe-*-linux-x86_64.tar.gz
+tests/install/test_install.sh dist/xprobe-*-linux-$(uname -m).tar.gz
 ```
 
 `build-release.sh` builds the Agents in NVIDIA's `cuda:*-devel-rockylinux8` images and the CLI in `manylinux_2_28`, all glibc 2.28, then runs `package-release.sh`. That script checks both CUPTI SONAMEs, rejects build-time RPATHs, and enforces a `GLIBC_2.28` ceiling on the CLI and both Agents. `test_install.sh` checks glibc 2.28 acceptance / 2.27 rejection, install, Agents, and uninstall.
 
-On tag push, the release workflow runs `build-release.sh`, packages and attests the archive + SPDX SBOM, builds the PyPI wheel (`scripts/build-wheel.py`, tested by `tests/install/test_wheel.sh`), publishes to GitHub Releases, and publishes the wheel via PyPI OIDC trusted publishing before re-verifying the downloaded wheel.
+On tag push, the release workflow builds on an x86_64 and an aarch64 runner: each runs `build-release.sh`, packages and attests its archive + SPDX SBOM, and builds and tests its PyPI wheel (`scripts/build-wheel.py`, `tests/install/test_wheel.sh`). One job then publishes both archives to GitHub Releases, each architecture verifies its public archive, and both wheels go to PyPI via OIDC trusted publishing before their digests are checked against the build.
 
 ## 4. Verify the public release
 
@@ -46,4 +46,4 @@ A release is complete only after verifying the published archive:
 scripts/verify-public-release.sh X.Y.Z
 ```
 
-This downloads the public archive and checksum, checks the SBOM, repeats the installation test, and inspects every shipped ELF against the `GLIBC_2.28` ceiling.
+This downloads the public archive for the host's architecture and its checksum, checks the SBOM, repeats the installation test, and inspects every shipped ELF against the `GLIBC_2.28` ceiling. Run it on x86_64 and on aarch64.

@@ -9,13 +9,23 @@ permissions:
   contents: read
 
 jobs:
-  linux-x86_64:
-    runs-on: ubuntu-24.04
+  # Each architecture builds, tests, and attests its archive and wheel. The
+  # release itself is created once, by the publish job.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
       actions: read
       attestations: write
-      contents: write
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v6
@@ -25,7 +35,7 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
           test "$GITHUB_REF_NAME" = "v$version"
-          echo "name=xprobe-${version}-linux-x86_64" >> "$GITHUB_OUTPUT"
+          echo "name=xprobe-${version}-linux-${{ matrix.arch }}" >> "$GITHUB_OUTPUT"
           scripts/build-release.sh
       - name: Verify release installation
         run: >-
@@ -58,26 +68,54 @@ jobs:
           tests/install/test_wheel.sh dist/wheel/*.whl
       - uses: actions/upload-artifact@v7
         with:
-          name: xprobe-wheel
+          name: xprobe-wheel-${{ matrix.arch }}
           path: dist/wheel/*.whl
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
-          name: xprobe-linux-x86_64
+          name: xprobe-linux-${{ matrix.arch }}
           path: |
             dist/${{ steps.package.outputs.name }}.tar.gz
             dist/${{ steps.package.outputs.name }}.tar.gz.sha256
             dist/${{ steps.package.outputs.name }}.spdx.json
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: xprobe-linux-*
+          path: dist
+          merge-multiple: true
       - uses: softprops/action-gh-release@v3
         with:
           files: |
-            dist/${{ steps.package.outputs.name }}.tar.gz
-            dist/${{ steps.package.outputs.name }}.tar.gz.sha256
-            dist/${{ steps.package.outputs.name }}.spdx.json
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/*.spdx.json
           generate_release_notes: true
           # X.Y.Z-dev.N tags are prereleases and never become latest.
           prerelease: ${{ contains(github.ref_name, '-dev.') }}
           make_latest: ${{ !contains(github.ref_name, '-dev.') }}
+
+  # Each architecture checks the published archive on its own runner, since
+  # the installation test runs the shipped binaries.
+  verify:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
       - name: Verify public release archive
         env:
           GH_TOKEN: ${{ github.token }}
@@ -89,7 +127,7 @@ jobs:
   # `pypi` environment, so no token is stored. Runs after the GitHub release
   # and its public verification, so a broken archive never reaches PyPI.
   pypi:
-    needs: linux-x86_64
+    needs: verify
     runs-on: ubuntu-24.04
     environment:
       name: pypi
@@ -101,13 +139,14 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v8
         with:
-          name: xprobe-wheel
+          pattern: xprobe-wheel-*
           path: dist
+          merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@release/v1
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Verify the public PyPI wheel
+      - name: Verify the public PyPI wheels
         run: |
           # PyPI names X.Y.Z-dev.N as X.Y.Z.devN.
           version=${GITHUB_REF_NAME#v}
@@ -120,16 +159,19 @@ jobs:
             fi
             sleep 10
           done
-          read -r url digest < <(python - <<'PY'
+          mkdir -p public
+          # PyPI serves every wheel this run built, byte for byte.
+          python - <<'PY' > wheels.txt
           import json
           files = json.load(open("release.json"))["urls"]
-          wheel, = [f for f in files if f["packagetype"] == "bdist_wheel"]
-          print(wheel["url"], wheel["digests"]["sha256"])
+          for wheel in files:
+              if wheel["packagetype"] == "bdist_wheel":
+                  print(wheel["url"], wheel["digests"]["sha256"])
           PY
-          )
-          mkdir -p public
-          curl -fsSL -o "public/${url##*/}" "$url"
-          # PyPI serves the wheel this run built.
-          echo "${digest}  public/${url##*/}" | sha256sum -c -
-          echo "${digest}  dist/${url##*/}" | sha256sum -c -
-          PYTHON=python tests/install/test_wheel.sh "public/${url##*/}"
+          test "$(wc -l < wheels.txt)" -eq "$(ls dist/*.whl | wc -l)"
+          while read -r url digest; do
+            curl -fsSL -o "public/${url##*/}" "$url"
+            echo "${digest}  public/${url##*/}" | sha256sum -c -
+            echo "${digest}  dist/${url##*/}" | sha256sum -c -
+          done < wheels.txt
+          PYTHON=python tests/install/test_wheel.sh public/*_x86_64.whl
