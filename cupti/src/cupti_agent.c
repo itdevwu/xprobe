@@ -616,6 +616,11 @@ int xprobe_cupti_agent_start(const char *configured_socket, uint64_t capacity)
     int busy;
     int status;
 
+    /* A restart joins the snapshot thread, so it cannot run on it. */
+    if (snapshot_thread_started != 0 && pthread_equal(pthread_self(), snapshot_thread)) {
+        fprintf(stderr, "xprobe CUPTI: refusing to restart from the snapshot thread\n");
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
     /* Restarting would close the socket and drop the capture of a session
      * that is still running. The caller is not a socket peer, so any live
      * owner makes the Agent busy. The check and the claim are one step:

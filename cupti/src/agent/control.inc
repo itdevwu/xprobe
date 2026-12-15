@@ -458,6 +458,8 @@ static int start_snapshot_server(void)
         unlink(snapshot_socket_path);
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
     }
+    /* xprobe never runs injected calls on a thread with this name. */
+    (void)pthread_setname_np(snapshot_thread, "xprobe-agent");
     snapshot_thread_started = 1;
     return XPROBE_CUPTI_AGENT_READY;
 }

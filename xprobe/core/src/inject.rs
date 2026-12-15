@@ -11,7 +11,7 @@ use nix::{
     errno::Errno,
     sys::{
         ptrace,
-        signal::Signal,
+        signal::{self, Signal},
         uio::{RemoteIoVec, process_vm_readv, process_vm_writev},
         wait::{WaitPidFlag, WaitStatus, waitpid},
     },
@@ -22,6 +22,7 @@ use xprobe_protocol::{ErrorCode, ProcessReport};
 use crate::{
     inspect::{self, InspectError},
     resolve::{self, ResolveError},
+    syscalls,
 };
 
 const RTLD_NOW: u64 = 2;
@@ -29,6 +30,9 @@ const RTLD_LOCAL: u64 = 0;
 /// Return a library that is already loaded instead of loading it.
 const RTLD_NOLOAD: u64 = 4;
 const AGENT_START_SYMBOL: &str = "xprobe_cupti_agent_start";
+/// The name the Agent gives its snapshot thread; remote calls never run on
+/// it, since restarting the Agent joins that thread.
+const AGENT_THREAD_NAME: &str = "xprobe-agent";
 /// `XPROBE_CUPTI_AGENT_BUSY` from `xprobe_cupti_agent_start`.
 const AGENT_BUSY: u64 = 4;
 
@@ -56,6 +60,10 @@ pub enum InjectError {
     /// timeout, so no thread could run the loader without clobbering live
     /// vector registers.
     NoThreadInSystemCall,
+    /// The target is in a group-stop (`SIGSTOP` or a terminal stop).
+    TargetStopped,
+    /// The stopped thread no longer belongs to the target.
+    ThreadChanged(u32),
     RemoteCallTrap {
         instruction_pointer: u64,
     },
@@ -84,10 +92,12 @@ impl InjectError {
             | Self::Operation { .. }
             | Self::UnexpectedStop(_)
             | Self::TimedOut => ErrorCode::PermissionDenied,
+            Self::ThreadChanged(_) => ErrorCode::TargetReused,
             Self::UnsupportedPlatform => ErrorCode::UnsupportedCudaVersion,
             Self::AgentBusy => ErrorCode::CuptiAgentBusy,
             Self::InvalidAgent(_)
             | Self::NoThreadInSystemCall
+            | Self::TargetStopped
             | Self::LoadedAgentUnreachable(_)
             | Self::MissingRuntimeSymbol(_)
             | Self::ShortMemoryTransfer { .. }
@@ -133,6 +143,13 @@ impl fmt::Display for InjectError {
                 )
             }
             Self::TimedOut => formatter.write_str("remote function call timed out"),
+            Self::TargetStopped => formatter.write_str(
+                "the target is stopped (SIGSTOP or a terminal stop); continue it before injecting",
+            ),
+            Self::ThreadChanged(thread) => write!(
+                formatter,
+                "thread {thread} no longer belongs to the target"
+            ),
             Self::NoThreadInSystemCall => formatter.write_str(
                 "no thread of the target stopped inside a system call before the timeout; xprobe loads the Agent from such a thread so that no live vector registers are overwritten, and a target whose threads all run without system calls cannot be injected",
             ),
@@ -173,6 +190,8 @@ impl Error for InjectError {
             | Self::UnexpectedStop(_)
             | Self::TimedOut
             | Self::NoThreadInSystemCall
+            | Self::TargetStopped
+            | Self::ThreadChanged(_)
             | Self::RemoteCallTrap { .. }
             | Self::ShortMemoryTransfer { .. }
             | Self::RemoteCallFailed { .. }
@@ -215,6 +234,7 @@ pub fn activate(
     let malloc = resolve_runtime_symbol(report, "malloc")?;
     let free = resolve_runtime_symbol(report, "free")?;
     let mut remote = RemoteProcess::attach(report.target.pid, timeout)?;
+    remote.verify_thread(report)?;
     let socket_address =
         remote.copy_c_string(malloc, socket_path.as_os_str().as_encoded_bytes())?;
     let mut allocations = vec![socket_address];
@@ -391,17 +411,20 @@ fn loaded_agent(report: &ProcessReport) -> Result<Option<(PathBuf, bool)>, Injec
 struct RemoteProcess {
     /// The thread that runs the remote calls.
     pid: Pid,
+    /// The target process, which receives signals held for it again.
+    process: Pid,
     timeout: Duration,
     attached: bool,
+    /// Signals that reached the thread while it was attached; delivered
+    /// again on detach.
+    pending: Vec<Signal>,
 }
 
 /// Threads of `pid`, the main thread first.
 fn thread_ids(pid: u32) -> Result<Vec<u32>, InjectError> {
     let directory = PathBuf::from(format!("/proc/{pid}/task"));
-    let entries = fs::read_dir(&directory).map_err(|source| InjectError::Operation {
-        operation: "list target threads",
-        source: Errno::from_raw(source.raw_os_error().unwrap_or(Errno::EIO as i32)),
-    })?;
+    let entries =
+        fs::read_dir(&directory).map_err(|source| io_operation("list target threads", &source))?;
     let mut threads = entries
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
         .collect::<Vec<_>>();
@@ -409,32 +432,95 @@ fn thread_ids(pid: u32) -> Result<Vec<u32>, InjectError> {
     Ok(threads)
 }
 
-/// The thread is blocked in a system call, as procfs reports it. A thread
-/// that exited reads as not blocked.
-fn blocked_in_system_call(pid: u32, thread: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/task/{thread}/syscall")).is_ok_and(|text| {
-        text.split_whitespace()
+fn io_operation(operation: &'static str, source: &std::io::Error) -> InjectError {
+    InjectError::Operation {
+        operation,
+        source: Errno::from_raw(source.raw_os_error().unwrap_or(Errno::EIO as i32)),
+    }
+}
+
+/// A procfs file of a thread; `None` once the thread exited.
+fn thread_file(pid: u32, thread: u32, file: &str) -> Result<Option<String>, InjectError> {
+    match fs::read_to_string(format!("/proc/{pid}/task/{thread}/{file}")) {
+        Ok(text) => Ok(Some(text)),
+        Err(source)
+            if source.kind() == std::io::ErrorKind::NotFound
+                || source.raw_os_error() == Some(Errno::ESRCH as i32) =>
+        {
+            Ok(None)
+        }
+        Err(source) => Err(io_operation("read target thread state", &source)),
+    }
+}
+
+/// The system call a thread is blocked in, from procfs: its number and six
+/// arguments. `None` when the thread runs, is outside a call, or exited.
+fn blocked_call(pid: u32, thread: u32) -> Result<Option<(i64, [u64; 6])>, InjectError> {
+    let Some(text) = thread_file(pid, thread, "syscall")? else {
+        return Ok(None);
+    };
+    let mut fields = text.split_whitespace();
+    let Some(number) = fields.next().and_then(|field| field.parse::<i64>().ok()) else {
+        return Ok(None);
+    };
+    if number < 0 {
+        return Ok(None);
+    }
+    let mut arguments = [0_u64; 6];
+    for argument in &mut arguments {
+        *argument = fields
             .next()
-            .is_some_and(|nr| nr != "running")
-    })
+            .and_then(|field| u64::from_str_radix(field.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0);
+    }
+    Ok(Some((number, arguments)))
+}
+
+/// On aarch64 the kernel sets up `restart_syscall` only when the thread
+/// resumes at the interrupted `svc`, which a remote call moves away from. A
+/// call that restarts that way (nanosleep, or a futex, ppoll, or pselect6
+/// wait with a timeout) then starts its full timeout again, so such threads
+/// are tried last. `x86_64` decides the restart on resume and is unaffected.
+fn restarts_with_full_timeout(number: i64, arguments: &[u64; 6]) -> bool {
+    if !cfg!(target_arch = "aarch64") {
+        return false;
+    }
+    let is = |name| syscalls::number(name).is_some_and(|known| i64::from(known) == number);
+    is("nanosleep")
+        || is("clock_nanosleep")
+        || (is("futex") && arguments[3] != 0)
+        || (is("ppoll") && arguments[2] != 0)
+        || (is("pselect6") && arguments[4] != 0)
 }
 
 impl RemoteProcess {
-    /// Stop a thread of `pid` that is inside a system call. Its caller-saved
-    /// vector registers are dead there by the calling convention, so the
-    /// loader and the Agent may use them; a thread stopped in user code may
-    /// hold live values in them, which restoring the general registers alone
-    /// would not bring back.
+    /// Stop a thread of `pid` that is inside a system call, so that the
+    /// loader and the Agent run where the interrupted code expects no
+    /// caller-saved register to survive; `call` also saves and restores the
+    /// floating-point and SIMD registers a system call preserves. The Agent's
+    /// own thread is never used.
     fn attach(pid: u32, timeout: Duration) -> Result<Self, InjectError> {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(InjectError::TimedOut)?;
         loop {
+            let mut candidates = Vec::new();
             for thread in thread_ids(pid)? {
-                if !blocked_in_system_call(pid, thread) {
+                let name = thread_file(pid, thread, "comm")?;
+                if name.as_deref().map(str::trim) == Some(AGENT_THREAD_NAME) {
                     continue;
                 }
-                let Some(mut process) = Self::stop_thread(thread, timeout)? else {
+                if let Some((number, arguments)) = blocked_call(pid, thread)? {
+                    candidates.push((
+                        restarts_with_full_timeout(number, &arguments),
+                        thread != pid,
+                        thread,
+                    ));
+                }
+            }
+            candidates.sort_unstable();
+            for (_, _, thread) in candidates {
+                let Some(mut process) = Self::stop_thread(pid, thread, timeout)? else {
                     continue;
                 };
                 if process.at_system_call()? {
@@ -451,11 +537,21 @@ impl RemoteProcess {
     }
 
     /// Seize and stop one thread; `None` when it exited first.
-    fn stop_thread(thread: u32, timeout: Duration) -> Result<Option<Self>, InjectError> {
-        let raw = i32::try_from(thread).map_err(|_| InjectError::UnsupportedPlatform)?;
-        let pid = Pid::from_raw(raw);
-        match ptrace::seize(pid, ptrace::Options::empty()) {
-            Ok(()) => {}
+    fn stop_thread(pid: u32, thread: u32, timeout: Duration) -> Result<Option<Self>, InjectError> {
+        let raw = |value: u32| {
+            i32::try_from(value)
+                .map(Pid::from_raw)
+                .map_err(|_| InjectError::UnsupportedPlatform)
+        };
+        let mut process = Self {
+            pid: raw(thread)?,
+            process: raw(pid)?,
+            timeout,
+            attached: false,
+            pending: Vec::new(),
+        };
+        match ptrace::seize(process.pid, ptrace::Options::empty()) {
+            Ok(()) => process.attached = true,
             Err(Errno::ESRCH) => return Ok(None),
             Err(source) => {
                 return Err(InjectError::Operation {
@@ -464,17 +560,47 @@ impl RemoteProcess {
                 });
             }
         }
-        let mut process = Self {
-            pid,
-            timeout,
-            attached: true,
-        };
-        ptrace::interrupt(pid).map_err(|source| InjectError::Operation {
-            operation: "ptrace interrupt",
-            source,
-        })?;
-        process.wait_for_stop()?;
-        Ok(Some(process))
+        let stopped = ptrace::interrupt(process.pid)
+            .map_err(|source| InjectError::Operation {
+                operation: "ptrace interrupt",
+                source,
+            })
+            .and_then(|()| process.wait_for_interrupt());
+        match stopped {
+            Ok(()) => Ok(Some(process)),
+            // The thread exited before it stopped.
+            Err(
+                InjectError::Operation {
+                    source: Errno::ESRCH | Errno::ECHILD,
+                    ..
+                }
+                | InjectError::UnexpectedStop(WaitStatus::Exited(..) | WaitStatus::Signaled(..)),
+            ) => {
+                process.attached = false;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The stopped thread still belongs to the target, which is the same
+    /// process, and sees the mount namespace the Agent path was checked in.
+    fn verify_thread(&self, report: &ProcessReport) -> Result<(), InjectError> {
+        inspect::verify_target(&report.target)?;
+        let thread =
+            u32::try_from(self.pid.as_raw()).map_err(|_| InjectError::UnsupportedPlatform)?;
+        let namespace = fs::read_link(format!("/proc/{}/task/{thread}/ns/mnt", report.target.pid))
+            .map_err(|source| {
+                if source.kind() == std::io::ErrorKind::NotFound {
+                    InjectError::ThreadChanged(thread)
+                } else {
+                    io_operation("read target thread mount namespace", &source)
+                }
+            })?;
+        if namespace.to_string_lossy() != report.mount_namespace {
+            return Err(InjectError::DifferentMountNamespace);
+        }
+        Ok(())
     }
 
     /// The stopped thread sits at a system call instruction: just after it on
@@ -531,7 +657,20 @@ impl RemoteProcess {
             operation: "read target registers",
             source,
         })?;
-        let frame = arch::call_frame(&saved);
+        // A system call preserves these, so code that makes one inline may
+        // keep values in them that the loader would overwrite.
+        let saved_vectors =
+            ptrace::getregset::<ptrace::regset::NT_PRFPREG>(self.pid).map_err(|source| {
+                InjectError::Operation {
+                    operation: "read target vector registers",
+                    source,
+                }
+            })?;
+        let saved = SavedState {
+            registers: saved,
+            vectors: saved_vectors,
+        };
+        let frame = arch::call_frame(&saved.registers);
         // A zero return address on the stack (x86_64) or in the link
         // register (aarch64) makes the function fault at address 0 on return.
         let mut saved_stack = [0_u8; 8];
@@ -539,7 +678,8 @@ impl RemoteProcess {
             self.read_memory(address, &mut saved_stack)?;
             self.write_memory(address, &[0_u8; 8])?;
         }
-        let registers = arch::call_registers(&saved, function, arguments, frame.stack_pointer);
+        let registers =
+            arch::call_registers(&saved.registers, function, arguments, frame.stack_pointer);
         if let Err(source) = ptrace::setregs(self.pid, registers) {
             self.restore_call_state(frame.return_slot, saved_stack, &saved)?;
             return Err(InjectError::Operation {
@@ -579,12 +719,18 @@ impl RemoteProcess {
         &self,
         return_slot: Option<u64>,
         saved_stack: [u8; 8],
-        saved_registers: &arch::Registers,
+        saved: &SavedState,
     ) -> Result<(), InjectError> {
         if let Some(address) = return_slot {
             self.write_memory(address, &saved_stack)?;
         }
-        ptrace::setregs(self.pid, *saved_registers).map_err(|source| InjectError::Operation {
+        ptrace::setregset::<ptrace::regset::NT_PRFPREG>(self.pid, saved.vectors).map_err(
+            |source| InjectError::Operation {
+                operation: "restore target vector registers",
+                source,
+            },
+        )?;
+        ptrace::setregs(self.pid, saved.registers).map_err(|source| InjectError::Operation {
             operation: "restore target registers",
             source,
         })
@@ -630,27 +776,64 @@ impl RemoteProcess {
         Ok(())
     }
 
-    fn wait_for_stop(&mut self) -> Result<(), InjectError> {
-        match self.wait_status()? {
-            WaitStatus::Stopped(_, _) | WaitStatus::PtraceEvent(_, _, _) => Ok(()),
-            status => Err(InjectError::UnexpectedStop(status)),
+    /// Wait for the stop `PTRACE_INTERRUPT` requested. A signal that arrives
+    /// first is held and delivered again on detach; a group-stop means the
+    /// whole target is stopped.
+    fn wait_for_interrupt(&mut self) -> Result<(), InjectError> {
+        let deadline = self.deadline()?;
+        loop {
+            match self.wait_status(deadline)? {
+                WaitStatus::PtraceEvent(_, Signal::SIGTRAP, nix::libc::PTRACE_EVENT_STOP) => {
+                    return Ok(());
+                }
+                WaitStatus::PtraceEvent(_, _, nix::libc::PTRACE_EVENT_STOP) => {
+                    return Err(InjectError::TargetStopped);
+                }
+                WaitStatus::Stopped(_, signal) => self.hold(signal)?,
+                status => return Err(InjectError::UnexpectedStop(status)),
+            }
         }
     }
 
     /// The call ended in a fault: at address 0 when it returned, elsewhere
     /// when it trapped. A jump to a misaligned address raises SIGBUS on
-    /// aarch64 and an invalid instruction SIGILL.
+    /// aarch64 and an invalid instruction SIGILL. Other signals are held,
+    /// and a group-stop another thread started lets the call finish first.
     fn wait_for_call(&mut self) -> Result<(), InjectError> {
-        match self.wait_status()? {
-            WaitStatus::Stopped(_, Signal::SIGSEGV | Signal::SIGBUS | Signal::SIGILL) => Ok(()),
-            status => Err(InjectError::UnexpectedStop(status)),
+        let deadline = self.deadline()?;
+        loop {
+            match self.wait_status(deadline)? {
+                WaitStatus::Stopped(_, Signal::SIGSEGV | Signal::SIGBUS | Signal::SIGILL) => {
+                    return Ok(());
+                }
+                WaitStatus::Stopped(_, signal) => self.hold(signal)?,
+                WaitStatus::PtraceEvent(_, _, nix::libc::PTRACE_EVENT_STOP) => {
+                    ptrace::cont(self.pid, None).map_err(|source| InjectError::Operation {
+                        operation: "continue target during remote call",
+                        source,
+                    })?;
+                }
+                status => return Err(InjectError::UnexpectedStop(status)),
+            }
         }
     }
 
-    fn wait_status(&mut self) -> Result<WaitStatus, InjectError> {
-        let deadline = Instant::now()
+    /// Keep a signal for detach and resume the thread without it.
+    fn hold(&mut self, signal: Signal) -> Result<(), InjectError> {
+        self.pending.push(signal);
+        ptrace::cont(self.pid, None).map_err(|source| InjectError::Operation {
+            operation: "continue target past a held signal",
+            source,
+        })
+    }
+
+    fn deadline(&self) -> Result<Instant, InjectError> {
+        Instant::now()
             .checked_add(self.timeout)
-            .ok_or(InjectError::TimedOut)?;
+            .ok_or(InjectError::TimedOut)
+    }
+
+    fn wait_status(&mut self, deadline: Instant) -> Result<WaitStatus, InjectError> {
         loop {
             // __WALL waits for a thread other than the main one too.
             let status = waitpid(self.pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL))
@@ -673,17 +856,32 @@ impl RemoteProcess {
             operation: "interrupt timed out target",
             source,
         })?;
-        self.wait_for_stop()
+        self.wait_for_interrupt()
     }
 
+    /// Detach, delivering the first held signal to the thread and sending the
+    /// others to the process again.
     fn detach(&mut self) -> Result<(), InjectError> {
-        ptrace::detach(self.pid, None).map_err(|source| InjectError::Operation {
+        let mut pending = std::mem::take(&mut self.pending).into_iter();
+        ptrace::detach(self.pid, pending.next()).map_err(|source| InjectError::Operation {
             operation: "ptrace detach",
             source,
         })?;
         self.attached = false;
+        for held in pending {
+            signal::kill(self.process, held).map_err(|source| InjectError::Operation {
+                operation: "deliver a held signal",
+                source,
+            })?;
+        }
         Ok(())
     }
+}
+
+/// The registers a remote call restores.
+struct SavedState {
+    registers: arch::Registers,
+    vectors: arch::VectorRegisters,
 }
 
 /// The frame of a remote call.
@@ -699,6 +897,7 @@ mod arch {
     use super::CallFrame;
 
     pub(super) type Registers = nix::libc::user_regs_struct;
+    pub(super) type VectorRegisters = nix::libc::user_fpregs_struct;
     pub(super) const MAX_ARGUMENTS: usize = 6;
     /// `syscall`, which the stopped thread has just executed.
     pub(super) const SYSTEM_CALL: [u8; 2] = [0x0f, 0x05];
@@ -749,6 +948,7 @@ mod arch {
     use super::CallFrame;
 
     pub(super) type Registers = nix::libc::user_regs_struct;
+    pub(super) type VectorRegisters = nix::libc::user_fpsimd_struct;
     pub(super) const MAX_ARGUMENTS: usize = 8;
     /// `svc #0`. The kernel rewinds an interrupted, restartable call to it
     /// before the ptrace stop; a call that completed leaves pc after it.
@@ -796,7 +996,7 @@ mod arch {
 impl Drop for RemoteProcess {
     fn drop(&mut self) {
         if self.attached {
-            let _ = ptrace::detach(self.pid, None);
+            let _ = self.detach();
         }
     }
 }
@@ -846,11 +1046,164 @@ mod tests {
         let getpid = resolve_runtime_symbol(&report, "getpid").unwrap();
         let mut remote = RemoteProcess::attach(child.id(), Duration::from_secs(5)).unwrap();
         // Not the spinning main thread.
-        assert_ne!(remote.pid.as_raw().cast_unsigned(), child.id());
+        assert_ne!(u32::try_from(remote.pid.as_raw()).unwrap(), child.id());
         assert_eq!(remote.call(getpid, &[]).unwrap(), u64::from(child.id()));
         remote.detach().unwrap();
         thread::sleep(Duration::from_millis(100));
         assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// A child that loads every vector register with a pattern, blocks in an
+    /// inline `read(0)` system call, and exits 0 only if the registers still
+    /// hold the pattern afterwards.
+    const VECTOR_CHILD: &str = r#"
+#include <stdint.h>
+#include <string.h>
+int main(void) {
+    unsigned char in[32 * 16], out[32 * 16], byte;
+    for (unsigned i = 0; i < sizeof(in); ++i) in[i] = (unsigned char)(i * 7 + 1);
+    memset(out, 0, sizeof(out));
+#if defined(__x86_64__)
+    long ret;
+    __asm__ volatile(
+        "movdqu 0(%[in]), %%xmm0\n movdqu 16(%[in]), %%xmm1\n movdqu 32(%[in]), %%xmm2\n"
+        "movdqu 48(%[in]), %%xmm3\n movdqu 64(%[in]), %%xmm4\n movdqu 80(%[in]), %%xmm5\n"
+        "movdqu 96(%[in]), %%xmm6\n movdqu 112(%[in]), %%xmm7\n movdqu 128(%[in]), %%xmm8\n"
+        "movdqu 144(%[in]), %%xmm9\n movdqu 160(%[in]), %%xmm10\n movdqu 176(%[in]), %%xmm11\n"
+        "movdqu 192(%[in]), %%xmm12\n movdqu 208(%[in]), %%xmm13\n movdqu 224(%[in]), %%xmm14\n"
+        "movdqu 240(%[in]), %%xmm15\n"
+        "mov $0, %%eax\n xor %%edi, %%edi\n mov %[buf], %%rsi\n mov $1, %%edx\n syscall\n"
+        "movdqu %%xmm0, 0(%[out])\n movdqu %%xmm1, 16(%[out])\n movdqu %%xmm2, 32(%[out])\n"
+        "movdqu %%xmm3, 48(%[out])\n movdqu %%xmm4, 64(%[out])\n movdqu %%xmm5, 80(%[out])\n"
+        "movdqu %%xmm6, 96(%[out])\n movdqu %%xmm7, 112(%[out])\n movdqu %%xmm8, 128(%[out])\n"
+        "movdqu %%xmm9, 144(%[out])\n movdqu %%xmm10, 160(%[out])\n movdqu %%xmm11, 176(%[out])\n"
+        "movdqu %%xmm12, 192(%[out])\n movdqu %%xmm13, 208(%[out])\n movdqu %%xmm14, 224(%[out])\n"
+        "movdqu %%xmm15, 240(%[out])\n"
+        : "=a"(ret)
+        : [in] "r"(in), [out] "r"(out), [buf] "r"(&byte)
+        : "rcx", "r11", "rdi", "rsi", "rdx", "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4",
+          "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14",
+          "xmm15");
+    unsigned checked = 16 * 16;
+#elif defined(__aarch64__)
+    register long x0 __asm__("x0") = 0;
+    register long x1 __asm__("x1") = (long)&byte;
+    register long x2 __asm__("x2") = 1;
+    register long x8 __asm__("x8") = 63;
+    __asm__ volatile(
+        "ldp q0, q1, [%[in], #0]\n ldp q2, q3, [%[in], #32]\n ldp q4, q5, [%[in], #64]\n"
+        "ldp q6, q7, [%[in], #96]\n ldp q8, q9, [%[in], #128]\n ldp q10, q11, [%[in], #160]\n"
+        "ldp q12, q13, [%[in], #192]\n ldp q14, q15, [%[in], #224]\n ldp q16, q17, [%[in], #256]\n"
+        "ldp q18, q19, [%[in], #288]\n ldp q20, q21, [%[in], #320]\n ldp q22, q23, [%[in], #352]\n"
+        "ldp q24, q25, [%[in], #384]\n ldp q26, q27, [%[in], #416]\n ldp q28, q29, [%[in], #448]\n"
+        "ldp q30, q31, [%[in], #480]\n"
+        "svc #0\n"
+        "stp q0, q1, [%[out], #0]\n stp q2, q3, [%[out], #32]\n stp q4, q5, [%[out], #64]\n"
+        "stp q6, q7, [%[out], #96]\n stp q8, q9, [%[out], #128]\n stp q10, q11, [%[out], #160]\n"
+        "stp q12, q13, [%[out], #192]\n stp q14, q15, [%[out], #224]\n stp q16, q17, [%[out], #256]\n"
+        "stp q18, q19, [%[out], #288]\n stp q20, q21, [%[out], #320]\n stp q22, q23, [%[out], #352]\n"
+        "stp q24, q25, [%[out], #384]\n stp q26, q27, [%[out], #416]\n stp q28, q29, [%[out], #448]\n"
+        "stp q30, q31, [%[out], #480]\n"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x8), [in] "r"(in), [out] "r"(out)
+        : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
+          "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+    unsigned checked = 32 * 16;
+#endif
+    return memcmp(in, out, checked) == 0 ? 0 : 3;
+}
+"#;
+
+    #[test]
+    fn remote_calls_keep_the_vector_registers_a_system_call_preserves() {
+        use std::{io::Write, process::Stdio};
+
+        let directory = std::env::temp_dir().join(format!("xprobe-vectors-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("vectors.c");
+        let binary = directory.join("vectors");
+        std::fs::write(&source, VECTOR_CHILD).unwrap();
+        assert!(
+            Command::new("cc")
+                .args(["-O2", "-o"])
+                .arg(&binary)
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut child = Command::new(&binary).stdin(Stdio::piped()).spawn().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let report = inspect::run(child.id()).unwrap();
+        let malloc = resolve_runtime_symbol(&report, "malloc").unwrap();
+        let strtod = resolve_runtime_symbol(&report, "strtod").unwrap();
+        let mut remote = RemoteProcess::attach(child.id(), Duration::from_secs(2)).unwrap();
+        // strtod returns its double in xmm0 or v0 and computes in others.
+        let text = remote.copy_c_string(malloc, b"31415.9265e-3").unwrap();
+        remote.call(strtod, &[text, 0]).unwrap();
+        remote.detach().unwrap();
+        child.stdin.take().unwrap().write_all(b"x").unwrap();
+        let status = child.wait().unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(status.success(), "vector registers changed: {status:?}");
+    }
+
+    #[test]
+    fn a_signal_sent_during_injection_is_delivered_after_detach() {
+        let mut child = Command::new("sleep").arg("10").spawn().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let report = inspect::run(child.id()).unwrap();
+        let getpid = resolve_runtime_symbol(&report, "getpid").unwrap();
+        let mut remote = RemoteProcess::attach(child.id(), Duration::from_secs(2)).unwrap();
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        // The call sees the signal first, holds it, and still returns.
+        assert_eq!(remote.call(getpid, &[]).unwrap(), u64::from(child.id()));
+        remote.detach().unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(15),
+            "{status:?}"
+        );
+    }
+
+    #[test]
+    fn a_stopped_target_is_not_injected() {
+        let mut child = Command::new("sleep").arg("10").spawn().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGSTOP).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(matches!(
+            RemoteProcess::attach(child.id(), Duration::from_millis(500)),
+            Err(InjectError::TargetStopped | InjectError::NoThreadInSystemCall)
+        ));
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGCONT).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn the_agent_thread_is_never_chosen() {
+        // The only blocked thread carries the Agent's thread name.
+        let script = "import ctypes, threading, time\n\
+def agent():\n    ctypes.CDLL(None).prctl(15, b'xprobe-agent')\n    time.sleep(60)\n\
+threading.Thread(target=agent, daemon=True).start()\nwhile True: pass\n";
+        let mut child = Command::new("python3")
+            .args(["-c", script])
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(matches!(
+            RemoteProcess::attach(child.id(), Duration::from_millis(300)),
+            Err(InjectError::NoThreadInSystemCall)
+        ));
         child.kill().unwrap();
         child.wait().unwrap();
     }
