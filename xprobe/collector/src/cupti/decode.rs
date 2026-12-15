@@ -1,6 +1,9 @@
 //! Decoding of the Agent's binary capture into protocol events.
 
-use std::{collections::BTreeMap, str};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    str,
+};
 
 use serde_json::Value;
 use xprobe_protocol::{
@@ -92,6 +95,8 @@ pub fn decode_capture(bytes: &[u8], session_id: &str) -> Result<CuptiCapture, Cu
             observed: observed_records,
         });
     }
+    let unrecognized_memory_kinds =
+        unrecognized_memory_kinds(&bytes[payload_start..], feature_flags);
     let (events, aggregate_groups) = decode_payload(
         &bytes[payload_start..],
         record_count,
@@ -127,6 +132,7 @@ pub fn decode_capture(bytes: &[u8], session_id: &str) -> Result<CuptiCapture, Cu
         cupti_dropped_records,
         dropped_records,
         unknown_records: read_u64(bytes, 72),
+        unrecognized_memory_kinds,
         devices,
         events,
         aggregate_groups,
@@ -458,17 +464,10 @@ fn decode_aggregate_record(
         .then(|| decode_semantic_memcpy_kind(read_u32(record, 48)));
     let memory_kinds =
         activity == CuptiAggregateActivity::Memcpy && feature_flags & FEATURE_MEMORY_KINDS != 0;
-    let memory_kind = |offset: usize| {
-        memory_kinds
-            .then(|| decode_memory_kind(read_u32(record, offset)))
-            .transpose()
-            .map_err(|()| CuptiDecodeError::InvalidAggregateRecord {
-                index,
-                message: "memory kind is unsupported",
-            })
-    };
-    let src_memory = memory_kind(52)?;
-    let dst_memory = memory_kind(56)?;
+    let memory_kind =
+        |offset: usize| memory_kinds.then(|| decode_memory_kind(read_u32(record, offset)));
+    let src_memory = memory_kind(52);
+    let dst_memory = memory_kind(56);
     Ok(CuptiAggregateGroup {
         activity,
         name: has_name.then(|| name.to_owned()),
@@ -485,9 +484,10 @@ fn decode_aggregate_record(
     })
 }
 
-fn decode_memory_kind(value: u32) -> Result<MemoryKind, ()> {
-    Ok(match value {
-        0 => MemoryKind::Unknown,
+/// A CUPTI memory kind; one this xprobe does not know reads as unknown, and
+/// [`unrecognized_memory_kinds`] reports its value.
+const fn decode_memory_kind(value: u32) -> MemoryKind {
+    match value {
         1 => MemoryKind::Pageable,
         2 => MemoryKind::Pinned,
         3 => MemoryKind::Device,
@@ -495,8 +495,32 @@ fn decode_memory_kind(value: u32) -> Result<MemoryKind, ()> {
         5 => MemoryKind::Managed,
         6 => MemoryKind::DeviceStatic,
         7 => MemoryKind::ManagedStatic,
-        _ => return Err(()),
-    })
+        _ => MemoryKind::Unknown,
+    }
+}
+
+/// CUPTI memory kinds in copy records that this xprobe does not know, such
+/// as ones a newer CUPTI adds.
+fn unrecognized_memory_kinds(records: &[u8], feature_flags: u32) -> Vec<u32> {
+    if feature_flags & FEATURE_MEMORY_KINDS == 0 {
+        return Vec::new();
+    }
+    let aggregate = feature_flags & FEATURE_AGGREGATE_RECORDS != 0;
+    let mut values = BTreeSet::new();
+    for record in records.chunks_exact(RECORD_SIZE) {
+        let offsets = if aggregate {
+            (read_u32(record, 40) == 5).then_some([52, 56])
+        } else {
+            matches!(read_u32(record, 8), 5 | 6).then_some([56, 60])
+        };
+        for offset in offsets.into_iter().flatten() {
+            let value = read_u32(record, offset);
+            if value > 7 {
+                values.insert(value);
+            }
+        }
+    }
+    values.into_iter().collect()
 }
 
 fn decode_capture_state(value: u32) -> Result<CuptiCaptureState, CuptiDecodeError> {
@@ -532,12 +556,11 @@ fn decode_stop_reason(value: u32) -> Result<CuptiStopReason, CuptiDecodeError> {
 /// The attributes a CUPTI record carries beyond its `CudaEvent` fields.
 fn record_attributes(
     record: &[u8],
-    index: usize,
     kind: u32,
     name: &str,
     feature_flags: u32,
     unknown_start: bool,
-) -> Result<BTreeMap<String, Value>, CuptiDecodeError> {
+) -> BTreeMap<String, Value> {
     let mut attributes = BTreeMap::new();
     let is_api = matches!(kind, 1 | 2);
     let is_kernel = matches!(kind, 3 | 4);
@@ -568,14 +591,14 @@ fn record_attributes(
         );
     }
     if matches!(kind, 5 | 6) && feature_flags & FEATURE_MEMORY_KINDS != 0 {
-        insert_memory_kinds(&mut attributes, record, index)?;
+        insert_memory_kinds(&mut attributes, record);
     }
     // An activity still running at STOP whose start CUPTI did not report;
     // `place_unknown_starts` gives it a conservative time.
     if unknown_start {
         attributes.insert(START_UNKNOWN_ATTRIBUTE.to_owned(), Value::Bool(true));
     }
-    Ok(attributes)
+    attributes
 }
 
 fn decode_record(
@@ -618,7 +641,7 @@ fn decode_record(
     } else {
         (timestamp_raw, ClockDomain::Cupti, None)
     };
-    let attributes = record_attributes(record, index, kind, name, feature_flags, unknown_start)?;
+    let attributes = record_attributes(record, kind, name, feature_flags, unknown_start);
     let nvtx = decode_nvtx_event(record, index, is_nvtx, name, nvtx_domains)?;
 
     Ok(Event {
@@ -685,22 +708,12 @@ fn decode_kernel_resources(record: &[u8]) -> Option<KernelResources> {
 }
 
 /// A copy's source and destination memory, from its record's block fields.
-fn insert_memory_kinds(
-    attributes: &mut BTreeMap<String, Value>,
-    record: &[u8],
-    index: usize,
-) -> Result<(), CuptiDecodeError> {
+fn insert_memory_kinds(attributes: &mut BTreeMap<String, Value>, record: &[u8]) {
     for (attribute, offset) in [(SRC_MEMORY_ATTRIBUTE, 56), (DST_MEMORY_ATTRIBUTE, 60)] {
-        let memory = decode_memory_kind(read_u32(record, offset)).map_err(|()| {
-            CuptiDecodeError::InvalidMemcpyRecord {
-                index,
-                message: "memory kind is unsupported",
-            }
-        })?;
+        let memory = decode_memory_kind(read_u32(record, offset));
         let value = serde_json::to_value(memory).expect("a memory kind serializes");
         attributes.insert(attribute.to_owned(), value);
     }
-    Ok(())
 }
 
 fn decode_record_kind(

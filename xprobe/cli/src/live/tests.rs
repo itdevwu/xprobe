@@ -58,6 +58,7 @@ fn capture_snapshot(unnamed: u64, attached: bool, peer: bool) -> cupti::CuptiCap
         record_offset: 0,
         state: cupti::CuptiCaptureState::Active,
         stop_reason: cupti::CuptiStopReason::None,
+        unrecognized_memory_kinds: Vec::new(),
         record_capacity: 16,
         observed_records: 0,
         agent_dropped_records: 0,

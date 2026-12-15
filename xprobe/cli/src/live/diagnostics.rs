@@ -53,7 +53,28 @@ pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
                 "NVTX ranges were not recorded because the Agent did not record their domain: more than 255 domain names, a name longer than 127 bytes, more than 4096 domain handles (a target that calls nvtxDomainCreateA for every range), or a registration dropped while another thread held the Agent's lock",
             )
         }))
+        .chain(capture.and_then(unrecognized_memory_kind_warning))
         .collect()
+}
+
+/// Copies whose CUPTI memory kind this xprobe does not know still decode,
+/// with `unknown` source or destination memory.
+fn unrecognized_memory_kind_warning(capture: &cupti::CuptiCapture) -> Option<Warning> {
+    let kinds = &capture.unrecognized_memory_kinds;
+    (!kinds.is_empty()).then(|| {
+        let mut details = BTreeMap::new();
+        details.insert(
+            "memory_kinds".to_owned(),
+            serde_json::Value::from(kinds.clone()),
+        );
+        Warning {
+            code: "CUPTI_MEMORY_KIND_UNRECOGNIZED".to_owned(),
+            message: format!(
+                "CUPTI reported memory kinds {kinds:?} that this xprobe does not know; those copies report src_memory or dst_memory as unknown"
+            ),
+            details,
+        }
+    })
 }
 
 fn count_warning(code: &str, key: &str, count: u64, message: &str) -> Option<Warning> {
