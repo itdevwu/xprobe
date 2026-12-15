@@ -17,7 +17,11 @@ if [ "$#" -eq 1 ]; then
   tar -xzf "$archive" -C "$temporary_dir/archive"
   source_dir=$temporary_dir/archive/$package
 elif [ "$#" -eq 0 ]; then
-  source_dir=$temporary_dir/xprobe-$installer_version-linux-x86_64
+  case $(uname -m) in
+    aarch64|arm64) arch=aarch64 ;;
+    *) arch=x86_64 ;;
+  esac
+  source_dir=$temporary_dir/xprobe-$installer_version-linux-$arch
   mkdir -p \
     "$source_dir/bin" \
     "$source_dir/lib/xprobe/cuda12" \

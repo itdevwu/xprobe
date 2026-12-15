@@ -72,8 +72,9 @@ fi
 
 [ "$(uname -s)" = Linux ] || fail "only Linux is supported"
 case $(uname -m) in
-  x86_64|amd64) ;;
-  *) fail "only x86_64 is supported" ;;
+  x86_64|amd64) arch=x86_64 ;;
+  aarch64|arm64) arch=aarch64 ;;
+  *) fail "only x86_64 and aarch64 are supported" ;;
 esac
 
 glibc=$(getconf GNU_LIBC_VERSION) || fail "glibc was not found"
@@ -109,14 +110,15 @@ if [ -z "$source_dir" ]; then
   command -v curl >/dev/null 2>&1 || fail "curl is required to download xprobe"
   command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required to verify xprobe"
   temporary_dir=$(mktemp -d)
-  package=xprobe-$version-linux-x86_64
+  package=xprobe-$version-linux-$arch
   release_url=https://github.com/$repository/releases/download/v$version
   archive=$temporary_dir/$package.tar.gz
   checksum=$archive.sha256
 
   printf 'Downloading xprobe %s...\n' "$version"
   curl --fail --location --proto '=https' --tlsv1.2 \
-    --output "$archive" "$release_url/$package.tar.gz"
+    --output "$archive" "$release_url/$package.tar.gz" ||
+    fail "xprobe $version has no $package release package"
   curl --fail --location --proto '=https' --tlsv1.2 \
     --output "$checksum" "$release_url/$package.tar.gz.sha256"
   (cd "$temporary_dir" && sha256sum --check "$(basename "$checksum")")

@@ -5,10 +5,10 @@ The wheel installs the CLI into the environment's `bin/` and the CUPTI Agents
 into `libexec/xprobe/cudaNN/`, which the CLI searches as `bin/../libexec/xprobe`.
 `pip install --target` keeps `bin/`, `libexec/`, and `share/` but drops a
 `lib/` data directory, so the Agents do not go there. The wheel contains no
-Python code and supports glibc 2.28 or newer on x86_64, like the release
-archive.
+Python code and supports glibc 2.28 or newer on the archive's architecture,
+like the release archive.
 
-    scripts/build-wheel.py dist/xprobe-X.Y.Z-linux-x86_64 dist
+    scripts/build-wheel.py dist/xprobe-X.Y.Z-linux-ARCH dist
 """
 
 import base64
@@ -21,7 +21,11 @@ import sys
 import zipfile
 
 NAME = "xprobe"
-TAG = "py3-none-manylinux_2_28_x86_64"
+# Wheel tag for each release archive architecture.
+TAGS = {
+    "x86_64": "py3-none-manylinux_2_28_x86_64",
+    "aarch64": "py3-none-manylinux_2_28_aarch64",
+}
 # Fixed timestamp so the same inputs produce the same wheel.
 EPOCH = (2026, 1, 1, 0, 0, 0)
 KEYWORDS = (
@@ -100,9 +104,12 @@ def absolute_links(readme: str) -> str:
 
 
 def build(stage: pathlib.Path, output: pathlib.Path) -> pathlib.Path:
-    match = re.fullmatch(r"xprobe-(\d+\.\d+\.\d+)(?:-dev\.(\d+))?-linux-x86_64", stage.name)
+    match = re.fullmatch(
+        r"xprobe-(\d+\.\d+\.\d+)(?:-dev\.(\d+))?-linux-(x86_64|aarch64)", stage.name
+    )
     if match is None:
         raise SystemExit(f"unexpected staging directory name: {stage.name}")
+    tag = TAGS[match.group(3)]
     # Cargo's X.Y.Z-dev.N is PEP 440's X.Y.Z.devN.
     version = match.group(1) + (f".dev{match.group(2)}" if match.group(2) else "")
     data_dir = f"{NAME}-{version}.data"
@@ -123,7 +130,7 @@ def build(stage: pathlib.Path, output: pathlib.Path) -> pathlib.Path:
     entries.append((f"{dist_info}/METADATA", metadata(version, (stage / "README.md").read_text()).encode(), 0o644))
     entries.append((
         f"{dist_info}/WHEEL",
-        f"Wheel-Version: 1.0\nGenerator: xprobe build-wheel.py\nRoot-Is-Purelib: false\nTag: {TAG}\n".encode(),
+        f"Wheel-Version: 1.0\nGenerator: xprobe build-wheel.py\nRoot-Is-Purelib: false\nTag: {tag}\n".encode(),
         0o644,
     ))
     entries.append((f"{dist_info}/LICENSE", (stage / "LICENSE").read_bytes(), 0o644))
@@ -136,7 +143,7 @@ def build(stage: pathlib.Path, output: pathlib.Path) -> pathlib.Path:
     entries.append((f"{dist_info}/RECORD", record.getvalue().encode(), 0o644))
 
     output.mkdir(parents=True, exist_ok=True)
-    wheel = output / f"{NAME}-{version}-{TAG}.whl"
+    wheel = output / f"{NAME}-{version}-{tag}.whl"
     with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, data, mode in entries:
             info = zipfile.ZipInfo(name, date_time=EPOCH)
