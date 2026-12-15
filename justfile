@@ -66,6 +66,21 @@ test-cupti-live-cuda12: build
 test-cupti-live-cuda12-min: build
     python3 tests/integration/test_cuda12_compat.py "{{cuda12_compat_build_image}}" "{{cuda12_min_devel_image}}" target/debug/xprobe
 
+# Inject a real CUDA 13 Agent into a process that does not use CUDA; needs
+# no GPU, so it also runs on GPU-less x86_64 and aarch64 hosts.
+test-inject-agent-live: build
+    mkdir -p build/inject-agent
+    docker run --rm -v "$PWD:/workspace" -w /workspace "{{cuda13_devel_image}}" bash -euc '\
+      gcc -std=c11 -D_GNU_SOURCE -DXPROBE_HAS_CUPTI=1 -fPIC -shared -pthread -O2 \
+        -Wall -Wextra -Wpedantic -Werror -I/workspace/cupti/include \
+        -isystem /usr/local/cuda/include /workspace/cupti/src/cupti_agent.c \
+        -L/usr/local/cuda/lib64 -lcupti -o build/inject-agent/libxprobe-cupti.so; \
+      cp -L /usr/local/cuda/lib64/libcupti.so.13 build/inject-agent/; \
+      chown -R "$(stat -c %u:%g /workspace)" build/inject-agent'
+    XPROBE_TEST_AGENT="$PWD/build/inject-agent/libxprobe-cupti.so" \
+      XPROBE_TEST_CUPTI_DIR="$PWD/build/inject-agent" \
+      cargo test -p xprobe-cli --test inject_agent -- --ignored
+
 test-injection-live: build
     python3 tests/integration/test_inject.py "{{cuda13_devel_image}}"
 

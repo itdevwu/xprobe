@@ -26,7 +26,12 @@ jobs:
         run: gitlint --commits "$RANGE"
 
   build-and-test:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # aarch64-only code is compiled and linted only on an arm runner.
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -41,8 +46,44 @@ jobs:
       - run: just test-install
       - run: just test-skill-install
 
+  # Live host collectors and Agent injection that need no GPU, on both
+  # architectures.
+  host-live:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: CPU features
+        run: |
+          uname -m
+          grep -m1 -E '^(flags|Features)' /proc/cpuinfo
+          getconf PAGESIZE
+      - name: Install pinned Rust
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@just
+      - name: Install native build tools
+        run: sudo apt-get update && sudo apt-get install -y autopoint clang cmake ninja-build
+      - name: Allow perf events for CPU sampling
+        run: sudo sysctl -w kernel.perf_event_paranoid=1
+      - run: just test-bpf-live
+      - run: just test-cpu-live
+      - run: just test-python-sample-live
+      - run: just test-inject-agent-live
+
   release-package:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
@@ -50,14 +91,14 @@ jobs:
       - name: Build and install release archive
         run: |
           scripts/build-release.sh
-          tests/install/test_install.sh dist/xprobe-*-linux-x86_64.tar.gz
+          tests/install/test_install.sh dist/xprobe-*-linux-${{ matrix.arch }}.tar.gz
       - name: Build PyPI wheel
         run: |
-          stage=$(find dist -maxdepth 1 -type d -name 'xprobe-*-linux-x86_64')
+          stage=$(find dist -maxdepth 1 -type d -name 'xprobe-*-linux-${{ matrix.arch }}')
           scripts/build-wheel.py "${stage}" dist/wheel
       - uses: actions/upload-artifact@v7
         with:
-          name: xprobe-wheel
+          name: xprobe-wheel-${{ matrix.arch }}
           path: dist/wheel/*.whl
           if-no-files-found: error
 
@@ -75,6 +116,8 @@ jobs:
             python: "3.12"
           - runner: ubuntu-24.04
             python: "3.13"
+          - runner: ubuntu-24.04-arm
+            python: "3.12"
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
@@ -84,7 +127,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - uses: actions/download-artifact@v8
         with:
-          name: xprobe-wheel
+          name: xprobe-wheel-${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
           path: wheel
       - name: Install the wheel and run xprobe
         run: PYTHON=python tests/install/test_wheel.sh wheel/*.whl
