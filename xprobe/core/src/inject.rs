@@ -637,9 +637,12 @@ impl RemoteProcess {
         }
     }
 
+    /// The call ended in a fault: at address 0 when it returned, elsewhere
+    /// when it trapped. A jump to a misaligned address raises SIGBUS on
+    /// aarch64 and an invalid instruction SIGILL.
     fn wait_for_call(&mut self) -> Result<(), InjectError> {
         match self.wait_status()? {
-            WaitStatus::Stopped(_, Signal::SIGSEGV) => Ok(()),
+            WaitStatus::Stopped(_, Signal::SIGSEGV | Signal::SIGBUS | Signal::SIGILL) => Ok(()),
             status => Err(InjectError::UnexpectedStop(status)),
         }
     }
