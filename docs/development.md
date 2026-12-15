@@ -34,6 +34,7 @@ Run `just --list` for the complete list. Key suites:
 | `just test-cupti-live` / `-cuda12` / `-cuda12-min` | Live CUPTI ABI, kernel/memcpy/memset, and CUDA 12.0 min-compat | Pinned CUDA 13.3 / 12.9 / 12.0 images |
 | `just test-nvtx-live` / `-cuda12` | NVTX from startup injection and from online attach: nested/process ranges, registered strings, domains and `domain=`, truncation, logical stop reuse | Pinned CUDA 13 / 12 images + ptrace access |
 | `just test-injection-live` / `-cuda12` | Live ptrace injection, stop, and reactivation twice | Adds `SYS_PTRACE`, no `--privileged` |
+| `just test-inject-agent-live` | Injects a real CUDA 13 Agent into a process without CUDA: control socket, ARM without a driver, cleanup | Docker to build the Agent; no GPU (x86_64 or aarch64) |
 | `just test-cupti-graph-stress-live` / `-cuda12` | Repeated kernel captures against a tight CUDA Graph replay loop; the target must keep running | Pinned CUDA 13.3 / 12.9 images |
 | `just test-cupti-graph-trace-live` / `-cuda12` | Whole-graph captures against a replay loop that instantiates new graphs between captures: exact graph and launch pairs, a kernel capture on the same target, 50 repeated captures, CUDA 12 refusing snapshots, and an untraced target refused | Pinned CUDA 13.3 / 12.9 images |
 | `just test-multisource-live` / `-cuda12` | Combined host uprobe + CUPTI capture and repeated `ARM`/`STOP` | Needs GPU + BPF |
