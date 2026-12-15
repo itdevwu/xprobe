@@ -9,6 +9,11 @@ use std::{
 use xprobe_protocol::{ErrorCode, ProcessReport};
 
 const SUPPORTED_MAJORS: [u32; 2] = [12, 13];
+/// The toolkit's per-target directory: aarch64 server toolkits use SBSA.
+#[cfg(target_arch = "x86_64")]
+const CUDA_TARGET_DIRECTORY: &str = "x86_64-linux";
+#[cfg(target_arch = "aarch64")]
+const CUDA_TARGET_DIRECTORY: &str = "sbsa-linux";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CuptiLibrary {
@@ -620,7 +625,9 @@ fn known_cuda_paths(major: u32) -> Result<Vec<PathBuf>, CuptiCompatibilityError>
     let mut paths = Vec::new();
     for root in roots {
         paths.push(root.join(format!("extras/CUPTI/lib64/libcupti.so.{major}")));
-        paths.push(root.join(format!("targets/x86_64-linux/lib/libcupti.so.{major}")));
+        paths.push(root.join(format!(
+            "targets/{CUDA_TARGET_DIRECTORY}/lib/libcupti.so.{major}"
+        )));
         paths.push(root.join(format!("lib64/libcupti.so.{major}")));
     }
     Ok(paths)
