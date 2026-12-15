@@ -152,23 +152,28 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           version=${version/-dev./.dev}
           # The simple index is cached for minutes after an upload; the
-          # per-version JSON is fresh on its first request.
+          # per-version JSON is fresh on its first request, though it can
+          # list one wheel before the other. Wait until it lists them all.
+          expected=$(ls dist/*.whl | wc -l)
+          mkdir -p public
+          : > wheels.txt
           for attempt in $(seq 1 30); do
             if curl -fsSL -o release.json "https://pypi.org/pypi/xprobe/${version}/json?attempt=${attempt}"; then
-              break
-            fi
-            sleep 10
-          done
-          mkdir -p public
-          # PyPI serves every wheel this run built, byte for byte.
-          python - <<'PY' > wheels.txt
+              python - <<'PY' > wheels.txt
           import json
-          files = json.load(open("release.json"))["urls"]
-          for wheel in files:
+          for wheel in json.load(open("release.json"))["urls"]:
               if wheel["packagetype"] == "bdist_wheel":
                   print(wheel["url"], wheel["digests"]["sha256"])
           PY
-          test "$(wc -l < wheels.txt)" -eq "$(ls dist/*.whl | wc -l)"
+              [ "$(wc -l < wheels.txt)" -eq "${expected}" ] && break
+            fi
+            sleep 10
+          done
+          if [ "$(wc -l < wheels.txt)" -ne "${expected}" ]; then
+            echo "PyPI lists $(wc -l < wheels.txt) of ${expected} wheels for ${version}" >&2
+            exit 1
+          fi
+          # PyPI serves every wheel this run built, byte for byte.
           while read -r url digest; do
             curl -fsSL -o "public/${url##*/}" "$url"
             echo "${digest}  public/${url##*/}" | sha256sum -c -
