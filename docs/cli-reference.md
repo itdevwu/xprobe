@@ -238,7 +238,7 @@ Each inventory is a live mode that runs for `--duration-ms` and reports totals i
 - It samples the GIL holder at `--python-hz` (default 999). By default it sweeps every thread up to 100 times a second, slower when the threads would take more than 6,400 stack reads a second (`collection.sweep_reads_per_second`); `--python-threads-hz N` fixes the sweep rate and `0` turns sweeps off. `collection` reports the requested and achieved rate of each.
 - Every sample is kept: memory grows by a few dozen bytes per sample plus each distinct stack, and the JSONL is written as it is produced.
 - On 3.13 and later it checks its offsets against `_Py_DebugOffsets`. Unsupported and free-threaded builds return `UNSUPPORTED_PYTHON_VERSION`.
-- Reads that race with the interpreter are discarded and counted in `inconsistent_reads`.
+- Reads that race with the interpreter are discarded and counted in `inconsistent_reads`. Short-lived frames race more often, so discarded reads under-count them. `quality.issues` notes this as `PYTHON_READS_INCONSISTENT` (`info`); `quality.verdict` is `caution` when more than half of the GIL ticks have no stack. Rate and TID warnings are listed there as `info` too.
 - For blocked threads it reports native waits from `/proc/<pid>/task/<tid>/syscall`.
 - Every sample is written with its `CLOCK_MONOTONIC` time to a JSONL artifact (`schemas/python-sample-record.schema.json`).
 - Frames report `first_line`, the line where the function starts, not the current line.

@@ -77,6 +77,10 @@ fn print_python_sample(result: &PythonSampleResult) {
     if let Some(ReadLatency { p50_ns, p99_ns, .. }) = collection.read_latency {
         println!("  stack read p50 {p50_ns} ns, p99 {p99_ns} ns");
     }
+    println!("Quality: {:?}", result.quality.verdict);
+    for issue in &result.quality.issues {
+        println!("  {:?} {}: {}", issue.severity, issue.code, issue.message);
+    }
 }
 
 fn locate_failure(error: &PythonLocateError) -> CommandFailure {
