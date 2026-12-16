@@ -71,10 +71,10 @@ def fake_measure(spec_path: pathlib.Path, events_path: pathlib.Path) -> int:
     return 0
 
 
-def run_contract() -> None:
+def run_workflow() -> None:
     workspace = pathlib.Path(__file__).resolve().parents[2]
     fixture = json.loads(
-        (workspace / "tests/agent-contract/fixtures/multi-process.json").read_text()
+        (workspace / "tests/interface/fixtures/multi-process.json").read_text()
     )
     selected = verified_selection(fixture, fixture["validations"])
     try:
@@ -178,7 +178,7 @@ def main() -> int:
         return fake_measure(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]))
     if len(sys.argv) != 1:
         raise SystemExit(f"usage: {sys.argv[0]}")
-    run_contract()
+    run_workflow()
     return 0
 
 

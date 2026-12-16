@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ExportFormat, TargetIdentity};
 
-/// Version of the capture manifest contract.
+/// Version of the capture manifest format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum ManifestVersion {
     #[serde(rename = "1.0")]

@@ -290,7 +290,7 @@
       ]
     },
     "ManifestVersion": {
-      "description": "Version of the capture manifest contract.",
+      "description": "Version of the capture manifest format.",
       "type": "string",
       "enum": [
         "1.0"

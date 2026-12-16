@@ -16,7 +16,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PAGE = ROOT / "skills/xprobe-perf-profiling/references/pytorch.md"
-FIXTURES = ROOT / "tests/agent-contract/fixtures/pytorch"
+FIXTURES = ROOT / "tests/interface/fixtures/pytorch"
 MODES = ("eager", "compiled", "graph", "nvtx", "train", "serve", "graphtrace")
 
 

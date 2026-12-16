@@ -9,7 +9,7 @@ Update the version in:
 - `install.sh` (default version)
 - Versioned links in `docs/installation.md`
 
-`just test-agent-contract` checks `Cargo.toml >= install.sh` and the versioned links in `docs/installation.md`.
+`just test-interface` checks `Cargo.toml >= install.sh` and the versioned links in `docs/installation.md`.
 
 Pre-releases use `X.Y.Z-dev.N` (CMake takes `X.Y.Z`, PyPI wheel uses PEP 440 `X.Y.Z.devN` so `pip install xprobe` skips them unless `--pre` or an exact version is requested). Tag pre-releases on the feature branch.
 

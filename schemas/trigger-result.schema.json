@@ -690,7 +690,7 @@
       ]
     },
     "SchemaVersion3": {
-      "description": "Version of records whose shape changed in xprobe 0.6.\n\nRecords keep their own version so unchanged contracts, such as Event JSONL\nartifacts, remain readable at `2.0`.",
+      "description": "Version of records whose shape changed in xprobe 0.6.\n\nRecords keep their own version so unchanged formats, such as Event JSONL\nartifacts, remain readable at `2.0`.",
       "type": "string",
       "enum": [
         "3.0"

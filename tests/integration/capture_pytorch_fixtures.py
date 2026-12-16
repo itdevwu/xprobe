@@ -6,7 +6,7 @@ and under emit_nvtx, and captures each with xprobe: launch APIs, kernels, and
 NVTX ranges as Event JSONL, plus --python-sample stacks. A training step, a
 two-process server, and a decode loop replaying two CUDA Graphs under
 whole-graph tracing (XPROBE_CUPTI_GRAPH_TRACE=1) run as their own targets. The outputs are cut to
-a short window and written to tests/agent-contract/fixtures/pytorch/, where the
+a short window and written to tests/interface/fixtures/pytorch/, where the
 Skill's fixture tests read them.
 
     just capture-pytorch-fixtures      # needs a GPU and the pinned PyTorch image
@@ -45,7 +45,7 @@ WINDOW_NS = {
     "serve": 25_000_000,
     "graphtrace": 20_000_000,
 }
-FIXTURES = pathlib.Path("tests/agent-contract/fixtures/pytorch")
+FIXTURES = pathlib.Path("tests/interface/fixtures/pytorch")
 
 
 def main() -> None:

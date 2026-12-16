@@ -1,6 +1,6 @@
 # PyTorch in xprobe artifacts
 
-What PyTorch leaves in Event JSONL and `--python-sample` JSONL, how those records join, and short recipes that each produce one kind of evidence. Every statement and recipe here is checked against real captures of PyTorch 2.8, CUDA 12.9, and Triton 3.3 in eager mode, under `torch.compile`, as a CUDA Graph replay, under `emit_nvtx`, in a training step, in a two-process prefill/decode serving loop, and in a decode loop replaying two CUDA Graphs under whole-graph tracing (`tests/agent-contract/fixtures/pytorch/`).
+What PyTorch leaves in Event JSONL and `--python-sample` JSONL, how those records join, and short recipes that each produce one kind of evidence. Every statement and recipe here is checked against real captures of PyTorch 2.8, CUDA 12.9, and Triton 3.3 in eager mode, under `torch.compile`, as a CUDA Graph replay, under `emit_nvtx`, in a training step, in a two-process prefill/decode serving loop, and in a decode loop replaying two CUDA Graphs under whole-graph tracing (`tests/interface/fixtures/pytorch/`).
 
 ## What each mode leaves
 

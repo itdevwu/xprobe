@@ -457,7 +457,7 @@ def check_installation_docs(workspace: pathlib.Path) -> None:
 
 def main() -> None:
     if len(sys.argv) != 2:
-        raise SystemExit("usage: test_contract.py <xprobe-binary>")
+        raise SystemExit("usage: test_interface.py <xprobe-binary>")
 
     workspace = pathlib.Path(__file__).resolve().parents[2]
     binary = (workspace / sys.argv[1]).resolve()
@@ -474,7 +474,7 @@ def main() -> None:
 
     doctor = run_json(binary, ["doctor"])
     assert "capabilities" in doctor and "checks" in doctor
-    with tempfile.TemporaryDirectory(prefix="xprobe-contract-") as directory:
+    with tempfile.TemporaryDirectory(prefix="xprobe-interface-") as directory:
         nvidia_smi = pathlib.Path(directory) / "nvidia-smi"
         nvidia_smi.write_text(f"#!/bin/sh\nprintf '%s\\n' '{os.getpid()}, GPU-test'\n")
         nvidia_smi.chmod(0o755)
@@ -499,7 +499,7 @@ def main() -> None:
             "--from",
             "cuda:runtime_api:cudaLaunchKernel:entry",
             "--to",
-            "cuda:kernel_start:name~xprobe_contract_kernel.*",
+            "cuda:kernel_start:name~xprobe_interface_kernel.*",
             "--match",
             "exact",
         ],

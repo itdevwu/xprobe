@@ -101,7 +101,7 @@
   Ninja, or autotools. Set `PYTORCH_ENV` (from `environment-pytorch.yml`) for
   PyTorch live tests and `just test-release-live`.
 - Rust changes: `just fmt-check`, `just lint`, `just test`.
-- CLI, schema, docs, or Skill changes: `just test-agent-contract` (includes
+- CLI, schema, docs, or Skill changes: `just test-interface` (includes
   deterministic fixture tests for bundled Skill scripts).
 - Subsystem live tests (run matching recipe for touched code): `test-bpf-live`,
   `test-cupti-live`, `test-cupti-graph-stress-live` and
