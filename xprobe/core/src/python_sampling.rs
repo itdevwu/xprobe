@@ -169,8 +169,12 @@ pub struct PythonCapture {
 const LIST_LIMIT: usize = 50;
 /// Share of discarded reads above which the result notes them.
 const INCONSISTENT_NOTE_SHARE: f64 = 0.05;
-/// Share of GIL ticks without a stack above which the verdict is caution.
+/// Share of held GIL ticks without a stack above which the verdict is
+/// caution.
 const UNATTRIBUTED_CAUTION_SHARE: f64 = 0.5;
+/// Held GIL ticks needed before that share can turn the verdict: a mostly
+/// idle interpreter holds the GIL too rarely for the share to mean much.
+const HELD_TICKS_FOR_CAUTION: u64 = 100;
 /// Share of the requested rate below which the result warns.
 const RATE_WARNING_SHARE: f64 = 0.9;
 
@@ -396,9 +400,10 @@ fn warning(code: &str, message: String) -> Warning {
 ///
 /// A read whose stack changed while it was read is discarded, and a
 /// short-lived frame changes more often than a long-lived one, so discarded
-/// GIL ticks under-count short-lived frames. That is noted as info; the
-/// verdict turns to caution when kept stacks and released ticks cover less
-/// than half of the GIL ticks.
+/// GIL ticks under-count short-lived frames. That is noted as info with the
+/// unattributed share of all GIL ticks and of the ticks a thread held the
+/// GIL. The verdict turns to caution when more than half of the held ticks,
+/// over at least [`HELD_TICKS_FOR_CAUTION`] of them, have no stack.
 fn quality(
     request: &SamplingRequest,
     capture: &PythonCapture,
@@ -410,11 +415,10 @@ fn quality(
     let mut issues = Vec::new();
     let mut warnings = Vec::new();
     let attempted = capture.samples.len() as u64 + counters.inconsistent;
-    let unattributed = counters
-        .gil_ticks
-        .saturating_sub(gil_samples + counters.gil_idle);
-    let unattributed_share = ratio(unattributed, counters.gil_ticks);
-    let low_coverage = unattributed_share > UNATTRIBUTED_CAUTION_SHARE;
+    let held = counters.gil_ticks.saturating_sub(counters.gil_idle);
+    let unattributed = held.saturating_sub(gil_samples);
+    let held_share = ratio(unattributed, held);
+    let low_coverage = held >= HELD_TICKS_FOR_CAUTION && held_share > UNATTRIBUTED_CAUTION_SHARE;
     if low_coverage || ratio(counters.inconsistent, attempted) > INCONSISTENT_NOTE_SHARE {
         issues.push(QualityIssue {
             code: "PYTHON_READS_INCONSISTENT".to_owned(),
@@ -425,9 +429,11 @@ fn quality(
             },
             message: format!(
                 "{} of {attempted} stack reads changed while they were read and were discarded; \
-                 {:.1}% of GIL ticks have no stack, and short-lived frames are under-counted",
+                 {unattributed} GIL ticks have no stack ({:.1}% of all GIL ticks, {:.1}% of \
+                 those a thread held the GIL), and short-lived frames are under-counted",
                 counters.inconsistent,
-                unattributed_share * 100.0
+                ratio(unattributed, counters.gil_ticks) * 100.0,
+                held_share * 100.0
             ),
         });
     }
@@ -827,33 +833,47 @@ mod tests {
     }
 
     #[test]
-    fn notes_discarded_reads_and_cautions_when_most_gil_ticks_lack_a_stack() {
+    fn notes_discarded_reads_and_cautions_when_most_held_gil_ticks_lack_a_stack() {
         let request = two_ms_request();
         let native = std::collections::BTreeMap::new();
-        // Two more GIL ticks whose reads were discarded: 2 of 7 lack a stack.
         let mut capture = two_ms_capture();
-        capture.counters.gil_ticks = 7;
-        capture.counters.inconsistent = 2;
-        let result = analyze(&request, &capture, &native);
-        assert_eq!(result.quality.verdict, QualityVerdict::Good);
-        let issue = &result.quality.issues[0];
+        let mut verdict = |gil_ticks, gil_idle, inconsistent| {
+            capture.counters.gil_ticks = gil_ticks;
+            capture.counters.gil_idle = gil_idle;
+            capture.counters.inconsistent = inconsistent;
+            let result = analyze(&request, &capture, &native);
+            assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+            let issue = result.quality.issues[0].clone();
+            assert_eq!(issue.code, "PYTHON_READS_INCONSISTENT");
+            (result.quality.verdict, issue.severity, issue.message)
+        };
+
+        // Four GIL samples, one released tick, two discarded: 2 of 6 held
+        // ticks lack a stack.
+        let (result, severity, message) = verdict(7, 1, 2);
         assert_eq!(
-            (issue.code.as_str(), issue.severity),
-            ("PYTHON_READS_INCONSISTENT", QualitySeverity::Info)
+            (result, severity),
+            (QualityVerdict::Good, QualitySeverity::Info)
         );
         assert!(
-            issue.message.contains("28.6% of GIL ticks"),
-            "{}",
-            issue.message
+            message.contains("2 GIL ticks have no stack (28.6% of all GIL ticks, 33.3% of"),
+            "{message}"
         );
-        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
 
-        // Eight discarded of 13: more than half of the GIL ticks lack a stack.
-        capture.counters.gil_ticks = 13;
-        capture.counters.inconsistent = 8;
-        let result = analyze(&request, &capture, &native);
-        assert_eq!(result.quality.verdict, QualityVerdict::Caution);
-        assert_eq!(result.quality.issues[0].severity, QualitySeverity::Caution);
+        // The GIL is released on 80% of ticks, and 196 of the 200 held ticks
+        // lack a stack: under a fifth of all ticks, but most held ones.
+        let (result, severity, _) = verdict(1000, 800, 196);
+        assert_eq!(
+            (result, severity),
+            (QualityVerdict::Caution, QualitySeverity::Caution)
+        );
+
+        // An interpreter that held the GIL on only 50 ticks stays good.
+        let (result, severity, _) = verdict(1000, 950, 46);
+        assert_eq!(
+            (result, severity),
+            (QualityVerdict::Good, QualitySeverity::Info)
+        );
     }
 
     #[test]
