@@ -9,7 +9,7 @@ Prefer selector hints emitted by xprobe (`*_selector_hint` in inventories, `sele
 | Native function | `uprobe:<binary>:<symbol>:entry\|return` |
 | C++ signature with `::` | `uprobe:<binary>:symbol=<full-demangled-signature>:entry\|return` |
 | Stripped / local offset | `uprobe:<binary>:+0x<file-offset>:entry\|return` |
-| Syscall | `syscall:<name>:entry\|exit` |
+| Syscall | `syscall:<name>:entry\|exit` (uses the host arch's syscall names: e.g. `openat`, `ppoll`, `epoll_pwait` on aarch64) |
 | Kernel tracepoint | `tracepoint:<category>:<name>` (identity + timestamp only) |
 | CPython GC | `python:gc_start`, `python:gc_end` (requires USDT markers in mapped Python/`libpython`) |
 | CUDA Runtime / Driver API | `cuda:runtime_api\|driver_api:<name>:entry\|exit` |
@@ -88,7 +88,7 @@ Graph rules:
 
 - **`--python-sample` rates**: the GIL holder is sampled at 999 Hz. All-thread sweeps run up to 100 times a second and slow down to stay within 6,400 stack reads a second, so 640 threads sweep about 10 times a second; `collection.threads_hz_achieved` shows the rate reached. Set `--python-threads-hz` for a fixed rate, or `0` to sample only the GIL holder. Every sample is kept.
 - **`--cpu-sample` rate & lists**: samples each thread's on-CPU time at 999 Hz and keeps every sample; `--max-groups` only sets how many groups and hotspots are listed. If `symbolization.python_status` is `unsupported` (CPython <3.12) or `inactive` (3.12+ without `-X perf`), use `--python-sample` instead.
-- **Agent hot-path filtering**: kernel and NVTX `name~REGEX` expressions run inside the CUPTI Agent only when they reduce to a literal exact, prefix (`^foo.*`), suffix (`.*foo$`), or contains (`.*foo.*`) shorter than 128 bytes. Complex regexes filter in the CLI after a broader capture and hit `--max-events` much faster. Escape regex metacharacters. If an aggregate group has `name_complete: false`, keep its truncated prefix without `$`.
+- **Agent hot-path filtering**: kernel and NVTX `name~REGEX` expressions run inside the CUPTI Agent when they reduce to a literal exact, prefix (`^foo.*`), suffix (`.*foo$`), or contains (`.*foo.*`) shorter than 128 bytes. Complex kernel regexes fall back to CLI filtering after a broader capture and hit `--max-events` much faster; NVTX selectors accept only those literal forms (complex NVTX regexes fail validation with `INVALID_EVENT_SELECTOR`). Escape regex metacharacters. If an aggregate group has `name_complete: false`, keep its truncated prefix without `$`.
 - **Uprobe cost**: uprobes trap into the kernel on every call (costlier on VMs/WSL2). Avoid uprobes on functions called tens of thousands of times per second; measure a coarser caller or use `--cpu-sample` / `--syscall-aggregate`.
 - **Kernel activity cost**: any `cuda:kernel_*` selector, `stream-order`, or kernel `--aggregate` turns on CUPTI kernel activity, whose cost grows with the kernel launch rate rather than kernel duration; an Agent-side `name~` filter reduces records, not that cost. To time an end-to-end boundary such as a step or request, pair NVTX ranges or the bounding copies (`cuda:memcpy_*`) instead, and measure the CPU side with `--python-sample`, which does not use CUPTI.
 - **High-rate GPU workloads**: `stream-order` and `--trigger-*` record all GPU activity. Size `--max-events` from an `--aggregate` count (`~2 * activities * duration_s` plus headroom), keep `--duration-ms` short, or bound hot paths with `--samples`. On `EVENT_RATE_TOO_HIGH`, narrow the selector or shorten the window before raising `--max-events`.
