@@ -1,10 +1,10 @@
 # Installation
 
-xprobe release packages target Linux x86_64 with glibc 2.28 or newer (RHEL/Rocky/Alma 8, Ubuntu 20.04, Debian 11, and newer) and include both the CLI and separate CUDA 12 / CUDA 13 CUPTI Agents. No CUDA toolkit is needed to install xprobe; the NVIDIA driver and CUPTI only matter when profiling GPU events.
+xprobe release packages target Linux x86_64 and aarch64 with glibc 2.28 or newer (RHEL/Rocky/Alma 8, Ubuntu 20.04, Debian 11, and newer) and include both the CLI and separate CUDA 12 / CUDA 13 CUPTI Agents. No CUDA toolkit is needed to install xprobe; the NVIDIA driver and CUPTI only matter when profiling GPU events.
 
 ## Python package (recommended)
 
-Published on PyPI as a `manylinux_2_28_x86_64` wheel with zero Python dependencies:
+Published on PyPI as `manylinux_2_28_x86_64` and `manylinux_2_28_aarch64` wheels with zero Python dependencies:
 
 ```bash
 pip install xprobe
@@ -14,6 +14,8 @@ xprobe --version
 For pre-releases (`X.Y.Z.devN`), pass `--pre` (`pip install --pre xprobe`).
 
 `pip` installs `xprobe` into `<env>/bin/` and the CUPTI Agents into `<env>/libexec/xprobe/cuda12` and `cuda13` (the CLI looks there automatically), plus `schemas/` and `skills/` under `<env>/share/xprobe`. This works in virtualenvs, conda/mamba, `pip install --user`, and `pip install --target DIR` (run `DIR/bin/xprobe`).
+
+A system Python whose `site-packages` is writable but whose prefix is not (common in containers running as a non-root user) fails with `Permission denied` on `<prefix>/libexec` and can leave an incomplete install that a later `pip install --user xprobe` reports as already satisfied. Install into a virtualenv or with `--target DIR` instead.
 
 ## Standalone release archive
 
@@ -47,7 +49,7 @@ sh install.sh --prefix /opt/xprobe
 ```bash
 version=0.7.6-dev.1
 base=https://github.com/itdevwu/xprobe/releases/download/v$version
-archive=xprobe-$version-linux-x86_64.tar.gz
+archive=xprobe-$version-linux-$(uname -m).tar.gz
 
 curl -fLO "$base/$archive"
 curl -fLO "$base/$archive.sha256"
@@ -63,7 +65,7 @@ gh attestation verify "$archive" \
   --deny-self-hosted-runners \
   --predicate-type https://spdx.dev/Document
 tar -xzf "$archive"
-"./xprobe-$version-linux-x86_64/install.sh"
+"./xprobe-$version-linux-$(uname -m)/install.sh"
 ```
 
 The unpacked tarball can also be run in place as long as `bin/` and `lib/` stay together.
