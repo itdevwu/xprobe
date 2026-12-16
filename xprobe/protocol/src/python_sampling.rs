@@ -3,7 +3,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{EvidenceArtifact, SchemaVersion3, SessionStatus, TargetIdentity, Warning};
+use crate::{
+    EvidenceArtifact, ResultQuality, SchemaVersion3, SessionStatus, TargetIdentity, Warning,
+};
 
 /// One Python function in a sampled stack.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -73,8 +75,9 @@ pub struct PythonHotspot {
 pub struct PythonSampleInventory {
     pub name: Option<String>,
     pub duration_ms: u64,
-    /// Stacks of the GIL holder; proportions are of GIL ticks, so they sum
-    /// with `gil_released_proportion` to one.
+    /// Stacks of the GIL holder; proportions are of GIL ticks. Ticks whose
+    /// read was discarded have no stack, so the proportions and
+    /// `gil_released_proportion` can sum to less than one.
     pub gil_stack_groups: Vec<PythonStackGroup>,
     pub gil_hotspots: Vec<PythonHotspot>,
     /// Share of GIL ticks on which no thread held the GIL: native code that
@@ -164,6 +167,7 @@ pub struct PythonSampleResult {
     pub collection: PythonSampleCollection,
     /// Every sample with its timestamp, one `PythonSampleRecord` per line.
     pub artifact: Option<EvidenceArtifact>,
+    pub quality: ResultQuality,
     #[serde(default)]
     pub warnings: Vec<Warning>,
 }

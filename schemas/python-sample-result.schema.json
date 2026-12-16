@@ -24,6 +24,9 @@
     "ok": {
       "type": "boolean"
     },
+    "quality": {
+      "$ref": "#/$defs/ResultQuality"
+    },
     "schema_version": {
       "$ref": "#/$defs/SchemaVersion3"
     },
@@ -52,7 +55,8 @@
     "status",
     "target",
     "inventory",
-    "collection"
+    "collection",
+    "quality"
   ],
   "$defs": {
     "ClockAnchor": {
@@ -419,7 +423,7 @@
           "format": "double"
         },
         "gil_stack_groups": {
-          "description": "Stacks of the GIL holder; proportions are of GIL ticks, so they sum\nwith `gil_released_proportion` to one.",
+          "description": "Stacks of the GIL holder; proportions are of GIL ticks. Ticks whose\nread was discarded have no stack, so the proportions and\n`gil_released_proportion` can sum to less than one.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/PythonStackGroup"
@@ -512,6 +516,47 @@
         }
       ]
     },
+    "QualityIssue": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/QualitySeverity"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "severity",
+        "message"
+      ]
+    },
+    "QualitySeverity": {
+      "type": "string",
+      "enum": [
+        "info",
+        "caution"
+      ]
+    },
+    "QualityVerdict": {
+      "oneOf": [
+        {
+          "description": "No caution-level issue; info issues may still be listed.",
+          "type": "string",
+          "const": "good"
+        },
+        {
+          "description": "At least one issue limits how the latency may be interpreted.",
+          "type": "string",
+          "const": "caution"
+        }
+      ]
+    },
     "ReadLatency": {
       "type": "object",
       "properties": {
@@ -536,6 +581,26 @@
         "p50_ns",
         "p99_ns",
         "max_ns"
+      ]
+    },
+    "ResultQuality": {
+      "description": "Deterministic interpretation of the result's quality fields.",
+      "type": "object",
+      "properties": {
+        "issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QualityIssue"
+          }
+        },
+        "verdict": {
+          "$ref": "#/$defs/QualityVerdict"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "verdict",
+        "issues"
       ]
     },
     "SchemaVersion3": {

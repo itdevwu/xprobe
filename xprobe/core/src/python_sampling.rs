@@ -10,8 +10,8 @@ use std::time::Duration;
 use xprobe_protocol::{
     CpuStackFrame, PythonFrame, PythonHotspot, PythonNativeLeaf, PythonNativeWait,
     PythonSampleCollection, PythonSampleInventory, PythonSampleRecord, PythonSampleResult,
-    PythonStackGroup, PythonTidSource, ReadLatency, SchemaVersion3, SessionStatus, TargetIdentity,
-    Warning,
+    PythonStackGroup, PythonTidSource, QualityIssue, QualitySeverity, QualityVerdict, ReadLatency,
+    ResultQuality, SchemaVersion3, SessionStatus, TargetIdentity, Warning,
 };
 
 /// A function in a sampled stack.
@@ -167,8 +167,10 @@ pub struct PythonCapture {
 
 /// Stack groups and hotspots kept per list.
 const LIST_LIMIT: usize = 50;
-/// Share of discarded reads above which the result warns.
-const INCONSISTENT_WARNING_SHARE: f64 = 0.05;
+/// Share of discarded reads above which the result notes them.
+const INCONSISTENT_NOTE_SHARE: f64 = 0.05;
+/// Share of GIL ticks without a stack above which the verdict is caution.
+const UNATTRIBUTED_CAUTION_SHARE: f64 = 0.5;
 /// Share of the requested rate below which the result warns.
 const RATE_WARNING_SHARE: f64 = 0.9;
 
@@ -389,24 +391,45 @@ fn warning(code: &str, message: String) -> Warning {
     }
 }
 
-/// Warnings for discarded reads, missed rates, and unmapped TIDs.
-fn quality_warnings(
+/// Quality issues and warnings for discarded reads, missed rates, and
+/// unmapped TIDs.
+///
+/// A read whose stack changed while it was read is discarded, and a
+/// short-lived frame changes more often than a long-lived one, so discarded
+/// GIL ticks under-count short-lived frames. That is noted as info; the
+/// verdict turns to caution when kept stacks and released ticks cover less
+/// than half of the GIL ticks.
+fn quality(
     request: &SamplingRequest,
     capture: &PythonCapture,
+    gil_samples: u64,
     gil_hz_achieved: f64,
     threads_hz_achieved: f64,
-) -> Vec<Warning> {
+) -> (ResultQuality, Vec<Warning>) {
     let counters = capture.counters;
+    let mut issues = Vec::new();
     let mut warnings = Vec::new();
     let attempted = capture.samples.len() as u64 + counters.inconsistent;
-    if ratio(counters.inconsistent, attempted) > INCONSISTENT_WARNING_SHARE {
-        warnings.push(warning(
-            "PYTHON_READS_INCONSISTENT",
-            format!(
-                "{} of {attempted} stack reads changed while they were read and were discarded",
-                counters.inconsistent
+    let unattributed = counters
+        .gil_ticks
+        .saturating_sub(gil_samples + counters.gil_idle);
+    let unattributed_share = ratio(unattributed, counters.gil_ticks);
+    let low_coverage = unattributed_share > UNATTRIBUTED_CAUTION_SHARE;
+    if low_coverage || ratio(counters.inconsistent, attempted) > INCONSISTENT_NOTE_SHARE {
+        issues.push(QualityIssue {
+            code: "PYTHON_READS_INCONSISTENT".to_owned(),
+            severity: if low_coverage {
+                QualitySeverity::Caution
+            } else {
+                QualitySeverity::Info
+            },
+            message: format!(
+                "{} of {attempted} stack reads changed while they were read and were discarded; \
+                 {:.1}% of GIL ticks have no stack, and short-lived frames are under-counted",
+                counters.inconsistent,
+                unattributed_share * 100.0
             ),
-        ));
+        });
     }
     // An adaptive sweep rate drops below its cap by design.
     let fixed_threads_hz = if request.sweep_reads_per_second.is_some() {
@@ -431,7 +454,18 @@ fn quality_warnings(
             "thread states could not be mapped to Linux TIDs; samples carry no TID".to_owned(),
         ));
     }
-    warnings
+    // Fewer samples or missing TIDs leave the proportions unbiased.
+    issues.extend(warnings.iter().map(|warning| QualityIssue {
+        code: warning.code.clone(),
+        severity: QualitySeverity::Info,
+        message: warning.message.clone(),
+    }));
+    let verdict = if low_coverage {
+        QualityVerdict::Caution
+    } else {
+        QualityVerdict::Good
+    };
+    (ResultQuality { verdict, issues }, warnings)
 }
 
 /// Aggregate a finished capture.
@@ -461,7 +495,13 @@ pub fn analyze(
     let gil_hz_achieved = per_second(counters.gil_ticks);
     let threads_hz_achieved = per_second(counters.thread_sweeps);
 
-    let warnings = quality_warnings(request, capture, gil_hz_achieved, threads_hz_achieved);
+    let (quality, warnings) = quality(
+        request,
+        capture,
+        gil_samples,
+        gil_hz_achieved,
+        threads_hz_achieved,
+    );
     let truncated_stacks = capture
         .samples
         .iter()
@@ -522,6 +562,7 @@ pub fn analyze(
             read_latency: latency(&capture.read_times),
         },
         artifact: None,
+        quality,
         warnings,
     }
 }
@@ -618,7 +659,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::time::Duration;
 
-    use xprobe_protocol::TargetIdentity;
+    use xprobe_protocol::{QualitySeverity, QualityVerdict, TargetIdentity};
 
     use super::{
         Code, NativeLeaf, PythonCapture, PythonSample, ReadTimes, SamplerCounters, SamplingRequest,
@@ -770,6 +811,8 @@ mod tests {
             (30, 1000, 1000)
         );
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(result.quality.verdict, QualityVerdict::Good);
+        assert_eq!(result.quality.issues, Vec::new());
 
         let mut text = Vec::new();
         let written =
@@ -781,6 +824,56 @@ mod tests {
         assert_eq!(lines.lines().count(), 5);
         assert_eq!(first.frames[0].function, "step");
         assert_eq!(first.frames[1].function, "main");
+    }
+
+    #[test]
+    fn notes_discarded_reads_and_cautions_when_most_gil_ticks_lack_a_stack() {
+        let request = two_ms_request();
+        let native = std::collections::BTreeMap::new();
+        // Two more GIL ticks whose reads were discarded: 2 of 7 lack a stack.
+        let mut capture = two_ms_capture();
+        capture.counters.gil_ticks = 7;
+        capture.counters.inconsistent = 2;
+        let result = analyze(&request, &capture, &native);
+        assert_eq!(result.quality.verdict, QualityVerdict::Good);
+        let issue = &result.quality.issues[0];
+        assert_eq!(
+            (issue.code.as_str(), issue.severity),
+            ("PYTHON_READS_INCONSISTENT", QualitySeverity::Info)
+        );
+        assert!(
+            issue.message.contains("28.6% of GIL ticks"),
+            "{}",
+            issue.message
+        );
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+
+        // Eight discarded of 13: more than half of the GIL ticks lack a stack.
+        capture.counters.gil_ticks = 13;
+        capture.counters.inconsistent = 8;
+        let result = analyze(&request, &capture, &native);
+        assert_eq!(result.quality.verdict, QualityVerdict::Caution);
+        assert_eq!(result.quality.issues[0].severity, QualitySeverity::Caution);
+    }
+
+    #[test]
+    fn notes_rate_warnings_as_info() {
+        let mut request = two_ms_request();
+        request.gil_hz = 5000;
+        let result = analyze(
+            &request,
+            &two_ms_capture(),
+            &std::collections::BTreeMap::new(),
+        );
+        assert_eq!(result.warnings[0].code, "PYTHON_RATE_BELOW_REQUEST");
+        assert_eq!(result.quality.verdict, QualityVerdict::Good);
+        assert_eq!(
+            (
+                result.quality.issues[0].code.as_str(),
+                result.quality.issues[0].severity
+            ),
+            ("PYTHON_RATE_BELOW_REQUEST", QualitySeverity::Info)
+        );
     }
 
     #[test]
