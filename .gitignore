@@ -5,4 +5,4 @@
 *.trace.json
 __pycache__/
 *.pyc
-!tests/agent-contract/fixtures/**/*.jsonl
+!tests/interface/fixtures/**/*.jsonl

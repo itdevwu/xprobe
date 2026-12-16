@@ -15,12 +15,12 @@ where
     T: DeserializeOwned + Serialize,
 {
     let parsed: T = serde_json::from_value(fixture.clone()).expect("fixture must deserialize");
-    let serialized = serde_json::to_value(parsed).expect("contract must serialize");
+    let serialized = serde_json::to_value(parsed).expect("value must serialize");
     assert_eq!(&serialized, fixture);
 }
 
 #[test]
-fn event_contract_round_trips() {
+fn event_round_trips() {
     assert_round_trip::<Event>(&json!({
         "schema_version": "2.0",
         "session_id": "xp_test",
@@ -53,7 +53,7 @@ fn event_contract_round_trips() {
 }
 
 #[test]
-fn host_capture_contract_round_trips() {
+fn host_capture_round_trips() {
     assert_round_trip::<HostCaptureResult>(&json!({
         "schema_version": "2.0",
         "ok": true,
@@ -97,7 +97,7 @@ fn host_capture_contract_round_trips() {
 }
 
 #[test]
-fn discovery_contract_round_trips() {
+fn discovery_round_trips() {
     assert_round_trip::<DiscoveryResult>(&json!({
         "schema_version": "2.0",
         "ok": true,
@@ -117,7 +117,7 @@ fn discovery_contract_round_trips() {
 }
 
 #[test]
-fn error_contract_round_trips() {
+fn error_round_trips() {
     assert_round_trip::<ErrorResponse>(&json!({
         "schema_version": "2.0",
         "ok": false,
@@ -132,7 +132,7 @@ fn error_contract_round_trips() {
 }
 
 #[test]
-fn capability_contract_round_trips() {
+fn capability_round_trips() {
     assert_round_trip::<CapabilityReport>(&json!({
         "schema_version": "2.0",
         "ok": true,
@@ -168,7 +168,7 @@ fn capability_contract_round_trips() {
 }
 
 #[test]
-fn measurement_spec_contract_round_trips() {
+fn measurement_spec_round_trips() {
     assert_round_trip::<MeasurementSpec>(&json!({
         "schema_version": "2.0",
         "name": "request_to_kernel",
@@ -186,7 +186,7 @@ fn measurement_spec_contract_round_trips() {
 }
 
 #[test]
-fn aggregate_inventory_contract_round_trips() {
+fn aggregate_inventory_round_trips() {
     assert_round_trip::<AggregateInventoryResult>(&json!({
         "schema_version": "3.0",
         "ok": true,
@@ -232,7 +232,7 @@ fn aggregate_inventory_contract_round_trips() {
 }
 
 #[test]
-fn cpu_sampling_spec_contract_round_trips() {
+fn cpu_sampling_spec_round_trips() {
     assert_round_trip::<CpuSamplingSpec>(&json!({
         "schema_version": "2.0",
         "name": "cpu_inventory",
@@ -248,7 +248,7 @@ fn cpu_sampling_spec_contract_round_trips() {
 }
 
 #[test]
-fn cpu_sample_inventory_contract_round_trips() {
+fn cpu_sample_inventory_round_trips() {
     let frame = json!({
         "address": 4_198_400,
         "module_path": "/srv/app",
@@ -315,7 +315,7 @@ fn cpu_sample_inventory_contract_round_trips() {
 }
 
 #[test]
-fn cpu_sampling_validation_contract_round_trips() {
+fn cpu_sampling_validation_round_trips() {
     assert_round_trip::<CpuSamplingValidationResult>(&json!({
         "schema_version": "2.0",
         "ok": true,
@@ -334,7 +334,7 @@ fn cpu_sampling_validation_contract_round_trips() {
 }
 
 #[test]
-fn syscall_aggregate_spec_contract_round_trips() {
+fn syscall_aggregate_spec_round_trips() {
     assert_round_trip::<SyscallAggregateSpec>(&json!({
         "schema_version": "2.0",
         "name": "syscalls",
@@ -347,7 +347,7 @@ fn syscall_aggregate_spec_contract_round_trips() {
 }
 
 #[test]
-fn syscall_aggregate_result_contract_round_trips() {
+fn syscall_aggregate_result_round_trips() {
     assert_round_trip::<SyscallAggregateResult>(&json!({
         "schema_version": "2.0",
         "ok": true,
@@ -383,7 +383,7 @@ fn syscall_aggregate_result_contract_round_trips() {
 }
 
 #[test]
-fn syscall_aggregate_validation_contract_round_trips() {
+fn syscall_aggregate_validation_round_trips() {
     assert_round_trip::<SyscallAggregateValidationResult>(&json!({
         "schema_version": "2.0",
         "ok": true,
@@ -397,7 +397,7 @@ fn syscall_aggregate_validation_contract_round_trips() {
 }
 
 #[test]
-fn trace_export_contract_round_trips() {
+fn trace_export_round_trips() {
     assert_round_trip::<TraceExportResult>(&json!({
         "schema_version": "2.0",
         "ok": true,
@@ -408,7 +408,7 @@ fn trace_export_contract_round_trips() {
 }
 
 #[test]
-fn measurement_result_contract_round_trips() {
+fn measurement_result_round_trips() {
     assert_round_trip::<MeasurementResult>(&json!({
         "schema_version": "3.0",
         "ok": true,
@@ -507,7 +507,7 @@ fn measurement_results_require_schema_three() {
 }
 
 #[test]
-fn process_report_contract_round_trips() {
+fn process_report_round_trips() {
     assert_round_trip::<ProcessReport>(&json!({
         "schema_version": "2.0",
         "ok": true,
@@ -553,7 +553,7 @@ fn process_report_contract_round_trips() {
 }
 
 #[test]
-fn resolved_probe_contract_round_trips() {
+fn resolved_probe_round_trips() {
     assert_round_trip::<ResolvedProbe>(&json!({
         "schema_version": "2.0",
         "ok": true,
@@ -578,7 +578,7 @@ fn resolved_probe_contract_round_trips() {
 }
 
 #[test]
-fn resolved_python_usdt_contract_round_trips() {
+fn resolved_python_usdt_round_trips() {
     assert_round_trip::<ResolvedLinuxSelector>(&json!({
         "event_type": "python_gc_start",
         "probe_kind": "usdt",
@@ -591,7 +591,7 @@ fn resolved_python_usdt_contract_round_trips() {
 }
 
 #[test]
-fn validation_result_contract_round_trips() {
+fn validation_result_round_trips() {
     assert_round_trip::<ValidationResult>(&json!({
         "schema_version": "2.0",
         "ok": true,
@@ -673,7 +673,7 @@ fn checked_in_schemas_are_current() {
 }
 
 #[test]
-fn unknown_contract_fields_are_rejected() {
+fn unknown_fields_are_rejected() {
     let result = serde_json::from_value::<CapabilityReport>(json!({
         "schema_version": "2.0",
         "ok": true,
@@ -729,7 +729,7 @@ fn unsupported_schema_versions_are_rejected() {
 }
 
 #[test]
-fn triage_result_contract_round_trips() {
+fn triage_result_round_trips() {
     assert_round_trip::<TriageResult>(&json!({
         "schema_version": "3.0",
         "ok": true,

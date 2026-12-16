@@ -23,8 +23,8 @@ The Skill focuses on what agents need to get right on the first try: exact stdou
 ## Automated checks
 
 ```bash
-just test-agent-contract
+just test-interface
 just test-skill-install
 ```
 
-`test-agent-contract` verifies that the public CLI is exactly `doctor`, `discover`, `validate`, and `measure`, invokes them in JSON mode, checks all JSON Schemas, runs the `analyze_trace.py` fixture suite, and validates the Skill (word budget, links, no orphaned references, documented `xprobe` flags against `--help`, cited artifact fields against `schemas/`, valid JSON blocks, and example specs). `test-skill-install` runs the third-party `skills` CLI in isolated home directories and checks byte-for-byte copies for Codex, Claude Code, and Cursor.
+`test-interface` verifies that the public CLI is exactly `doctor`, `discover`, `validate`, and `measure`, invokes them in JSON mode, checks all JSON Schemas, runs the `analyze_trace.py` fixture suite, and validates the Skill (word budget, links, no orphaned references, documented `xprobe` flags against `--help`, cited artifact fields against `schemas/`, valid JSON blocks, and example specs). `test-skill-install` runs the third-party `skills` CLI in isolated home directories and checks byte-for-byte copies for Codex, Claude Code, and Cursor.

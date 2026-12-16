@@ -17,7 +17,7 @@ def main() -> None:
         "selectors": normalize((skill_root / "references/selectors.md").read_text()),
     }
     fixture = json.loads(
-        (workspace / "tests/agent-contract/fixtures/workflow-routes.json").read_text()
+        (workspace / "tests/interface/fixtures/workflow-routes.json").read_text()
     )
     covered = set()
     for scenario in fixture["scenarios"]:

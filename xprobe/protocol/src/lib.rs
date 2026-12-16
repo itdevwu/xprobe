@@ -1,4 +1,4 @@
-//! Versioned public data contracts shared by all xprobe components.
+//! Versioned public data types shared by all xprobe components.
 
 mod capability;
 mod capture;

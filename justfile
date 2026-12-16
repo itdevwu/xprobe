@@ -18,20 +18,20 @@ build:
 test: build
     cargo test --workspace
     ctest --test-dir build --output-on-failure
-    python3 tests/agent-contract/test_contract.py target/debug/xprobe
-    python3 tests/agent-contract/test_trace_analysis.py
-    python3 tests/agent-contract/test_multi_process_workflow.py
-    python3 tests/agent-contract/test_workflow_routes.py
+    python3 tests/interface/test_interface.py target/debug/xprobe
+    python3 tests/interface/test_trace_analysis.py
+    python3 tests/interface/test_multi_process_workflow.py
+    python3 tests/interface/test_workflow_routes.py
 
-test-agent-contract: build
-    python3 tests/agent-contract/test_contract.py target/debug/xprobe
-    python3 tests/agent-contract/test_trace_analysis.py
-    python3 tests/agent-contract/test_multi_process_workflow.py
-    python3 tests/agent-contract/test_workflow_routes.py
-    python3 tests/agent-contract/test_pytorch_reference.py target/debug/xprobe
+test-interface: build
+    python3 tests/interface/test_interface.py target/debug/xprobe
+    python3 tests/interface/test_trace_analysis.py
+    python3 tests/interface/test_multi_process_workflow.py
+    python3 tests/interface/test_workflow_routes.py
+    python3 tests/interface/test_pytorch_reference.py target/debug/xprobe
 
 test-skill-install:
-    tests/agent-contract/test_skill_install.sh
+    tests/interface/test_skill_install.sh
 
 test-install:
     sh -n install.sh tests/install/test_install.sh

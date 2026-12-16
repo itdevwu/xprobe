@@ -177,7 +177,7 @@ pub fn validate(report: &ProcessReport) -> Result<CpuSamplingValidationResult, C
 /// # Errors
 ///
 /// Returns [`CpuSamplingError`] for target changes, malformed task entries, I/O
-/// failures, or a task count that cannot be represented by the public contract.
+/// failures, or a task count that cannot be represented by the public schema.
 pub fn target_thread_ids(
     target: &xprobe_protocol::TargetIdentity,
 ) -> Result<Vec<u32>, CpuSamplingError> {
