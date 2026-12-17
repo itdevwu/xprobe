@@ -81,8 +81,14 @@
 
 ## Releases & git
 
-- Start post-release work on a dedicated branch and rebase PRs onto `master`
-  (no merge commits).
+- Prefer native git operations (local `rebase`, fast-forward pushes, plain
+  `tag`) over GitHub web actions, which can rewrite commits.
+- Start post-release work on a dedicated branch. Land it by rebasing locally
+  (`git rebase origin/master`) and fast-forwarding `master`
+  (`git push origin <branch>:master`), so `master` keeps the branch's exact
+  commits; the PR then shows as merged. Never use GitHub's "Rebase and
+  merge" or "Squash and merge": they rewrite every commit, changing its SHA.
+  Tags always point at commits on `master`.
 - Use emoji conventional commits, e.g. `🐛 fix: restore target registers`, and
   pass `just lint-commits` (subject ≤ 72 chars, body wrapped ≤ 80 chars).
 - Build Linux release artifacts with `scripts/build-release.sh`: the CUPTI

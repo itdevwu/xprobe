@@ -1,6 +1,14 @@
 # Releasing
 
-Work on a feature or fix branch, rebase-merge into `master`, then tag the merged commit.
+Work on a feature or fix branch, rebase it onto `master` locally, and fast-forward `master` to it, then tag that commit:
+
+```bash
+git fetch origin
+git rebase origin/master                 # rewrites nothing when already on top
+git push origin <branch>:master          # fast-forward; SHAs stay as on the branch
+```
+
+Don't use GitHub's "Rebase and merge" or "Squash and merge" buttons: they recreate every commit with a new SHA, even when `master` could fast-forward, which leaves tags pushed from the branch off `master`.
 
 ## 1. Bump versions
 
