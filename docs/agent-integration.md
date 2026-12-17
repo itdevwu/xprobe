@@ -2,7 +2,7 @@
 
 xprobe exposes four CLI commands, versioned JSON/JSONL, JSON Schemas, and one official Agent Skill. It does not call model APIs or run a daemon.
 
-The canonical Skill lives at `skills/xprobe-perf-profiling/SKILL.md`. `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/xprobe.mdc` point to it without duplicating command lists or schema rules.
+The canonical Skill lives at `skills/xprobe-perf-profiling/SKILL.md`. `AGENTS.md` and `.cursor/rules/xprobe.mdc` point to it without duplicating command lists or schema rules.
 
 ## Install the Skill
 
