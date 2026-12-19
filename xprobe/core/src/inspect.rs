@@ -353,7 +353,7 @@ fn parse_loaded_libraries(maps: &str) -> Vec<String> {
         .collect()
 }
 
-fn maps_path(line: &str) -> Option<&str> {
+pub(crate) fn maps_path(line: &str) -> Option<&str> {
     let mut fields_seen = 0;
     let mut in_field = false;
     for (index, character) in line.char_indices() {

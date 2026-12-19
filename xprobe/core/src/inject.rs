@@ -35,6 +35,13 @@ const AGENT_START_SYMBOL: &str = "xprobe_cupti_agent_start";
 const AGENT_THREAD_NAME: &str = "xprobe-agent";
 /// `XPROBE_CUPTI_AGENT_BUSY` from `xprobe_cupti_agent_start`.
 const AGENT_BUSY: u64 = 4;
+/// Bytes left untouched below the interrupted stack pointer, past the
+/// `x86_64` red zone.
+const STACK_GAP: u64 = 256;
+/// Stack a borrowed thread must have below its stack pointer for the
+/// loader, the Agent start, and the strings they read. The main thread's
+/// `[stack]` grows on demand and is exempt.
+const STACK_HEADROOM: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InjectionResult {
@@ -80,6 +87,17 @@ pub enum InjectError {
     AgentBusy,
     /// The target's dynamic loader no longer finds the Agent it loaded.
     LoadedAgentUnreachable(PathBuf),
+    /// A remote call ran past the timeout and was interrupted, possibly
+    /// inside the dynamic loader with its lock held.
+    CallAbandoned {
+        function: &'static str,
+    },
+    /// Restoring the target failed: its stack, registers, or the ptrace
+    /// attachment. `earlier` is the error that came before, if any.
+    Cleanup {
+        cleanup: Box<InjectError>,
+        earlier: Option<Box<InjectError>>,
+    },
 }
 
 impl InjectError {
@@ -95,6 +113,7 @@ impl InjectError {
             Self::ThreadChanged(_) => ErrorCode::TargetReused,
             Self::UnsupportedPlatform => ErrorCode::UnsupportedCudaVersion,
             Self::AgentBusy => ErrorCode::CuptiAgentBusy,
+            Self::CallAbandoned { .. } | Self::Cleanup { .. } => ErrorCode::CleanupFailed,
             Self::InvalidAgent(_)
             | Self::NoThreadInSystemCall
             | Self::TargetStopped
@@ -108,7 +127,10 @@ impl InjectError {
 
     #[must_use]
     pub const fn recoverable(&self) -> bool {
-        !matches!(self, Self::ShortMemoryTransfer { .. })
+        !matches!(
+            self,
+            Self::ShortMemoryTransfer { .. } | Self::CallAbandoned { .. } | Self::Cleanup { .. }
+        )
     }
 }
 
@@ -151,7 +173,7 @@ impl fmt::Display for InjectError {
                 "thread {thread} no longer belongs to the target"
             ),
             Self::NoThreadInSystemCall => formatter.write_str(
-                "no thread of the target stopped inside a system call before the timeout; xprobe loads the Agent from such a thread so that no live vector registers are overwritten, and a target whose threads all run without system calls cannot be injected",
+                "no thread of the target stopped inside a system call, outside the dynamic loader, and with 256 KiB of stack below it before the timeout; xprobe loads the Agent from such a thread so that no live vector registers are overwritten and the loader is not entered twice, and a target whose threads all run without system calls cannot be injected",
             ),
             Self::AgentBusy => formatter
                 .write_str("the CUPTI Agent in the target is serving another xprobe session"),
@@ -173,6 +195,20 @@ impl fmt::Display for InjectError {
             Self::RemoteCallFailed { function, result } => {
                 write!(formatter, "remote {function} returned {result:#x}")
             }
+            Self::CallAbandoned { function } => write!(
+                formatter,
+                "remote {function} did not return before the timeout and was interrupted; it may have stopped inside the target's dynamic loader with its lock held, so the target can hang the next time it loads a library: restart the target before profiling it again"
+            ),
+            Self::Cleanup { cleanup, earlier } => {
+                write!(
+                    formatter,
+                    "restoring the target after injection failed: {cleanup}; the target may be left in an unknown state, so restart it before profiling it again"
+                )?;
+                if let Some(earlier) = earlier {
+                    write!(formatter, " (after: {earlier})")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -182,6 +218,7 @@ impl Error for InjectError {
         match self {
             Self::Inspect(error) => Some(error),
             Self::Resolve(error) => Some(error),
+            Self::Cleanup { cleanup, .. } => Some(cleanup.as_ref()),
             Self::UnsupportedPlatform
             | Self::DifferentMountNamespace
             | Self::InvalidAgent(_)
@@ -196,7 +233,8 @@ impl Error for InjectError {
             | Self::ShortMemoryTransfer { .. }
             | Self::RemoteCallFailed { .. }
             | Self::AgentBusy
-            | Self::LoadedAgentUnreachable(_) => None,
+            | Self::LoadedAgentUnreachable(_)
+            | Self::CallAbandoned { .. } => None,
         }
     }
 }
@@ -231,56 +269,50 @@ pub fn activate(
     }
     inspect::verify_target(&report.target)?;
     verify_mount_namespace(report)?;
-    let malloc = resolve_runtime_symbol(report, "malloc")?;
-    let free = resolve_runtime_symbol(report, "free")?;
-    let mut remote = RemoteProcess::attach(report.target.pid, timeout)?;
-    remote.verify_thread(report)?;
-    let socket_address =
-        remote.copy_c_string(malloc, socket_path.as_os_str().as_encoded_bytes())?;
-    let mut allocations = vec![socket_address];
-
-    let (start_address, injected) = match loaded_agent(report)? {
+    // The Agent to load, or the start function of one already mapped.
+    let plan = match loaded_agent(report)? {
         // The mapped file is still there: read the start function from it.
-        Some((path, false)) => (
+        Some((path, false)) => Plan::Start(
             resolve::run(
                 report,
                 &format!("uprobe:{}:{AGENT_START_SYMBOL}:entry", path.display()),
             )
             .map_err(InjectError::Resolve)?
             .runtime_address,
-            false,
         ),
         // The file was deleted: ask the target's loader for the Agent by the
         // name it was loaded under.
-        Some((path, true)) => (
-            remote_start_address(report, &mut remote, malloc, &mut allocations, &path, true)?,
-            false,
-        ),
+        Some((path, true)) => Plan::Load { path, loaded: true },
         None => {
-            let agent_path = fs::canonicalize(agent_path)
+            let path = fs::canonicalize(agent_path)
                 .map_err(|_| InjectError::InvalidAgent(agent_path.to_owned()))?;
-            if !agent_path.is_file() {
-                return Err(InjectError::InvalidAgent(agent_path));
+            if !path.is_file() {
+                return Err(InjectError::InvalidAgent(path));
             }
-            (
-                remote_start_address(
-                    report,
-                    &mut remote,
-                    malloc,
-                    &mut allocations,
-                    &agent_path,
-                    false,
-                )?,
-                true,
-            )
+            Plan::Load {
+                path,
+                loaded: false,
+            }
         }
     };
-
-    let status = remote.call(start_address, &[socket_address, record_capacity])?;
-    for address in allocations {
-        let _ = remote.call(free, &[address])?;
-    }
-    remote.detach()?;
+    let symbols = match plan {
+        Plan::Start(_) => None,
+        Plan::Load { .. } => Some((
+            resolve_runtime_symbol(report, "dlopen")?,
+            resolve_runtime_symbol(report, "dlsym")?,
+        )),
+    };
+    let injected = matches!(plan, Plan::Load { loaded: false, .. });
+    let mut remote = RemoteProcess::attach(report.target.pid, timeout)?;
+    let outcome = start_agent(
+        report,
+        &mut remote,
+        &plan,
+        symbols,
+        socket_path,
+        record_capacity,
+    );
+    let status = remote.finish(outcome)?;
     inspect::verify_target(&report.target)?;
     if status == AGENT_BUSY {
         return Err(InjectError::AgentBusy);
@@ -297,47 +329,70 @@ pub fn activate(
     })
 }
 
-/// Load the Agent at `path` in the target with `dlopen` (or, when `loaded`,
-/// find the already loaded one with `RTLD_NOLOAD`) and return its start
-/// function from `dlsym`.
-fn remote_start_address(
+/// What starting the Agent takes.
+enum Plan {
+    /// The Agent is mapped and its start function is at this address.
+    Start(u64),
+    /// Load the Agent at `path` with `dlopen`, or, when `loaded`, find the
+    /// one already loaded under that name with `RTLD_NOLOAD`.
+    Load { path: PathBuf, loaded: bool },
+}
+
+/// The remote calls of an injection, on a thread `attach` stopped. Every
+/// string they read lives on that thread's stack until `finish`.
+fn start_agent(
     report: &ProcessReport,
     remote: &mut RemoteProcess,
-    malloc: u64,
-    allocations: &mut Vec<u64>,
-    path: &Path,
-    loaded: bool,
+    plan: &Plan,
+    symbols: Option<(u64, u64)>,
+    socket_path: &Path,
+    record_capacity: u64,
 ) -> Result<u64, InjectError> {
-    let dlopen = resolve_runtime_symbol(report, "dlopen")?;
-    let dlsym = resolve_runtime_symbol(report, "dlsym")?;
-    let path_address = remote.copy_c_string(malloc, path.as_os_str().as_encoded_bytes())?;
-    allocations.push(path_address);
-    let flags = if loaded {
-        RTLD_NOW | RTLD_NOLOAD
-    } else {
-        RTLD_NOW | RTLD_LOCAL
-    };
-    let handle = remote.call(dlopen, &[path_address, flags])?;
-    if handle == 0 {
-        return Err(if loaded {
-            InjectError::LoadedAgentUnreachable(path.to_owned())
-        } else {
-            InjectError::RemoteCallFailed {
-                function: "dlopen",
-                result: handle,
+    remote.verify_thread(report)?;
+    let socket = socket_path.as_os_str().as_encoded_bytes();
+    let start = match (plan, symbols) {
+        (Plan::Start(start), _) => {
+            let [socket_address] = remote.place_strings([socket])?;
+            return remote.call(
+                AGENT_START_SYMBOL,
+                *start,
+                &[socket_address, record_capacity],
+            );
+        }
+        (Plan::Load { path, loaded }, Some((dlopen, dlsym))) => {
+            let [socket_address, path_address, symbol_address] = remote.place_strings([
+                socket,
+                path.as_os_str().as_encoded_bytes(),
+                AGENT_START_SYMBOL.as_bytes(),
+            ])?;
+            let flags = if *loaded {
+                RTLD_NOW | RTLD_NOLOAD
+            } else {
+                RTLD_NOW | RTLD_LOCAL
+            };
+            let handle = remote.call("dlopen", dlopen, &[path_address, flags])?;
+            if handle == 0 {
+                return Err(if *loaded {
+                    InjectError::LoadedAgentUnreachable(path.clone())
+                } else {
+                    InjectError::RemoteCallFailed {
+                        function: "dlopen",
+                        result: handle,
+                    }
+                });
             }
-        });
-    }
-    let symbol_address = remote.copy_c_string(malloc, AGENT_START_SYMBOL.as_bytes())?;
-    allocations.push(symbol_address);
-    let start_address = remote.call(dlsym, &[handle, symbol_address])?;
-    if start_address == 0 {
-        return Err(InjectError::RemoteCallFailed {
-            function: "dlsym",
-            result: start_address,
-        });
-    }
-    Ok(start_address)
+            let start = remote.call("dlsym", dlsym, &[handle, symbol_address])?;
+            if start == 0 {
+                return Err(InjectError::RemoteCallFailed {
+                    function: "dlsym",
+                    result: start,
+                });
+            }
+            (start, socket_address)
+        }
+        (Plan::Load { .. }, None) => return Err(InjectError::MissingRuntimeSymbol("dlopen")),
+    };
+    remote.call(AGENT_START_SYMBOL, start.0, &[start.1, record_capacity])
 }
 
 fn verify_mount_namespace(report: &ProcessReport) -> Result<(), InjectError> {
@@ -418,6 +473,52 @@ struct RemoteProcess {
     /// Signals that reached the thread while it was attached; delivered
     /// again on detach.
     pending: Vec<Signal>,
+    /// Strings written below the thread's stack pointer, and the bytes they
+    /// replaced.
+    scratch: Option<Scratch>,
+    /// The thread is running a remote call it could not be stopped from.
+    in_call: bool,
+}
+
+/// Bytes of a borrowed thread's stack that `place_strings` overwrote.
+struct Scratch {
+    bottom: u64,
+    saved: Vec<u8>,
+}
+
+/// One line of `/proc/<pid>/maps`.
+struct Mapping {
+    start: u64,
+    end: u64,
+    path: String,
+}
+
+fn mappings(pid: u32) -> Result<Vec<Mapping>, InjectError> {
+    let text = fs::read_to_string(format!("/proc/{pid}/maps"))
+        .map_err(|source| io_operation("read target mappings", &source))?;
+    Ok(parse_mappings(&text))
+}
+
+fn parse_mappings(text: &str) -> Vec<Mapping> {
+    text.lines()
+        .filter_map(|line| {
+            let (start, end) = line.split_whitespace().next()?.split_once('-')?;
+            Some(Mapping {
+                start: u64::from_str_radix(start, 16).ok()?,
+                end: u64::from_str_radix(end, 16).ok()?,
+                path: inspect::maps_path(line).unwrap_or("").to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// The dynamic loader: `ld-linux-x86-64.so.2`, `ld-linux-aarch64.so.1`, or
+/// `ld-2.28.so` before glibc 2.34.
+fn is_dynamic_loader(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("ld-") && name.contains(".so"))
 }
 
 /// Threads of `pid`, the main thread first.
@@ -519,14 +620,16 @@ impl RemoteProcess {
                 }
             }
             candidates.sort_unstable();
+            let maps = mappings(pid)?;
             for (_, _, thread) in candidates {
                 let Some(mut process) = Self::stop_thread(pid, thread, timeout)? else {
                     continue;
                 };
-                if process.at_system_call()? {
+                if process.usable(&maps)? {
                     return Ok(process);
                 }
-                // It returned to user code before the stop.
+                // It returned to user code before the stop, sits in the
+                // loader, or has too little stack.
                 process.detach()?;
             }
             if Instant::now() >= deadline {
@@ -549,6 +652,8 @@ impl RemoteProcess {
             timeout,
             attached: false,
             pending: Vec::new(),
+            scratch: None,
+            in_call: false,
         };
         match ptrace::seize(process.pid, ptrace::Options::empty()) {
             Ok(()) => process.attached = true,
@@ -603,50 +708,102 @@ impl RemoteProcess {
         Ok(())
     }
 
-    /// The stopped thread sits at a system call instruction: just after it on
-    /// `x86_64`, at it (or after it) on aarch64, where the kernel rewinds an
-    /// interrupted call before the stop.
-    fn at_system_call(&self) -> Result<bool, InjectError> {
+    /// The stopped thread can run the remote calls: it sits at a system
+    /// call instruction (just after it on `x86_64`, at it or after it on
+    /// aarch64, where the kernel rewinds an interrupted call before the
+    /// stop), outside the dynamic loader, which a thread blocked inside
+    /// `dlopen` would be entered again from, and with `STACK_HEADROOM` of
+    /// stack below its stack pointer.
+    fn usable(&self, maps: &[Mapping]) -> Result<bool, InjectError> {
         let registers = ptrace::getregs(self.pid).map_err(|source| InjectError::Operation {
             operation: "read target registers",
             source,
         })?;
         let pc = arch::instruction_pointer(&registers);
-        for offset in arch::SYSTEM_CALL_OFFSETS {
-            let Some(address) = pc.checked_add_signed(offset) else {
-                continue;
-            };
+        let at_call = arch::SYSTEM_CALL_OFFSETS.iter().any(|offset| {
             let mut code = [0_u8; arch::SYSTEM_CALL.len()];
-            if self.read_memory(address, &mut code).is_ok() && code == arch::SYSTEM_CALL {
-                return Ok(true);
-            }
+            pc.checked_add_signed(*offset).is_some_and(|address| {
+                self.read_memory(address, &mut code).is_ok() && code == arch::SYSTEM_CALL
+            })
+        });
+        let mapping = |address: u64| {
+            maps.iter()
+                .find(|mapping| mapping.start <= address && address < mapping.end)
+        };
+        if !at_call || mapping(pc).is_some_and(|mapping| is_dynamic_loader(&mapping.path)) {
+            return Ok(false);
         }
-        Ok(false)
+        let sp = arch::stack_pointer(&registers);
+        Ok(mapping(sp).is_some_and(|mapping| {
+            mapping.path == "[stack]" || sp - mapping.start >= STACK_HEADROOM
+        }))
     }
 
-    fn copy_c_string(&mut self, malloc: u64, bytes: &[u8]) -> Result<u64, InjectError> {
-        let length = bytes
-            .len()
-            .checked_add(1)
-            .ok_or(InjectError::ShortMemoryTransfer {
-                expected: usize::MAX,
-                actual: bytes.len(),
-            })?;
-        let address = self.call(malloc, &[length as u64])?;
-        if address == 0 {
-            return Err(InjectError::RemoteCallFailed {
-                function: "malloc",
-                result: 0,
-            });
+    /// Write NUL-terminated strings below the thread's stack pointer, where
+    /// the interrupted code keeps nothing, and return their addresses. Remote
+    /// calls then build their frames below them; `finish` puts the original
+    /// bytes back.
+    fn place_strings<const N: usize>(
+        &mut self,
+        strings: [&[u8]; N],
+    ) -> Result<[u64; N], InjectError> {
+        if self.scratch.is_some() {
+            return Err(InjectError::UnsupportedPlatform);
         }
-        let mut terminated = Vec::with_capacity(length);
-        terminated.extend_from_slice(bytes);
-        terminated.push(0);
-        self.write_memory(address, &terminated)?;
-        Ok(address)
+        let registers = ptrace::getregs(self.pid).map_err(|source| InjectError::Operation {
+            operation: "read target registers",
+            source,
+        })?;
+        let top = arch::stack_pointer(&registers).saturating_sub(STACK_GAP);
+        let length = strings.iter().map(|string| string.len() + 1).sum::<usize>();
+        let bottom = top.saturating_sub(length as u64) & !0xf;
+        let mut saved = vec![0_u8; usize::try_from(top - bottom).unwrap_or(usize::MAX)];
+        self.read_memory(bottom, &mut saved)?;
+        self.scratch = Some(Scratch { bottom, saved });
+        let mut addresses = [0_u64; N];
+        let mut address = bottom;
+        for (slot, string) in addresses.iter_mut().zip(strings) {
+            let mut terminated = Vec::with_capacity(string.len() + 1);
+            terminated.extend_from_slice(string);
+            terminated.push(0);
+            self.write_memory(address, &terminated)?;
+            *slot = address;
+            address += terminated.len() as u64;
+        }
+        Ok(addresses)
     }
 
-    fn call(&mut self, function: u64, arguments: &[u64]) -> Result<u64, InjectError> {
+    /// Put back the stack `place_strings` overwrote and detach. A cleanup
+    /// failure is returned with the error that came before it.
+    fn finish<T>(mut self, outcome: Result<T, InjectError>) -> Result<T, InjectError> {
+        // A thread still running a remote call is using that stack.
+        let restored = match self.scratch.take() {
+            Some(scratch) if !self.in_call => self.write_memory(scratch.bottom, &scratch.saved),
+            _ => Ok(()),
+        };
+        let cleanup = restored.and_then(|()| self.detach());
+        match (outcome, cleanup) {
+            (outcome, Ok(())) => outcome,
+            (Ok(_), Err(cleanup)) => Err(InjectError::Cleanup {
+                cleanup: Box::new(cleanup),
+                earlier: None,
+            }),
+            (Err(earlier), Err(cleanup)) => Err(InjectError::Cleanup {
+                cleanup: Box::new(cleanup),
+                earlier: Some(Box::new(earlier)),
+            }),
+        }
+    }
+
+    /// Run `function` at `address` on the stopped thread and return its
+    /// result. A call that runs past the timeout is interrupted and reported
+    /// as abandoned, since it may have stopped holding a lock.
+    fn call(
+        &mut self,
+        function: &'static str,
+        address: u64,
+        arguments: &[u64],
+    ) -> Result<u64, InjectError> {
         if arguments.len() > arch::MAX_ARGUMENTS {
             return Err(InjectError::RemoteCallFailed {
                 function: "function with too many arguments",
@@ -670,7 +827,11 @@ impl RemoteProcess {
             registers: saved,
             vectors: saved_vectors,
         };
-        let frame = arch::call_frame(&saved.registers);
+        let top = self.scratch.as_ref().map_or_else(
+            || arch::stack_pointer(&saved.registers).saturating_sub(STACK_GAP),
+            |scratch| scratch.bottom,
+        );
+        let frame = arch::call_frame(top);
         // A zero return address on the stack (x86_64) or in the link
         // register (aarch64) makes the function fault at address 0 on return.
         let mut saved_stack = [0_u8; 8];
@@ -679,7 +840,7 @@ impl RemoteProcess {
             self.write_memory(address, &[0_u8; 8])?;
         }
         let registers =
-            arch::call_registers(&saved.registers, function, arguments, frame.stack_pointer);
+            arch::call_registers(&saved.registers, address, arguments, frame.stack_pointer);
         if let Err(source) = ptrace::setregs(self.pid, registers) {
             self.restore_call_state(frame.return_slot, saved_stack, &saved)?;
             return Err(InjectError::Operation {
@@ -694,6 +855,7 @@ impl RemoteProcess {
                 source,
             });
         }
+        self.in_call = true;
 
         let execution = self.wait_for_call().and_then(|()| {
             let result = ptrace::getregs(self.pid).map_err(|source| InjectError::Operation {
@@ -708,10 +870,26 @@ impl RemoteProcess {
             }
             Ok(arch::return_value(&result))
         });
-        if matches!(&execution, Err(InjectError::TimedOut)) {
-            self.ensure_stopped()?;
+        let execution = match execution {
+            Err(InjectError::TimedOut) => {
+                let abandoned = InjectError::CallAbandoned { function };
+                if let Err(stop) = self.ensure_stopped() {
+                    return Err(InjectError::Cleanup {
+                        cleanup: Box::new(stop),
+                        earlier: Some(Box::new(abandoned)),
+                    });
+                }
+                Err(abandoned)
+            }
+            execution => execution,
+        };
+        self.in_call = false;
+        if let Err(restore) = self.restore_call_state(frame.return_slot, saved_stack, &saved) {
+            return Err(InjectError::Cleanup {
+                cleanup: Box::new(restore),
+                earlier: execution.err().map(Box::new),
+            });
         }
-        self.restore_call_state(frame.return_slot, saved_stack, &saved)?;
         execution
     }
 
@@ -911,10 +1089,14 @@ mod arch {
         registers.rax
     }
 
-    /// Below the 128-byte red zone, 16-byte aligned before the return
-    /// address is pushed.
-    pub(super) const fn call_frame(saved: &Registers) -> CallFrame {
-        let stack_pointer = ((saved.rsp - 256) & !0xf) - 8;
+    pub(super) const fn stack_pointer(registers: &Registers) -> u64 {
+        registers.rsp
+    }
+
+    /// Below `top`, which is past the 128-byte red zone, 16-byte aligned
+    /// before the return address is pushed.
+    pub(super) const fn call_frame(top: u64) -> CallFrame {
+        let stack_pointer = (top & !0xf) - 8;
         CallFrame {
             stack_pointer,
             return_slot: Some(stack_pointer),
@@ -967,11 +1149,15 @@ mod arch {
         registers.regs[0]
     }
 
-    /// aarch64 has no red zone; skip 256 bytes anyway and keep the 16-byte
-    /// alignment the ABI requires. The return address goes in x30.
-    pub(super) const fn call_frame(saved: &Registers) -> CallFrame {
+    pub(super) const fn stack_pointer(registers: &Registers) -> u64 {
+        registers.sp
+    }
+
+    /// Below `top`, keeping the 16-byte alignment the ABI requires. The
+    /// return address goes in x30.
+    pub(super) const fn call_frame(top: u64) -> CallFrame {
         CallFrame {
-            stack_pointer: (saved.sp - 256) & !0xf,
+            stack_pointer: top & !0xf,
             return_slot: None,
         }
     }
@@ -1021,6 +1207,39 @@ mod tests {
     use std::{process::Command, thread, time::Duration};
 
     use super::{InjectError, RemoteProcess, resolve_runtime_symbol};
+
+    #[test]
+    fn recognizes_the_dynamic_loader() {
+        for path in [
+            "/usr/lib64/ld-linux-x86-64.so.2",
+            "/lib/ld-linux-aarch64.so.1",
+            "/lib64/ld-2.28.so",
+        ] {
+            assert!(super::is_dynamic_loader(path), "{path}");
+        }
+        for path in [
+            "/usr/lib64/libc.so.6",
+            "/usr/lib/libld-tools.so",
+            "[stack]",
+            "",
+        ] {
+            assert!(!super::is_dynamic_loader(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn parses_mappings_with_and_without_a_path() {
+        let maps = super::parse_mappings(
+            "7f00-7f80 r-xp 00000000 08:01 42 /usr/lib/ld-linux-x86-64.so.2\n\
+7ffc0000-7ffe0000 rw-p 00000000 00:00 0 [stack]\n\
+1000-2000 rw-p 00000000 00:00 0\n",
+        );
+        assert_eq!(maps.len(), 3);
+        assert_eq!((maps[0].start, maps[0].end), (0x7f00, 0x7f80));
+        assert!(super::is_dynamic_loader(&maps[0].path));
+        assert_eq!(maps[1].path, "[stack]");
+        assert_eq!(maps[2].path, "");
+    }
     use crate::inspect;
 
     /// A Python child whose main thread spins in user code, optionally
@@ -1047,7 +1266,10 @@ mod tests {
         let mut remote = RemoteProcess::attach(child.id(), Duration::from_secs(5)).unwrap();
         // Not the spinning main thread.
         assert_ne!(u32::try_from(remote.pid.as_raw()).unwrap(), child.id());
-        assert_eq!(remote.call(getpid, &[]).unwrap(), u64::from(child.id()));
+        assert_eq!(
+            remote.call("getpid", getpid, &[]).unwrap(),
+            u64::from(child.id())
+        );
         remote.detach().unwrap();
         thread::sleep(Duration::from_millis(100));
         assert!(child.try_wait().unwrap().is_none());
@@ -1121,34 +1343,140 @@ int main(void) {
     fn remote_calls_keep_the_vector_registers_a_system_call_preserves() {
         use std::{io::Write, process::Stdio};
 
-        let directory = std::env::temp_dir().join(format!("xprobe-vectors-{}", std::process::id()));
+        let binary = compile("vectors", VECTOR_CHILD);
+        let mut child = Command::new(&binary).stdin(Stdio::piped()).spawn().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let report = inspect::run(child.id()).unwrap();
+        let strtod = resolve_runtime_symbol(&report, "strtod").unwrap();
+        let mut remote = RemoteProcess::attach(child.id(), Duration::from_secs(2)).unwrap();
+        // strtod returns its double in xmm0 or v0 and computes in others.
+        let [text] = remote.place_strings([b"31415.9265e-3"]).unwrap();
+        remote.call("strtod", strtod, &[text, 0]).unwrap();
+        remote.finish(Ok(())).unwrap();
+        child.stdin.take().unwrap().write_all(b"x").unwrap();
+        let status = child.wait().unwrap();
+        std::fs::remove_dir_all(binary.parent().unwrap()).unwrap();
+        assert!(status.success(), "vector registers changed: {status:?}");
+    }
+
+    /// Compile a C child into a fresh directory and return its path.
+    fn compile(name: &str, source: &str) -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!("xprobe-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        let source = directory.join("vectors.c");
-        let binary = directory.join("vectors");
-        std::fs::write(&source, VECTOR_CHILD).unwrap();
+        let file = directory.join(format!("{name}.c"));
+        let binary = directory.join(name);
+        std::fs::write(&file, source).unwrap();
         assert!(
             Command::new("cc")
-                .args(["-O2", "-o"])
+                .args(["-O2", "-pthread", "-o"])
                 .arg(&binary)
-                .arg(&source)
+                .arg(&file)
                 .status()
                 .unwrap()
                 .success()
         );
-        let mut child = Command::new(&binary).stdin(Stdio::piped()).spawn().unwrap();
-        thread::sleep(Duration::from_millis(100));
+        binary
+    }
+
+    /// A child whose only thread in a system call has a stack of `argv[1]`
+    /// bytes; the main thread spins in user code.
+    const SMALL_STACK_CHILD: &str = r"
+#include <pthread.h>
+#include <stdlib.h>
+#include <unistd.h>
+static int fds[2];
+static void *block(void *unused) { char byte; (void)unused; (void)read(fds[0], &byte, 1); return NULL; }
+int main(int argc, char **argv) {
+    pthread_attr_t attr;
+    pthread_t thread;
+    (void)argc;
+    if (pipe(fds) != 0) return 2;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, (size_t)atol(argv[1]));
+    if (pthread_create(&thread, &attr, block, NULL) != 0) return 3;
+    for (volatile unsigned long spin = 0;; ++spin) {}
+}
+";
+
+    #[test]
+    fn a_thread_with_little_stack_is_not_chosen() {
+        let binary = compile("small-stack", SMALL_STACK_CHILD);
+        for (stack, usable) in [(64 * 1024, false), (1024 * 1024, true)] {
+            let mut child = Command::new(&binary)
+                .arg(stack.to_string())
+                .spawn()
+                .unwrap();
+            thread::sleep(Duration::from_millis(100));
+            let attached = RemoteProcess::attach(child.id(), Duration::from_millis(300));
+            if usable {
+                attached.unwrap().finish(Ok(())).unwrap();
+            } else {
+                assert!(
+                    matches!(attached, Err(InjectError::NoThreadInSystemCall)),
+                    "a {stack}-byte stack was used"
+                );
+            }
+            assert!(child.try_wait().unwrap().is_none());
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        std::fs::remove_dir_all(binary.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn strings_on_the_stack_are_restored() {
+        let mut child = Command::new("sleep").arg("10").spawn().unwrap();
+        thread::sleep(Duration::from_millis(20));
         let report = inspect::run(child.id()).unwrap();
-        let malloc = resolve_runtime_symbol(&report, "malloc").unwrap();
-        let strtod = resolve_runtime_symbol(&report, "strtod").unwrap();
+        // atol is a plain function; strlen is an IFUNC the resolver skips.
+        let atol = resolve_runtime_symbol(&report, "atol").unwrap();
         let mut remote = RemoteProcess::attach(child.id(), Duration::from_secs(2)).unwrap();
-        // strtod returns its double in xmm0 or v0 and computes in others.
-        let text = remote.copy_c_string(malloc, b"31415.9265e-3").unwrap();
-        remote.call(strtod, &[text, 0]).unwrap();
-        remote.detach().unwrap();
-        child.stdin.take().unwrap().write_all(b"x").unwrap();
-        let status = child.wait().unwrap();
-        std::fs::remove_dir_all(&directory).unwrap();
-        assert!(status.success(), "vector registers changed: {status:?}");
+        let [first, second] = remote.place_strings([b"6".as_slice(), b"4096"]).unwrap();
+        assert_eq!(remote.call("atol", atol, &[first]).unwrap(), 6);
+        assert_eq!(remote.call("atol", atol, &[second]).unwrap(), 4096);
+        let (bottom, before) = {
+            let scratch = remote.scratch.as_ref().unwrap();
+            (scratch.bottom, scratch.saved.clone())
+        };
+        remote.finish(Ok(())).unwrap();
+        let mut after = vec![0_u8; before.len()];
+        let mut local = [std::io::IoSliceMut::new(&mut after)];
+        let remote_range = [nix::sys::uio::RemoteIoVec {
+            base: usize::try_from(bottom).unwrap(),
+            len: before.len(),
+        }];
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+        nix::sys::uio::process_vm_readv(pid, &mut local, &remote_range).unwrap();
+        assert_eq!(after, before);
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_call_past_the_timeout_is_reported_as_abandoned() {
+        let mut child = Command::new("sleep").arg("10").spawn().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let report = inspect::run(child.id()).unwrap();
+        let sleep = resolve_runtime_symbol(&report, "sleep").unwrap();
+        let mut remote = RemoteProcess::attach(child.id(), Duration::from_millis(300)).unwrap();
+        let abandoned = remote.call("sleep", sleep, &[60]);
+        assert!(
+            matches!(
+                abandoned,
+                Err(InjectError::CallAbandoned { function: "sleep" })
+            ),
+            "{abandoned:?}"
+        );
+        assert_eq!(
+            abandoned.unwrap_err().code(),
+            xprobe_protocol::ErrorCode::CleanupFailed
+        );
+        remote.finish(Ok(())).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
@@ -1161,7 +1489,10 @@ int main(void) {
         let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
         // The call sees the signal first, holds it, and still returns.
-        assert_eq!(remote.call(getpid, &[]).unwrap(), u64::from(child.id()));
+        assert_eq!(
+            remote.call("getpid", getpid, &[]).unwrap(),
+            u64::from(child.id())
+        );
         remote.detach().unwrap();
         let status = child.wait().unwrap();
         assert_eq!(
@@ -1228,14 +1559,20 @@ threading.Thread(target=agent, daemon=True).start()\nwhile True: pass\n";
         let report = inspect::run(child.id()).unwrap();
         let getpid = resolve_runtime_symbol(&report, "getpid").unwrap();
         let mut remote = RemoteProcess::attach(child.id(), Duration::from_secs(2)).unwrap();
-        assert_eq!(remote.call(getpid, &[]).unwrap(), u64::from(child.id()));
+        assert_eq!(
+            remote.call("getpid", getpid, &[]).unwrap(),
+            u64::from(child.id())
+        );
         assert!(matches!(
-            remote.call(1, &[]),
+            remote.call("address 1", 1, &[]),
             Err(InjectError::RemoteCallTrap {
                 instruction_pointer: 1
             })
         ));
-        assert_eq!(remote.call(getpid, &[]).unwrap(), u64::from(child.id()));
+        assert_eq!(
+            remote.call("getpid", getpid, &[]).unwrap(),
+            u64::from(child.id())
+        );
         remote.detach().unwrap();
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
