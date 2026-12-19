@@ -206,10 +206,6 @@ static _Atomic int forced_flush_active;
 static _Atomic uint64_t stop_timestamp_ns;
 /* Activity kept since STOP began; the final flush waits for it to settle. */
 static _Atomic uint64_t kept_while_stopping;
-/* Set once a timed activity that started during the capture is processed.
- * Activity enabled while kernels are already running yields records without
- * timestamps for that earlier work; they precede the first timed record. */
-static _Atomic int capture_has_timed_activity;
 static _Atomic uint64_t unknown_records;
 static _Atomic uint64_t requested_buffers;
 static _Atomic uint64_t completed_buffers;

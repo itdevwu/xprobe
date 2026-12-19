@@ -153,12 +153,12 @@ static int activity_in_capture_of(uint64_t start_ns, uint64_t end_ns, int graph)
         }
         return XPROBE_ACTIVITY_RUNNING;
     }
+    /* CUPTI could not time this activity, from the capture's first record
+     * on: a burst's first kernels can arrive this way. */
     if (start_ns == 0U || end_ns == 0U || end_ns < start_ns) {
         if (atomic_load_explicit(&forced_flush_active, memory_order_acquire) ==
                 0 &&
-            stopping_graph == 0 &&
-            atomic_load_explicit(&capture_has_timed_activity,
-                                 memory_order_relaxed) != 0) {
+            stopping_graph == 0) {
             atomic_fetch_add_explicit(&cupti_dropped_records, 1U,
                                       memory_order_relaxed);
         }
@@ -188,7 +188,6 @@ static int activity_in_capture_of(uint64_t start_ns, uint64_t end_ns, int graph)
         }
         atomic_fetch_add_explicit(&kept_while_stopping, 1U, memory_order_relaxed);
     }
-    atomic_store_explicit(&capture_has_timed_activity, 1, memory_order_relaxed);
     check_activity_clock(normalize_activity_timestamp(end_ns));
     return 1;
 }
@@ -435,6 +434,7 @@ static void read_activity_buffer(CUcontext context, uint32_t stream_id, uint8_t 
 {
     CUpti_Activity *activity = NULL;
     CUptiResult result;
+    size_t records = 0U;
 
     for (;;) {
         /* Nothing more is recorded once the capture stopped or filled, and
@@ -448,15 +448,28 @@ static void read_activity_buffer(CUcontext context, uint32_t stream_id, uint8_t 
         if (result == CUPTI_ERROR_MAX_LIMIT_REACHED) {
             break;
         }
-        if (result != CUPTI_SUCCESS) {
+        if (result == CUPTI_ERROR_INVALID_KIND) {
             /* A forced flush hands over records still being written, which
-             * CUPTI reports as invalid; the rest of that buffer is unusable. */
-            if (result != CUPTI_ERROR_INVALID_KIND ||
-                atomic_load_explicit(&forced_flush_active, memory_order_acquire) == 0) {
-                remember_cupti_error(result);
+             * CUPTI reports as invalid. A normal flush should not, but at
+             * the start of a kernel burst CUPTI 13.3 sometimes
+             * do; the rest of that buffer is unreadable, so it counts as at
+             * least one dropped record instead of failing the capture. */
+            if (atomic_load_explicit(&forced_flush_active, memory_order_acquire) == 0) {
+                atomic_fetch_add_explicit(&cupti_dropped_records, 1U,
+                                          memory_order_relaxed);
+                fprintf(stderr,
+                        "xprobe CUPTI: an activity buffer held an invalid record after "
+                        "%zu readable records (%zu valid bytes); its remaining records "
+                        "count as dropped\n",
+                        records, valid_size);
             }
             break;
         }
+        if (result != CUPTI_SUCCESS) {
+            remember_cupti_error(result);
+            break;
+        }
+        ++records;
         if (activity->kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) {
             enqueue_kernel_activity(activity);
         } else if (activity->kind == CUPTI_ACTIVITY_KIND_MEMCPY) {
