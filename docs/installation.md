@@ -88,7 +88,7 @@ Install the `xprobe-perf-profiling` Skill for Claude Code, Codex, Cursor, and co
 npx skills add itdevwu/xprobe
 ```
 
-This installs the Skill from the default branch. To pin it to this release:
+This installs the Skill from the default branch. The Skill and the xprobe CLI usually change together, so a Skill newer than your `xprobe` may cite flags or fields it lacks. To pin the Skill to this release:
 
 ```bash
 npx skills@1 add \

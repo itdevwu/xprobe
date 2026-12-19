@@ -1,6 +1,6 @@
 # Releasing
 
-Work on a feature or fix branch, rebase it onto `master` locally, and fast-forward `master` to it, then tag that commit:
+Work on a feature or fix branch and open a pull request for it, so the change is reviewed there and listed in the release notes. Land it locally: rebase onto `master`, fast-forward `master` to the branch (GitHub then marks the pull request merged), and tag that commit:
 
 ```bash
 git fetch origin
