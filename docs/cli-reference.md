@@ -233,7 +233,7 @@ Each inventory is a live mode that runs for `--duration-ms` and reports totals i
 
 **`--cpu-sample`** defaults to 999 Hz, depth 64, and 1,024 threads. Every sample is kept and written with its `CLOCK_MONOTONIC` time to `--events-out` (or a private file) as JSONL (`schemas/cpu-sample-record.schema.json`): each frame once before the first stack that uses it, each stack once before the first sample that uses it, then samples that name it. `--max-groups` (default 256) sets how many stack groups and hotspots are listed; every sample is counted. Each stack group gives `estimated_ns` and each hotspot gives `inclusive_estimated_ns` and `exclusive_estimated_ns` (on-CPU time summed from perf periods), and `collection.cpu_time_ns` the total. It resolves ELF symbols and `/tmp/perf-<pid>.map` Python frames separately; when `python_status` is `unsupported` (CPython <3.12) or `inactive` (no `-X perf`), use `--python-sample` instead.
 
-**`--python-sample`** reads CPython 3.9–3.14 memory with `process_vm_readv`. It needs ptrace access but no perf events, eBPF, `-X perf`, or injection.
+**`--python-sample`** reads CPython 3.9–3.15 memory with `process_vm_readv`. It needs ptrace access but no perf events, eBPF, `-X perf`, or injection.
 
 - It samples the GIL holder at `--python-hz` (default 999). By default it sweeps every thread up to 100 times a second, slower when the threads would take more than 6,400 stack reads a second (`collection.sweep_reads_per_second`); `--python-threads-hz N` fixes the sweep rate and `0` turns sweeps off. `collection` reports the requested and achieved rate of each.
 - Every sample is kept: memory grows by a few dozen bytes per sample plus each distinct stack, and the JSONL is written as it is produced.

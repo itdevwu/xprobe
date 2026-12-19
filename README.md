@@ -71,7 +71,7 @@ Installs the [`xprobe-perf-profiling`](skills/xprobe-perf-profiling/SKILL.md) sk
 ## 🚀 Quick examples
 
 ```bash
-# 1. Sample CPython 3.9–3.14 stacks & GIL holder from outside the process (no -X perf)
+# 1. Sample CPython 3.9–3.15 stacks & GIL holder from outside the process (no -X perf)
 xprobe measure --pid 4242 --python-sample --duration-ms 2000
 
 # 2. Aggregate GPU kernels or memcpy (memcpy splits by pageable vs pinned)
@@ -126,7 +126,7 @@ Because concurrent captures on one host share `CLOCK_MONOTONIC`, you can also jo
 | Surface | Support |
 | --- | --- |
 | Platform | Linux x86_64 and aarch64, glibc 2.28+ (RHEL 8, Ubuntu 20.04, Debian 11, and newer), CUDA/CUPTI 12.x & 13.x |
-| Python | External CPython 3.9–3.14 stacks, GIL holder, blocked native waits, and GC USDT |
+| Python | External CPython 3.9–3.15 stacks, GIL holder, blocked native waits, and GC USDT |
 | CPU & Linux | PID-scoped perf callchains (ELF + perf-map), uprobes (symbol/C++/offset), syscalls, tracepoints |
 | GPU & CUDA | Runtime/Driver APIs (`cuda:launch_api`), kernels (registers, shared/local memory), memcpy (`pageable`/`pinned`), memset, whole CUDA Graphs (`cuda:graph_start\|graph_end`), NVTX v2/v3 ranges with domains |
 | Modes | Exact pairs, 8-edge measurement graphs, coarse aggregates, triggered ring capture, `--triage` snapshot |

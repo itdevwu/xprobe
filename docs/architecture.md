@@ -46,7 +46,7 @@ xprobe has no daemon and no persistent session API. Each foreground `measure` ow
 - **Native ELF**: converts ELF virtual addresses through load segments to file offsets, then through `/proc/<pid>/maps` to runtime addresses (supporting executables, PIE, and shared libraries). `symbol=` is a syntax escape for C++ signatures containing `::`; both plain names and `symbol=` run the same three-step lookup (raw name across dynamic + full symbol tables, then demangled C++ match in dynamic symbols, then in the full symbol table).
 - **CPU stacks**: resolves sampled instruction pointers from mapped ELF load segments and text-symbol tables (only loading modules that appear in samples). CPython frames are resolved separately from `/tmp/perf-<pid>.map` when active; native frames remain available otherwise.
 - **CPython GC**: parses `.note.stapsdt` in the mapped interpreter or `libpython` and requires both `python:gc__start` and `python:gc__done` markers in one ELF.
-- **External CPython layout**: built-in CPython 3.9–3.14 interpreter offsets are checked against `_Py_DebugOffsets` on 3.13+.
+- **External CPython layout**: built-in CPython 3.9–3.15 interpreter offsets are checked against `_Py_DebugOffsets` on 3.13+.
 
 ## Validation
 
@@ -72,7 +72,7 @@ CPU sampling, syscall aggregation, and measurement graphs each have their own va
 
 ### CPU and external Python sampling
 - **`--cpu-sample`**: opens software CPU-clock perf events per target thread with `CLOCK_MONOTONIC` timestamps and periods, keeps every sample with an index into the distinct callchains, writes them as JSONL, and resolves native ELF + optional `/tmp/perf-<pid>.map` frames while keeping loss, truncation, and symbol-coverage counters visible.
-- **`--python-sample`**: reads CPython 3.9–3.14 interpreter memory from outside the target via `process_vm_readv` (no perf events, eBPF, `-X perf`, or injection; needs ptrace access). Samples the GIL holder at `--python-hz` (default 999) and sweeps all threads up to 100 times a second within 6,400 stack reads a second (`--python-threads-hz` fixes the rate), keeps every sample, discards inconsistent reads, and reads `/proc/<pid>/task/<tid>/syscall` for blocked threads' native waits. Writes every timestamped sample (`CLOCK_MONOTONIC`) to a JSONL artifact.
+- **`--python-sample`**: reads CPython 3.9–3.15 interpreter memory from outside the target via `process_vm_readv` (no perf events, eBPF, `-X perf`, or injection; needs ptrace access). Samples the GIL holder at `--python-hz` (default 999) and sweeps all threads up to 100 times a second within 6,400 stack reads a second (`--python-threads-hz` fixes the rate), keeps every sample, discards inconsistent reads, and reads `/proc/<pid>/task/<tid>/syscall` for blocked threads' native waits. Writes every timestamped sample (`CLOCK_MONOTONIC`) to a JSONL artifact.
 
 ### CUDA / CUPTI (`cupti/`, `xprobe/collector/src/cupti.rs`)
 - Separate `libxprobe-cupti.so` builds link `libcupti.so.12` and `libcupti.so.13` from one source and ABI.

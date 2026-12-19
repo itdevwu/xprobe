@@ -29,7 +29,7 @@ Run `just --list` for the complete list. Key suites:
 | `just test-bpf` | Compiles BPF objects without attaching | Offline |
 | `just test-bpf-live` | Live uprobe, syscall, tracepoint, CPython GC USDT, syscall aggregate | Docker (`BPF`/`PERFMON`/`SYS_ADMIN`/`SYS_RESOURCE`, no `--privileged`) |
 | `just test-cpu-live` | Live CPU sampling (native + CPython 3.12+ `-X perf`) | Host with sibling perf permission |
-| `just test-python-sample-live` | External CPython 3.9–3.14 stack/GIL/native-wait sampler | Docker (`python:3.9`–`3.14`) + ptrace access |
+| `just test-python-sample-live` | External CPython 3.9–3.15 stack/GIL/native-wait sampler | Docker (`python:3.9`–`3.15`) + ptrace access |
 | `just gpu-smoke` | Docker + NVIDIA runtime check (pinned CUDA 13.3 base image) | Needs GPU |
 | `just test-cupti-live` / `-cuda12` / `-cuda12-min` | Live CUPTI ABI, kernel/memcpy/memset, and CUDA 12.0 min-compat | Pinned CUDA 13.3 / 12.9 / 12.0 images |
 | `just test-nvtx-live` / `-cuda12` | NVTX from startup injection and from online attach: nested/process ranges, registered strings, domains and `domain=`, truncation, logical stop reuse | Pinned CUDA 13 / 12 images + ptrace access |

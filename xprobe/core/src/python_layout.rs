@@ -103,7 +103,7 @@ pub struct PythonLayout {
 const PRE_311_STRINGS: (u64, u64, u64, u64) = (16, 32, 48, 72);
 const POST_312_STRINGS: (u64, u64, u64, u64) = (16, 32, 40, 56);
 
-const LAYOUTS: [PythonLayout; 6] = [
+const LAYOUTS: [PythonLayout; 7] = [
     PythonLayout {
         minor: 9,
         runtime_interpreters_head: 32,
@@ -313,6 +313,50 @@ const LAYOUTS: [PythonLayout; 6] = [
             code_qualname: 336,
             code_firstlineno: 352,
             object_type: 408,
+        }),
+    },
+    PythonLayout {
+        minor: 15,
+        runtime_interpreters_head: 936,
+        gil: GilPath::Interpreter {
+            interp_gil: 16,
+            last_holder: 8,
+            locked: 16,
+            switch_number: 24,
+        },
+        interp_threads_head: 7336,
+        tstate_next: 8,
+        tstate_thread_id: 176,
+        tstate_native_thread_id: Some(184),
+        frame: FramePath::Direct { tstate_frame: 72 },
+        frame_back: 8,
+        frame_code: 0,
+        frame_owner: Some(74),
+        first_non_python_owner: Some(3),
+        code_tagged: true,
+        code_filename: 112,
+        code_name: 120,
+        code_qualname: Some(128),
+        code_firstlineno: 68,
+        object_type: 8,
+        ascii_length: POST_312_STRINGS.0,
+        ascii_state: POST_312_STRINGS.1,
+        ascii_size: POST_312_STRINGS.2,
+        compact_size: POST_312_STRINGS.3,
+        debug: Some(DebugOffsetsLayout {
+            version: 8,
+            runtime_interpreters_head: 40,
+            interp_threads_head: 72,
+            tstate_next: 192,
+            tstate_native_thread_id: 248,
+            tstate_current_frame: 208,
+            frame_back: 320,
+            frame_code: 328,
+            frame_owner: 352,
+            code_filename: 384,
+            code_qualname: 400,
+            code_firstlineno: 416,
+            object_type: 472,
         }),
     },
 ];

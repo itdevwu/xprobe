@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-MINORS = (9, 10, 11, 12, 13, 14)
+MINORS = (9, 10, 11, 12, 13, 14, 15)
 
 
 def check(minor: int, output: pathlib.Path, expected: dict) -> dict:
