@@ -2,9 +2,10 @@
 
 ## Supported Versions
 
-xprobe is a pre-1.0 project. Security fixes are provided for the latest release
-only. Reproduce a report against the latest release or the current `master`
-branch when possible.
+Security fixes are provided for the latest release only, as a patch release of
+its minor version; see [Compatibility](docs/compatibility.md) for what a patch
+release keeps stable. Reproduce a report against the latest release or the
+current `master` branch when possible.
 
 | Version | Supported |
 | --- | --- |
@@ -48,7 +49,7 @@ Examples of security issues include:
   state;
 - Agent sockets, trace artifacts, or installed files with unsafe permissions;
 - collection or exposure of sensitive target data beyond the documented event
-  contract;
+  fields;
 - package or installer behavior that violates the documented integrity checks.
 
 Ordinary profiling overhead, inaccurate measurements without a security impact,

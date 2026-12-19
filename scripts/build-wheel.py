@@ -33,7 +33,7 @@ KEYWORDS = (
     "pytorch,python,linux,ai-agent,claude-code,codex,cursor"
 )
 CLASSIFIERS = (
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Environment :: GPU :: NVIDIA CUDA :: 12",
     "Environment :: GPU :: NVIDIA CUDA :: 13",

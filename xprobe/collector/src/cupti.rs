@@ -441,12 +441,15 @@ impl fmt::Display for CuptiDecodeError {
             ),
             Self::InvalidMagic => formatter.write_str("CUPTI capture magic is invalid"),
             Self::UnsupportedAbi(version) => {
-                write!(formatter, "unsupported CUPTI capture ABI version {version}")
+                write!(
+                    formatter,
+                    "unsupported CUPTI capture ABI version {version}: the Agent in the target comes from an incompatible xprobe release; restart the target to load this release's Agent"
+                )
             }
             Self::UnsupportedFeatureFlags(flags) => {
                 write!(
                     formatter,
-                    "unsupported CUPTI capture feature flags {flags:#x}"
+                    "unsupported CUPTI capture feature flags {flags:#x}: the Agent in the target is newer than this xprobe; upgrade xprobe"
                 )
             }
             Self::InvalidHeaderSize {
