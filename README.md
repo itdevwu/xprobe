@@ -26,18 +26,26 @@
 
 ## ⚡ Why xprobe?
 
-Traditional profilers are built for human eyes and GUIs: bulky traces, slow exports, heavy overhead, and noise that burns an agent's context window. Recursive self-improvement (RSI) needs the opposite — a live, low-friction sensor that emits compact, script-ready data on one shared timeline and turns profiling into a fast, honest feedback loop.
+xprobe attaches to a running Linux process and puts its CPU, CPython, syscall, and CUDA activity on one `CLOCK_MONOTONIC` timeline. Every command prints JSON, so a script or an AI agent can read the result directly and run the next experiment, which is what a recursive self-improvement (RSI) loop needs.
 
-| Capability | `xprobe` | `perf` / `uprobe` | `py-spy` | `nsys` | `torch.profiler` |
+| Capability | `xprobe` | `perf` | `py-spy` | `nsys` | `torch.profiler` |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| Live attach to running processes (no launch wrapper) | ✅<sup>1</sup> | ✅ | ✅ | ⚠️ | ❌ |
-| CPU + CPython GIL + syscall + CUDA on one `CLOCK_MONOTONIC` | ✅ | ❌ | ❌ | ⚠️ | ⚠️ |
-| Wait & trigger on rare GPU idle bubbles / stream gaps / spikes | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Direct JSON / JSONL output for one-off scripts & RSI loops | ✅ | ❌ | ⚠️ | ❌ | ⚠️ |
-| Multi-process & multi-GPU timeline alignment / rank budgets | ✅ | ⚠️ | ❌ | ✅ | ⚠️ |
-| Visual GUI / kernel roofline & hardware counters | ⚠️<sup>2</sup> | ❌ | ❌ | ✅ | ✅ |
+| Attach to a running process | ✅<sup>1</sup> | ✅ | ✅ | ❌ | ⚠️<sup>2</sup> |
+| CUDA kernels and copies | ✅ | ❌ | ❌ | ✅ | ✅ |
+| CUDA API call → GPU work correlation | ✅ | ❌ | ❌ | ✅ | ✅ |
+| Python stacks without code changes | ✅ | ⚠️<sup>3</sup> | ✅ | ⚠️<sup>4</sup> | ❌ |
+| GIL holder | ✅ | ❌ | ✅ | ❌ | ❌ |
+| Native CPU stacks | ✅ | ✅ | ⚠️<sup>5</sup> | ✅ | ❌ |
+| Syscall timing | ✅ | ✅ | ❌ | ⚠️<sup>6</sup> | ❌ |
+| CPU, Python, syscall, and GPU on one clock | ✅ | ❌ | ❌ | ✅ | ⚠️ |
+| Capture around a rare GPU idle gap, stream gap, or latency spike | ✅ | ❌ | ❌ | ❌ | ❌ |
+| JSON result from every run | ✅ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| Multi-process and multi-GPU alignment | ✅ | ⚠️ | ❌ | ✅ | ⚠️ |
+| Timeline GUI | ✅<sup>7</sup> | ⚠️ | ⚠️ | ✅ | ✅ |
+| Theoretical occupancy and grid size per kernel | ✅<sup>8</sup> | ❌ | ❌ | ✅ | ✅ |
+| GPU hardware counters | ❌<sup>9</sup> | ❌ | ❌ | ⚠️ | ❌ |
 
-<sub>1. CPU, CPython stacks/GIL, syscalls, uprobes, CUDA kernels/copies/APIs, and NVTX ranges attach live (NVTX strings and domains registered before the attach stay unnamed); whole-graph CUDA Graph timing requires the Agent at startup.<br>2. `--format chrome` opens as a timeline in Perfetto or `chrome://tracing`: kernel, copy, API, and NVTX slices on named CPU-thread and GPU-stream tracks, launch flow arrows, derived GPU idle and stream gaps, and each event's full payload (grid, block, registers, shared/local memory) in its args; for hardware counters and roofline inside one kernel, use `ncu`.</sub>
+<sub>⚠️ needs an extra step or covers part of it. 1. Whole-graph CUDA Graph timing needs the Agent loaded at startup, and NVTX strings registered before the attach stay unnamed. 2. With `KINETO_USE_DAEMON` set when the process starts. 3. CPython 3.12+ started with `-X perf`. 4. When `nsys` launches the process. 5. With `--native`. 6. OS runtime library calls. 7. `--format chrome` opens in Perfetto with kernel, copy, API, and NVTX slices, launch arrows, and idle gaps. 8. From the Skill's `analyze_trace.py`, using each kernel's registers and shared memory and the device limits. 9. Use `ncu`.</sub>
 
 ## 📦 Install
 
