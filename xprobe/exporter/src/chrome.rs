@@ -57,9 +57,11 @@ type Pending<'a> = HashMap<PairKey, VecDeque<&'a Event>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum PairKey {
-    /// GPU activity on one stream; activities on a stream run in order.
+    /// GPU activity on one stream and clock; activities on a stream run in
+    /// order.
     Gpu {
         kind: u8,
+        clock: u8,
         pid: u32,
         device: Option<u32>,
         context: Option<u32>,
@@ -501,6 +503,7 @@ fn pair_key(event: &Event) -> Option<(PairKey, bool)> {
     let cuda = event.cuda.as_ref();
     let gpu = |kind| PairKey::Gpu {
         kind,
+        clock: clock_group(&event.clock_domain),
         pid: event.pid,
         device: cuda.and_then(|cuda| cuda.device_id),
         context: cuda.and_then(|cuda| cuda.context_id),
@@ -981,6 +984,32 @@ mod tests {
         };
         assert!((duration("level 0") - 2.0).abs() < 1e-9);
         assert!((duration("level 1") - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pairs_raw_and_aligned_gpu_activity_apart() {
+        // Interleaved timestamps: a raw-clock kernel around an aligned one on
+        // the same stream must not close each other.
+        let mut events = vec![
+            kernel(0, true, 1_000, 7, 0),
+            kernel(1, true, 2_000, 7, 0),
+            kernel(2, false, 3_000, 7, 0),
+            kernel(3, false, 4_000, 7, 0),
+        ];
+        for event in &mut events {
+            event.cuda.as_mut().unwrap().correlation_id = None;
+        }
+        events[0].clock_domain = ClockDomain::Cupti;
+        events[3].clock_domain = ClockDomain::Cupti;
+        let trace = trace(&events, false);
+        let mut durations = with_phase(&trace, "X")
+            .into_iter()
+            .filter(|slice| slice["cat"] != "derived")
+            .map(|slice| slice["dur"].as_f64().unwrap())
+            .collect::<Vec<_>>();
+        durations.sort_by(f64::total_cmp);
+        assert_eq!(durations, [1.0, 3.0]);
+        assert_eq!(with_phase(&trace, "i").len(), 0);
     }
 
     #[test]

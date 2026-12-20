@@ -18,7 +18,7 @@ use xprobe_protocol::{
 
 use crate::{
     args::ExportFormatArg,
-    coverage,
+    coverage::{self, CaptureRecord},
     dev::write_export_file,
     evidence::{event_content, protocol_export_format},
     failure::{CommandFailure, emit_command_failure},
@@ -30,21 +30,11 @@ const BOOT_OFFSET_TOLERANCE_NS: u64 = 1_000_000_000;
 
 pub(crate) fn run_merged_export(
     input: &[PathBuf],
-    events_out: Option<&Path>,
+    output: &Path,
     format: Option<ExportFormatArg>,
     json: bool,
 ) -> ExitCode {
-    let format = format.unwrap_or(ExportFormatArg::Jsonl);
-    let result = events_out
-        .ok_or_else(|| {
-            CommandFailure::new(
-                ErrorCode::TraceExportFailed,
-                "measure --input without --from and --to merges the inputs and needs --events-out",
-                true,
-            )
-        })
-        .and_then(|output| merge_export(input, output, format));
-    match result {
+    match merge_export(input, output, format.unwrap_or(ExportFormatArg::Jsonl)) {
         Ok(result) => {
             if json {
                 println!(
@@ -63,46 +53,106 @@ pub(crate) fn run_merged_export(
     }
 }
 
+/// One input: its capture split by target PID, and its manifest.
+struct Input {
+    processes: Vec<completed::CompletedCapture>,
+    manifest: Option<CaptureManifest>,
+}
+
+fn read_input(
+    path: &Path,
+    session_id: &str,
+    identities: &mut BTreeSet<u64>,
+) -> Result<Input, CommandFailure> {
+    let bytes = fs::read(path)
+        .map_err(|error| failure(format!("failed to read {}: {error}", path.display())))?;
+    let mut capture = completed::decode(&bytes, session_id)
+        .map_err(|error| failure(format!("failed to decode {}: {error}", path.display())))?;
+    let manifest = coverage::read_manifest(path, &bytes)?;
+    if let Some(manifest) = manifest.as_ref() {
+        coverage::check_manifest(path, manifest, &capture.events)?;
+        coverage::apply_manifest(&mut capture, manifest);
+    }
+    // An event repeated inside one input, or given again in another input
+    // (where re-exports renumber IDs), would be drawn twice.
+    let mut ids = BTreeSet::new();
+    if let Some(event) = capture
+        .events
+        .iter()
+        .find(|event| !ids.insert(&event.event_id))
+    {
+        return Err(repeated(format!(
+            "{} repeats event {}",
+            path.display(),
+            event.event_id
+        )));
+    }
+    let own = capture
+        .events
+        .iter()
+        .map(event_content)
+        .collect::<BTreeSet<_>>();
+    if !own.is_disjoint(identities) {
+        return Err(repeated(format!(
+            "{} repeats events given in another input",
+            path.display()
+        )));
+    }
+    identities.extend(own);
+    // A merged multi-process artifact splits back into its processes; the
+    // input's counters stay with the first of them.
+    let mut by_pid = BTreeMap::<u32, Vec<Event>>::new();
+    for event in std::mem::take(&mut capture.events) {
+        by_pid.entry(event.pid).or_default().push(event);
+    }
+    let processes = by_pid
+        .into_values()
+        .enumerate()
+        .map(|(index, events)| {
+            let mut part = capture.clone();
+            if index != 0 {
+                part.dropped_records = 0;
+                part.unknown_records = 0;
+                part.record_limit_reached = None;
+            }
+            part.events = events;
+            part
+        })
+        .collect();
+    Ok(Input {
+        processes,
+        manifest,
+    })
+}
+
 fn merge_export(
     input: &[PathBuf],
     output: &Path,
     format: ExportFormatArg,
 ) -> Result<TraceExportResult, CommandFailure> {
     let session_id = format!("xp_merge_{}", std::process::id());
-    let mut by_process = BTreeMap::<u32, Vec<completed::CompletedCapture>>::new();
-    let mut manifests = Vec::<Option<CaptureManifest>>::with_capacity(input.len());
     let mut identities = BTreeSet::new();
-    for path in input {
-        let bytes = fs::read(path)
-            .map_err(|error| failure(format!("failed to read {}: {error}", path.display())))?;
-        let mut capture = completed::decode(&bytes, &session_id)
-            .map_err(|error| failure(format!("failed to decode {}: {error}", path.display())))?;
-        let manifest = coverage::read_manifest(path, &bytes)?;
-        if let Some(manifest) = manifest.as_ref() {
-            coverage::check_manifest(path, manifest, &capture.events)?;
-            coverage::apply_manifest(&mut capture, manifest);
-        }
-        let own = capture
-            .events
-            .iter()
-            .map(event_content)
-            .collect::<BTreeSet<_>>();
-        if !own.is_disjoint(&identities) {
-            return Err(CommandFailure::new(
-                ErrorCode::TraceExportFailed,
-                format!("{} repeats events given in another input", path.display()),
-                true,
-            ));
-        }
-        identities.extend(own);
-        let Some(pid) = capture.events.first().map(|event| event.pid) else {
-            manifests.push(manifest);
-            continue;
-        };
-        by_process.entry(pid).or_default().push(capture);
-        manifests.push(manifest);
-    }
+    let inputs = input
+        .iter()
+        .map(|path| read_input(path, &session_id, &mut identities))
+        .collect::<Result<Vec<_>, _>>()?;
+    let manifests = inputs
+        .iter()
+        .map(|input| input.manifest.clone())
+        .collect::<Vec<_>>();
+    crate::reject_mixed_manifest_targets(&manifests)?;
     check_one_host(&manifests)?;
+    let mut by_process = BTreeMap::<u32, Vec<completed::CompletedCapture>>::new();
+    for input in &inputs {
+        for part in &input.processes {
+            if let Some(pid) = part.events.first().map(|event| event.pid) {
+                by_process.entry(pid).or_default().push(part.clone());
+            }
+        }
+    }
+    // A process captured more than once has unobserved time between its
+    // captures, which must not read as idle.
+    let one_capture_each = by_process.values().all(|captures| captures.len() == 1);
     // Captures of one process merge as `measure --input` merges them, which
     // also refuses two processes that reused a PID.
     let mut events = Vec::<Event>::new();
@@ -111,18 +161,26 @@ fn merge_export(
             completed::merge(captures, &session_id).map_err(|error| failure(error.to_string()))?;
         events.extend(merged.events);
     }
+    if events.is_empty() {
+        return Err(failure("the inputs hold no events to merge".to_owned()));
+    }
     events.sort_by_key(|event| (event.timestamp_ns, event.pid, event.sequence));
+    for (index, event) in events.iter_mut().enumerate() {
+        event.sequence = index as u64;
+        event.event_id = format!("evt_{index}");
+    }
+    let lossless = |manifest: &CaptureManifest| {
+        manifest.all_gpu_activity
+            && manifest.dropped_records == 0
+            && manifest.unknown_records == 0
+            && manifest.record_limit_reached.is_none()
+            && !manifest.capture_failed
+    };
     let options = ChromeTraceOptions {
-        all_gpu_activity: !manifests.is_empty()
-            && manifests.iter().all(|manifest| {
-                manifest.as_ref().is_some_and(|manifest| {
-                    manifest.all_gpu_activity
-                        && manifest.dropped_records == 0
-                        && manifest.unknown_records == 0
-                        && manifest.record_limit_reached.is_none()
-                        && !manifest.capture_failed
-                })
-            }),
+        all_gpu_activity: one_capture_each
+            && manifests
+                .iter()
+                .all(|manifest| manifest.as_ref().is_some_and(lossless)),
     };
     let artifact = match format {
         ExportFormatArg::Jsonl => events_to_jsonl(&events),
@@ -132,6 +190,25 @@ fn merge_export(
     write_export_file(output, artifact.as_bytes())
         .map_err(|error| failure(format!("failed to write {}: {error}", output.display())))?;
     let format: ExportFormat = protocol_export_format(format);
+    // One input re-exported as Event JSONL keeps its coverage; any other
+    // output gets no manifest, and a stale one beside it is removed.
+    let record = match (format, manifests.as_slice()) {
+        (ExportFormat::Jsonl, [Some(manifest)]) => Some(CaptureRecord::from_manifest(manifest)),
+        _ => None,
+    };
+    coverage::write_manifest(
+        output,
+        record.as_ref().map(|record| {
+            (
+                record,
+                xprobe_exporter::manifest_artifact(
+                    format,
+                    events.len() as u64,
+                    artifact.as_bytes(),
+                ),
+            )
+        }),
+    )?;
     Ok(TraceExportResult {
         schema_version: SchemaVersion::current(),
         ok: true,
@@ -143,20 +220,36 @@ fn merge_export(
 
 /// Wall-clock anchors give each capture's boot time (`realtime -
 /// monotonic`). Inputs whose boot times differ by more than a second come
-/// from different hosts or boots and cannot share a timeline.
+/// from different hosts or boots, or the wall clock was stepped between
+/// them; either way their timelines cannot be checked to line up. An input
+/// without anchors cannot be checked, which stderr notes.
 fn check_one_host(manifests: &[Option<CaptureManifest>]) -> Result<(), CommandFailure> {
+    let anchors = manifests
+        .iter()
+        .map(|manifest| {
+            manifest
+                .as_ref()
+                .and_then(|manifest| manifest.wall_clock.as_ref())
+        })
+        .collect::<Vec<_>>();
+    let unchecked = anchors.iter().filter(|anchor| anchor.is_none()).count();
+    if manifests.len() > 1 && unchecked != 0 {
+        eprintln!(
+            "xprobe: {unchecked} of {} inputs carry no wall-clock anchors, so whether they come from this host's current boot is not checked",
+            manifests.len()
+        );
+    }
     let spread = boot_spread(
-        manifests
+        anchors
             .iter()
             .flatten()
-            .filter_map(|manifest| manifest.wall_clock.as_ref())
             .map(|clock| (clock.start.realtime_ns, clock.start.monotonic_ns)),
     );
     if spread > BOOT_OFFSET_TOLERANCE_NS {
         return Err(CommandFailure::new(
             ErrorCode::TraceExportFailed,
             format!(
-                "inputs come from different hosts or boots (boot times {spread} ns apart), so their CLOCK_MONOTONIC times do not line up"
+                "the inputs' wall-clock anchors put boot {spread} ns apart: they come from different hosts or boots, or the wall clock was stepped between them, so their CLOCK_MONOTONIC times cannot be shown to line up"
             ),
             false,
         )
@@ -178,6 +271,10 @@ fn boot_spread(anchors: impl Iterator<Item = (u64, u64)>) -> u64 {
 
 fn failure(message: String) -> CommandFailure {
     CommandFailure::new(ErrorCode::TraceExportFailed, message, false)
+}
+
+fn repeated(message: String) -> CommandFailure {
+    CommandFailure::new(ErrorCode::TraceExportFailed, message, true)
 }
 
 #[cfg(test)]

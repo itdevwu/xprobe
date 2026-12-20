@@ -161,6 +161,131 @@ fn measure_input_without_edges_needs_an_output() {
         .output()
         .expect("xprobe measure must run");
     fs::remove_file(input).unwrap();
+    // Without an output this stays a pair measurement, which needs --from.
     assert!(!completed.status.success());
-    assert!(String::from_utf8_lossy(&completed.stdout).contains("--events-out"));
+    assert!(String::from_utf8_lossy(&completed.stdout).contains("--from"));
+}
+
+fn two_rank_inputs(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let rank0 = path(&format!("{name}-rank0.jsonl"));
+    let rank1 = path(&format!("{name}-rank1.jsonl"));
+    for (file, pid) in [(&rank0, 4101_u32), (&rank1, 4102)] {
+        let lines = (0..2_u64)
+            .map(|sequence| {
+                serde_json::to_string(&Event {
+                    schema_version: SchemaVersion::current(),
+                    session_id: "source".to_owned(),
+                    event_id: format!("evt_{sequence}"),
+                    sequence,
+                    source: EventSource::Marker,
+                    event_type: EventType::Marker,
+                    pid,
+                    tid: pid,
+                    cpu: None,
+                    timestamp_raw: 1_000 * (sequence + 1) + u64::from(pid),
+                    timestamp_ns: 1_000 * (sequence + 1) + u64::from(pid),
+                    clock_domain: ClockDomain::HostMonotonic,
+                    timestamp_error_ns: None,
+                    process_start_time: None,
+                    host: None,
+                    cuda: None,
+                    nvtx: None,
+                    attributes: BTreeMap::new(),
+                })
+                .unwrap()
+                    + "\n"
+            })
+            .collect::<String>();
+        fs::write(file, lines).unwrap();
+    }
+    (rank0, rank1)
+}
+
+fn xprobe(arguments: &[&std::ffi::OsStr]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_xprobe"))
+        .args(arguments)
+        .arg("--json")
+        .output()
+        .expect("xprobe must run")
+}
+
+#[test]
+fn a_merged_jsonl_of_two_processes_merges_again() {
+    let (rank0, rank1) = two_rank_inputs("again");
+    let merged = path("again-merged.jsonl");
+    let trace = path("again-merged.json");
+    let first = xprobe(&[
+        "measure".as_ref(),
+        "--input".as_ref(),
+        rank0.as_os_str(),
+        "--input".as_ref(),
+        rank1.as_os_str(),
+        "--events-out".as_ref(),
+        merged.as_os_str(),
+    ]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    let ids = fs::read_to_string(&merged)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Event>(line).unwrap().event_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids.len(), 4, "{ids:?}");
+    let second = xprobe(&[
+        "measure".as_ref(),
+        "--input".as_ref(),
+        merged.as_os_str(),
+        "--format".as_ref(),
+        "chrome".as_ref(),
+        "--events-out".as_ref(),
+        trace.as_os_str(),
+    ]);
+    for file in [&rank0, &rank1, &merged, &trace] {
+        let _ = fs::remove_file(file);
+    }
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+    let result: TraceExportResult = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(result.event_count, 4);
+}
+
+#[test]
+fn merging_refuses_live_options_and_repeated_events() {
+    let (rank0, rank1) = two_rank_inputs("refuse");
+    let output = path("refuse.json");
+    let with_agent = xprobe(&[
+        "measure".as_ref(),
+        "--input".as_ref(),
+        rank0.as_os_str(),
+        "--agent".as_ref(),
+        "/nonexistent.so".as_ref(),
+        "--events-out".as_ref(),
+        output.as_os_str(),
+    ]);
+    assert!(!with_agent.status.success());
+    assert!(String::from_utf8_lossy(&with_agent.stdout).contains("INVALID_EVENT_SELECTOR"));
+    // The same event twice in one input.
+    let doubled = fs::read_to_string(&rank1).unwrap();
+    let first_line = doubled.lines().next().unwrap().to_owned();
+    fs::write(&rank1, format!("{doubled}{first_line}\n")).unwrap();
+    let repeated = xprobe(&[
+        "measure".as_ref(),
+        "--input".as_ref(),
+        rank0.as_os_str(),
+        "--input".as_ref(),
+        rank1.as_os_str(),
+        "--events-out".as_ref(),
+        output.as_os_str(),
+    ]);
+    for file in [&rank0, &rank1, &output] {
+        let _ = fs::remove_file(file);
+    }
+    assert!(!repeated.status.success());
+    assert!(String::from_utf8_lossy(&repeated.stdout).contains("repeats"));
 }

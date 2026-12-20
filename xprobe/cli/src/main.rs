@@ -253,15 +253,37 @@ fn run_measure(args: MeasureArgs) -> ExitCode {
             json,
         );
     }
-    // Saved captures with no edge to measure are merged into one artifact.
-    if !input.is_empty()
-        && from.is_none()
-        && to.is_none()
-        && match_policy.is_none()
-        && samples.is_none()
-        && !aggregate
-    {
-        return merge::run_merged_export(&input, events_out.as_deref(), format, json);
+    // Saved captures with no edge to measure and an output are merged into
+    // one artifact; the options of a live or pair measurement do not apply.
+    if let (false, Some(output), None, None, None, None, false) = (
+        input.is_empty(),
+        events_out.as_deref(),
+        from.as_deref(),
+        to.as_deref(),
+        match_policy.as_deref(),
+        samples,
+        aggregate,
+    ) {
+        let conflict = [
+            (pid.is_some(), "--pid"),
+            (cupti_socket.is_some(), "--cupti-socket"),
+            (agent.is_some(), "--agent"),
+            (duration_ms.is_some(), "--duration-ms"),
+            (name.is_some(), "--name"),
+        ]
+        .into_iter()
+        .find_map(|(given, flag)| given.then_some(flag));
+        if let Some(flag) = conflict {
+            return emit_error(
+                ErrorCode::InvalidEventSelector,
+                format!(
+                    "{flag} does not apply when measure merges --input files without --from and --to"
+                ),
+                true,
+                json,
+            );
+        }
+        return merge::run_merged_export(&input, output, format, json);
     }
     let (from, to, match_policy) = match parse_measure_selection(from, to, match_policy) {
         Ok(selection) => selection,
@@ -664,7 +686,7 @@ fn measurement_spec_capacity(spec: &MeasurementSpec) -> Result<usize, CommandFai
 
 /// Two manifests naming one PID as different processes are two targets,
 /// even when their events carry no start time.
-fn reject_mixed_manifest_targets(
+pub(crate) fn reject_mixed_manifest_targets(
     manifests: &[Option<xprobe_protocol::CaptureManifest>],
 ) -> Result<(), CommandFailure> {
     for (index, first) in manifests.iter().flatten().enumerate() {
