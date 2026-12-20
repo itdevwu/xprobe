@@ -29,6 +29,7 @@ mod failure;
 mod graph;
 mod inventory;
 mod live;
+mod merge;
 mod python;
 mod render;
 mod triage;
@@ -251,6 +252,16 @@ fn run_measure(args: MeasureArgs) -> ExitCode {
             true,
             json,
         );
+    }
+    // Saved captures with no edge to measure are merged into one artifact.
+    if !input.is_empty()
+        && from.is_none()
+        && to.is_none()
+        && match_policy.is_none()
+        && samples.is_none()
+        && !aggregate
+    {
+        return merge::run_merged_export(&input, events_out.as_deref(), format, json);
     }
     let (from, to, match_policy) = match parse_measure_selection(from, to, match_policy) {
         Ok(selection) => selection,

@@ -55,6 +55,8 @@ Examples:
   xprobe measure --pid 4242 --from cuda:runtime_api:cudaMemcpyAsync:entry \\
       --to cuda:memcpy_start --match exact --duration-ms 2000 --events-out copy.jsonl
   xprobe measure --input trace.jsonl --from A --to B --match exact
+  xprobe measure --input rank0.jsonl --input rank1.jsonl --format chrome \\
+      --events-out ranks.json            (merge processes on one host into one trace)
   xprobe measure --spec graph.json
 
 Live captures print the defaults they used on stderr.";
