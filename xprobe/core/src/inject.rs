@@ -1448,7 +1448,8 @@ int main(int argc, char **argv) {
     (void)argc;
     if (pipe(fds) != 0) return 2;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, (size_t)atol(argv[1]));
+    /* glibc refuses sizes below PTHREAD_STACK_MIN (128 KiB on aarch64). */
+    if (pthread_attr_setstacksize(&attr, (size_t)atol(argv[1])) != 0) return 4;
     if (pthread_create(&thread, &attr, block, NULL) != 0) return 3;
     for (volatile unsigned long spin = 0;; ++spin) {}
 }
@@ -1457,12 +1458,18 @@ int main(int argc, char **argv) {
     #[test]
     fn a_thread_with_little_stack_is_not_chosen() {
         let binary = compile("small-stack", SMALL_STACK_CHILD);
-        for (stack, usable) in [(64 * 1024, false), (1024 * 1024, true)] {
+        // Below the 256 KiB the remote calls need, above every architecture's
+        // minimum thread stack.
+        for (stack, usable) in [(192 * 1024, false), (1024 * 1024, true)] {
             let mut child = Command::new(&binary)
                 .arg(stack.to_string())
                 .spawn()
                 .unwrap();
             thread::sleep(Duration::from_millis(100));
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the child could not start a thread with a {stack}-byte stack"
+            );
             let attached = RemoteProcess::attach(child.id(), Duration::from_millis(300));
             if usable {
                 attached.unwrap().finish(Ok(())).unwrap();
