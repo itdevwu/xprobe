@@ -73,6 +73,15 @@ fn exports_event_jsonl_as_chrome_trace() {
     let trace: serde_json::Value =
         serde_json::from_slice(&fs::read(&output).unwrap()).expect("Chrome trace JSON");
     fs::remove_file(output).expect("trace fixture must be removed");
-    assert_eq!(trace["traceEvents"][0]["ph"], "i");
-    assert_eq!(trace["traceEvents"][0]["args"]["timestamp_ns"], 12_345);
+    // A lone kernel start stays an instant marked unmatched, after the
+    // process and track names.
+    let instant = trace["traceEvents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["ph"] != "M")
+        .unwrap();
+    assert_eq!(instant["ph"], "i");
+    assert_eq!(instant["args"]["timestamp_ns"], 12_345);
+    assert_eq!(instant["args"]["unmatched"], true);
 }

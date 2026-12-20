@@ -191,7 +191,13 @@ def main() -> None:
     assert graph_result["artifact"]["events"] == len(graph_events)
     assert graph_result["collection"]["host_events"] >= 3
     assert export_result["format"] == "chrome"
-    assert export_result["event_count"] == len(chrome_trace["traceEvents"])
+    # Every event appears once: as an instant, or as one end of a slice.
+    shown = sum(
+        2 if "end_event_id" in event.get("args", {}) else 1
+        for event in chrome_trace["traceEvents"]
+        if event["ph"] in ("X", "b", "i") and event.get("cat") != "derived"
+    )
+    assert export_result["event_count"] == shown
     assert export_result["event_count"] == len(live_events)
     assert [warning["code"] for warning in live_result["warnings"]] == [
         "HEURISTIC_CORRELATION",

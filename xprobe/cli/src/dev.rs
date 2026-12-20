@@ -37,8 +37,8 @@ use xprobe_collector::uprobe::UprobeRequest;
 use xprobe_core::inspect;
 use xprobe_core::resolve;
 use xprobe_correlator::MeasureOptions;
-use xprobe_exporter::events_to_chrome_trace;
 use xprobe_exporter::events_to_jsonl;
+use xprobe_exporter::{ChromeTraceOptions, events_to_chrome_trace};
 use xprobe_protocol::ErrorCode;
 use xprobe_protocol::EvidenceMode;
 use xprobe_protocol::ExportFormat;
@@ -171,7 +171,10 @@ pub(crate) fn run_export(args: ExportArgs) -> ExitCode {
         ),
         ExportFormatArg::Chrome => (
             ExportFormat::Chrome,
-            events_to_chrome_trace(&capture.events).map_err(|error| error.to_string()),
+            // A raw Agent capture does not say whether it holds every
+            // activity kind, so gaps are not called idle.
+            events_to_chrome_trace(&capture.events, ChromeTraceOptions::default())
+                .map_err(|error| error.to_string()),
         ),
     };
     let artifact = match artifact {

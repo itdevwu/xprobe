@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use xprobe_exporter::{events_to_chrome_trace, events_to_jsonl};
+use xprobe_exporter::{ChromeTraceOptions, events_to_chrome_trace, events_to_jsonl};
 use xprobe_protocol::{ErrorCode, Event, EvidenceArtifact, EvidenceMode, ExportFormat};
 
 use super::{MeasurementExecution, emit_measurement};
@@ -155,7 +155,12 @@ pub(super) fn export_measurement_capture(
 ) -> Result<(), CommandFailure> {
     let artifact = match format {
         ExportFormatArg::Jsonl => events_to_jsonl(events),
-        ExportFormatArg::Chrome => events_to_chrome_trace(events),
+        ExportFormatArg::Chrome => events_to_chrome_trace(
+            events,
+            ChromeTraceOptions {
+                all_gpu_activity: capture.is_some_and(|record| record.all_gpu_activity),
+            },
+        ),
     }
     .map_err(|error| CommandFailure::new(ErrorCode::TraceExportFailed, error.to_string(), false))?;
     write_export_file(path, artifact.as_bytes()).map_err(|error| {

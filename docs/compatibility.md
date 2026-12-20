@@ -10,7 +10,7 @@ Stable within a minor release:
 - Error codes (`error.code`) and exit codes. A patch release may add an error code for a new failure.
 - Defaults that change a result's meaning, such as sampling rates and pairing policies.
 
-Not stable: human-readable output (stdout on a terminal, stderr lines), warning and error message text, option order in `--help`, and undocumented environment variables.
+Not stable: human-readable output (stdout on a terminal, stderr lines), warning and error message text, option order in `--help`, the Chrome trace layout (`--format chrome`, a viewing format), and undocumented environment variables.
 
 ## JSON results and artifacts
 
