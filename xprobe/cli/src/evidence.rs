@@ -158,7 +158,15 @@ pub(super) fn export_measurement_capture(
         ExportFormatArg::Chrome => events_to_chrome_trace(
             events,
             ChromeTraceOptions {
-                all_gpu_activity: capture.is_some_and(|record| record.all_gpu_activity),
+                // Only a complete, loss-free capture of every activity kind
+                // shows idle time.
+                all_gpu_activity: capture.is_some_and(|record| {
+                    record.all_gpu_activity
+                        && record.dropped_records == 0
+                        && record.unknown_records == 0
+                        && record.record_limit_reached.is_none()
+                        && !record.capture_failed
+                }),
             },
         ),
     }

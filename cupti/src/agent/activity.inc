@@ -434,7 +434,6 @@ static void read_activity_buffer(CUcontext context, uint32_t stream_id, uint8_t 
 {
     CUpti_Activity *activity = NULL;
     CUptiResult result;
-    size_t records = 0U;
 
     for (;;) {
         /* Nothing more is recorded once the capture stopped or filled, and
@@ -451,17 +450,16 @@ static void read_activity_buffer(CUcontext context, uint32_t stream_id, uint8_t 
         if (result == CUPTI_ERROR_INVALID_KIND) {
             /* A forced flush hands over records still being written, which
              * CUPTI reports as invalid. A normal flush should not, but at
-             * the start of a kernel burst CUPTI 13.3 sometimes
-             * do; the rest of that buffer is unreadable, so it counts as at
-             * least one dropped record instead of failing the capture. */
+             * the start of a kernel burst CUPTI 13.3 sometimes does; the
+             * rest of that buffer is unreadable, so it counts as at least
+             * one dropped record instead of failing the capture. STOP
+             * reports it from the control thread: this callback must not
+             * block on the target's stderr. */
             if (atomic_load_explicit(&forced_flush_active, memory_order_acquire) == 0) {
                 atomic_fetch_add_explicit(&cupti_dropped_records, 1U,
                                           memory_order_relaxed);
-                fprintf(stderr,
-                        "xprobe CUPTI: an activity buffer held an invalid record after "
-                        "%zu readable records (%zu valid bytes); its remaining records "
-                        "count as dropped\n",
-                        records, valid_size);
+                atomic_fetch_add_explicit(&invalid_activity_buffers, 1U,
+                                          memory_order_relaxed);
             }
             break;
         }
@@ -469,7 +467,6 @@ static void read_activity_buffer(CUcontext context, uint32_t stream_id, uint8_t 
             remember_cupti_error(result);
             break;
         }
-        ++records;
         if (activity->kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) {
             enqueue_kernel_activity(activity);
         } else if (activity->kind == CUPTI_ACTIVITY_KIND_MEMCPY) {

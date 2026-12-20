@@ -15,18 +15,21 @@ use xprobe_protocol::{ClockDomain, Event, EventSource, EventType, NvtxRangeKind}
 /// Stream gaps and device idle periods shorter than this are not drawn: a
 /// burst of short kernels would otherwise add one slice per launch.
 pub const DERIVED_GAP_MIN_NS: u64 = 10_000;
-/// GPU processes sit above every Linux PID (`pid_max` is at most 2^22).
-const GPU_PROCESS_BASE: u64 = 1 << 32;
-/// The track of derived device idle slices in a GPU process.
-const IDLE_TRACK: u64 = 1 << 40;
-/// The track of NVTX process ranges in a target process.
-const NVTX_PROCESS_TRACK: u64 = 1 << 41;
+/// GPU processes are numbered from here, above every Linux PID (`pid_max`
+/// is at most 2^22) and within the 32 bits Perfetto keeps.
+const GPU_PROCESS_BASE: u32 = 1 << 30;
+/// The track of derived device idle slices in a GPU process; streams are
+/// numbered after it.
+const IDLE_TRACK: u32 = 1;
+/// The track of NVTX process ranges in a target process, above every TID.
+const NVTX_PROCESS_TRACK: u32 = 0x7fff_fffe;
 
 /// What the capture covered, which decides how derived slices are named.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChromeTraceOptions {
-    /// Every GPU activity kind was captured, so a gap in the activity is
-    /// idle time rather than activity the capture did not record.
+    /// Every GPU activity kind was captured and none was lost, so a gap in
+    /// the activity is idle time rather than activity the capture did not
+    /// record.
     pub all_gpu_activity: bool,
 }
 
@@ -77,11 +80,14 @@ enum PairKey {
         tid: u32,
         name: String,
     },
-    /// An NVTX thread range, closed innermost first on its thread.
+    /// An NVTX thread range at one push level, closed innermost first on
+    /// its thread. Two domain handles with one name push to separate
+    /// levels, which keeps their ranges apart.
     NvtxThread {
         pid: u32,
         tid: u32,
         domain: Option<String>,
+        level: u64,
     },
     /// An NVTX process range, which may end on another thread.
     NvtxProcess {
@@ -93,18 +99,22 @@ enum PairKey {
 
 /// A GPU slice kept for flows and derived gaps.
 struct GpuSlice {
-    process: u64,
-    stream: u64,
+    target: u32,
+    process: u32,
+    stream: u32,
     start: u64,
     end: u64,
     clock: ClockDomain,
+    /// The ID of the API call that issued it; a copy also has the ID of
+    /// the runtime call above that driver call.
     correlation: Option<u32>,
+    runtime_correlation: Option<u32>,
 }
 
 /// Where a CUDA API call ran, for flows to the GPU work it issued.
 struct ApiSlice {
-    pid: u64,
-    tid: u64,
+    pid: u32,
+    tid: u32,
     start: u64,
     clock: ClockDomain,
 }
@@ -114,9 +124,13 @@ struct Builder<'a> {
     trace: Vec<Value>,
     pending: Pending<'a>,
     /// Process ID to (name, sort index).
-    processes: BTreeMap<u64, (String, u32)>,
+    processes: BTreeMap<u32, (String, u32)>,
     /// (process, track) to (name, sort index).
-    tracks: BTreeMap<(u64, u64), (String, u64)>,
+    tracks: BTreeMap<(u32, u32), (String, u32)>,
+    /// (target, device, clock group) to the GPU process numbered for it.
+    gpu_processes: HashMap<(u32, Option<u32>, u8), u32>,
+    /// (GPU process, context, stream) to the track numbered for it.
+    gpu_tracks: HashMap<(u32, Option<u32>, Option<u64>), u32>,
     gpu_slices: Vec<GpuSlice>,
     api_slices: HashMap<(u32, u32), ApiSlice>,
 }
@@ -193,12 +207,17 @@ impl<'a> Builder<'a> {
         }));
         match key {
             PairKey::Gpu { .. } => self.gpu_slices.push(GpuSlice {
+                target: start.pid,
                 process: pid,
                 stream: tid,
                 start: start.timestamp_ns,
                 end: end.timestamp_ns,
                 clock: start.clock_domain.clone(),
                 correlation: start.cuda.as_ref().and_then(|cuda| cuda.correlation_id),
+                runtime_correlation: start
+                    .cuda
+                    .as_ref()
+                    .and_then(|cuda| cuda.runtime_correlation_id),
             }),
             PairKey::Api {
                 correlation: Some(correlation),
@@ -251,25 +270,51 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// The process and track an event belongs to, named on first use.
-    fn track(&mut self, event: &Event) -> (u64, u64) {
-        let target = u64::from(event.pid);
+    /// The process and track an event belongs to, numbered and named on
+    /// first use. GPU work goes to one process per target, device, and
+    /// clock, with a track per context and stream.
+    fn track(&mut self, event: &Event) -> (u32, u32) {
+        let target = event.pid;
         self.processes
             .entry(target)
-            .or_insert_with(|| (format!("pid {}", event.pid), 0));
+            .or_insert_with(|| (format!("pid {target}"), 0));
         if is_gpu_activity(event) {
             let cuda = event.cuda.as_ref();
             let device = cuda.and_then(|cuda| cuda.device_id);
-            let process = gpu_process(event.pid, device);
+            let clock = clock_group(&event.clock_domain);
+            let next = GPU_PROCESS_BASE
+                .saturating_add(u32::try_from(self.gpu_processes.len()).unwrap_or(u32::MAX));
+            let process = *self
+                .gpu_processes
+                .entry((target, device, clock))
+                .or_insert(next);
             let device_name = device.map_or_else(|| "?".to_owned(), |device| device.to_string());
+            let clock_name = if clock == 0 {
+                ""
+            } else {
+                " · CUPTI clock, not aligned to host time"
+            };
             self.processes
                 .entry(process)
-                .or_insert_with(|| (format!("GPU {device_name} · pid {}", event.pid), 1));
-            let stream = cuda.and_then(|cuda| cuda.stream_id).unwrap_or(0);
-            self.tracks
-                .entry((process, stream))
-                .or_insert_with(|| (format!("stream {stream}"), stream.saturating_add(1)));
-            return (process, stream);
+                .or_insert_with(|| (format!("GPU {device_name} · pid {target}{clock_name}"), 1));
+            let context = cuda.and_then(|cuda| cuda.context_id);
+            let stream = cuda.and_then(|cuda| cuda.stream_id);
+            let next = IDLE_TRACK
+                .saturating_add(1)
+                .saturating_add(u32::try_from(self.gpu_tracks.len()).unwrap_or(u32::MAX));
+            let track = *self
+                .gpu_tracks
+                .entry((process, context, stream))
+                .or_insert(next);
+            self.tracks.entry((process, track)).or_insert_with(|| {
+                let stream = stream.map_or_else(|| "?".to_owned(), |stream| stream.to_string());
+                let name = context.map_or_else(
+                    || format!("stream {stream}"),
+                    |context| format!("stream {stream} · context {context}"),
+                );
+                (name, track)
+            });
+            return (process, track);
         }
         if event
             .nvtx
@@ -281,10 +326,10 @@ impl<'a> Builder<'a> {
                 .or_insert_with(|| ("NVTX process ranges".to_owned(), NVTX_PROCESS_TRACK));
             return (target, NVTX_PROCESS_TRACK);
         }
-        let thread = u64::from(event.tid);
+        let thread = event.tid;
         self.tracks
             .entry((target, thread))
-            .or_insert_with(|| (format!("thread {}", event.tid), thread));
+            .or_insert_with(|| (format!("thread {thread}"), thread));
         (target, thread)
     }
 
@@ -307,34 +352,43 @@ impl<'a> Builder<'a> {
             trace.push(json!({"name": "thread_sort_index", "ph": "M", "pid": pid, "tid": tid, "args": {"sort_index": sort}}));
         }
         trace.append(&mut self.trace);
-        serde_json::to_string(&json!({
-            "displayTimeUnit": "ns",
-            "metadata": {
-                "xprobe": {
-                    "all_gpu_activity": options.all_gpu_activity,
-                    "derived_gap_min_ns": DERIVED_GAP_MIN_NS,
-                }
-            },
-            "traceEvents": trace,
-        }))
+        // Write each event once instead of building a second document tree.
+        let metadata = json!({
+            "xprobe": {
+                "all_gpu_activity": options.all_gpu_activity,
+                "derived_gap_min_ns": DERIVED_GAP_MIN_NS,
+            }
+        });
+        let mut output = format!(
+            "{{\"displayTimeUnit\":\"ns\",\"metadata\":{},\"traceEvents\":[",
+            serde_json::to_string(&metadata)?
+        );
+        for (index, event) in trace.iter().enumerate() {
+            if index != 0 {
+                output.push(',');
+            }
+            output.push_str(&serde_json::to_string(event)?);
+        }
+        output.push_str("]}");
+        Ok(output)
     }
 
     /// An arrow from each CUDA API call to every GPU slice that carries its
-    /// correlation ID, when both sit on the same clock.
+    /// correlation ID (or, for a copy, its runtime correlation ID), when
+    /// both sit on the same clock in that order.
     fn flows(&mut self) {
         let mut next_id = 0_u64;
         for slice in &self.gpu_slices {
-            let Some(correlation) = slice.correlation else {
+            let Some(api) = [slice.correlation, slice.runtime_correlation]
+                .into_iter()
+                .flatten()
+                .find_map(|correlation| self.api_slices.get(&(slice.target, correlation)))
+            else {
                 continue;
             };
-            let target = (slice.process - GPU_PROCESS_BASE) >> 8;
-            let Ok(target) = u32::try_from(target) else {
-                continue;
-            };
-            let Some(api) = self.api_slices.get(&(target, correlation)) else {
-                continue;
-            };
-            if clock_group(&api.clock) != clock_group(&slice.clock) {
+            // GPU work cannot start before the call that issued it; one that
+            // seems to has a clock error the arrow would hide.
+            if clock_group(&api.clock) != clock_group(&slice.clock) || slice.start < api.start {
                 continue;
             }
             next_id += 1;
@@ -357,8 +411,8 @@ impl<'a> Builder<'a> {
         } else {
             "no captured GPU activity"
         };
-        let mut devices = BTreeMap::<(u64, u8), Vec<(u64, u64)>>::new();
-        let mut streams = BTreeMap::<(u64, u64, u8), Vec<(u64, u64)>>::new();
+        let mut devices = BTreeMap::<(u32, u8), Vec<(u64, u64)>>::new();
+        let mut streams = BTreeMap::<(u32, u32, u8), Vec<(u64, u64)>>::new();
         for slice in &self.gpu_slices {
             let clock = clock_group(&slice.clock);
             devices
@@ -418,8 +472,8 @@ fn gaps(spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
 
 fn derived_slice(
     name: &str,
-    pid: u64,
-    tid: u64,
+    pid: u32,
+    tid: u32,
     start: u64,
     end: u64,
     options: ChromeTraceOptions,
@@ -496,6 +550,7 @@ fn pair_key(event: &Event) -> Option<(PairKey, bool)> {
                     pid: event.pid,
                     tid: event.tid,
                     domain: nvtx.domain.clone(),
+                    level: nvtx.range_id,
                 },
                 NvtxRangeKind::Process => PairKey::NvtxProcess {
                     pid: event.pid,
@@ -511,11 +566,6 @@ fn pair_key(event: &Event) -> Option<(PairKey, bool)> {
 
 fn is_gpu_activity(event: &Event) -> bool {
     event.source == EventSource::CuptiActivity
-}
-
-/// The GPU process of a target PID and device; an unknown device gets 255.
-fn gpu_process(pid: u32, device: Option<u32>) -> u64 {
-    GPU_PROCESS_BASE + (u64::from(pid) << 8) + u64::from(device.unwrap_or(255).min(255))
 }
 
 /// Timestamps in the same group compare directly: CUPTI timestamps
@@ -736,7 +786,7 @@ mod tests {
         assert_eq!(slice["name"], "gemm");
         assert_eq!(slice["ts"], 10.5);
         assert_eq!(slice["dur"], 2.75);
-        assert_eq!(slice["tid"], 7);
+        assert!(slice["pid"].as_u64().unwrap() < 1 << 32);
         assert_eq!(slice["args"]["cuda"]["grid"]["x"], 4);
         assert_eq!(slice["args"]["end_event_id"], "evt_1");
         let gpu = &slice["pid"];
@@ -746,7 +796,7 @@ mod tests {
         );
         assert_eq!(
             metadata(&trace, "thread_name", gpu, Some(&slice["tid"]))["name"],
-            "stream 7"
+            "stream 7 · context 1"
         );
         assert_eq!(
             metadata(&trace, "process_sort_index", gpu, None)["sort_index"],
@@ -802,6 +852,135 @@ mod tests {
         assert_eq!(starts.len(), 1);
         assert_eq!(starts[0]["ts"], 1.0);
         assert_eq!(with_phase(&trace, "f").len(), 1);
+    }
+
+    #[test]
+    fn numbers_gpu_tracks_within_32_bits_per_device_and_context() {
+        let mut events = Vec::new();
+        for (sequence, (device, context)) in [(0, 1), (1, 1), (0, 2)].into_iter().enumerate() {
+            let sequence = sequence as u64 * 2;
+            for (offset, start) in [(0, true), (1, false)] {
+                let mut event = kernel(sequence + offset, start, 1_000 + offset * 1_000, 7, 1);
+                let cuda = event.cuda.as_mut().unwrap();
+                cuda.device_id = Some(device);
+                cuda.context_id = Some(context);
+                cuda.stream_id = Some(u64::MAX - 1);
+                events.push(event);
+            }
+        }
+        let trace = trace(&events, false);
+        let slices = with_phase(&trace, "X");
+        let places = slices
+            .iter()
+            .map(|slice| {
+                (
+                    slice["pid"].as_u64().unwrap(),
+                    slice["tid"].as_u64().unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(places.len(), 3, "{places:?}");
+        assert!(
+            places
+                .iter()
+                .all(|&(pid, tid)| pid < 1 << 32 && tid < 1 << 32)
+        );
+        let devices = places
+            .iter()
+            .map(|&(pid, _)| pid)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(devices.len(), 2);
+    }
+
+    #[test]
+    fn links_a_copy_through_its_runtime_correlation_id() {
+        let mut copy = [
+            kernel(1, true, 5_000, 7, 900),
+            kernel(2, false, 6_000, 7, 900),
+        ];
+        for event in &mut copy {
+            event.event_type = if event.event_type == EventType::GpuKernelStart {
+                EventType::GpuMemcpyStart
+            } else {
+                EventType::GpuMemcpyEnd
+            };
+            event.cuda.as_mut().unwrap().runtime_correlation_id = Some(42);
+        }
+        let events = [api(0, true, 1_000, 42), copy[0].clone(), copy[1].clone()];
+        assert_eq!(with_phase(&trace(&events, true), "f").len(), 1);
+    }
+
+    #[test]
+    fn draws_no_flow_to_work_that_seems_to_start_first() {
+        let events = [
+            kernel(0, true, 500, 7, 42),
+            kernel(1, false, 900, 7, 42),
+            api(2, true, 1_000, 42),
+            api(3, false, 2_000, 42),
+        ];
+        assert_eq!(with_phase(&trace(&events, true), "s").len(), 0);
+    }
+
+    #[test]
+    fn keeps_unaligned_gpu_time_in_its_own_process() {
+        let mut gpu = [
+            kernel(0, true, 5_000, 7, 42),
+            kernel(1, false, 6_000, 7, 42),
+        ];
+        for event in &mut gpu {
+            event.clock_domain = ClockDomain::Cupti;
+        }
+        let trace = trace(&gpu, false);
+        let slice = with_phase(&trace, "X")[0];
+        let name = metadata(&trace, "process_name", &slice["pid"], None)["name"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(name.contains("not aligned"), "{name}");
+    }
+
+    #[test]
+    fn nvtx_ranges_pair_by_push_level() {
+        let range = |sequence, start, timestamp_ns, level| {
+            let mut event = event(
+                sequence,
+                if start {
+                    EventType::NvtxRangeStart
+                } else {
+                    EventType::NvtxRangeEnd
+                },
+                timestamp_ns,
+            );
+            event.source = EventSource::CuptiCallback;
+            event.nvtx = Some(xprobe_protocol::NvtxEvent {
+                name: format!("level {level}"),
+                name_complete: true,
+                range_kind: xprobe_protocol::NvtxRangeKind::Thread,
+                range_id: level,
+                start_tid: 1240,
+                domain: Some("serving".to_owned()),
+            });
+            event
+        };
+        // Two handles named "serving" keep separate push stacks, so their
+        // ranges can close out of order; each pairs by its push level.
+        let events = [
+            range(0, true, 1_000, 0),
+            range(1, true, 2_000, 1),
+            range(2, false, 3_000, 0),
+            range(3, false, 4_000, 1),
+        ];
+        let trace = trace(&events, false);
+        let slices = with_phase(&trace, "X");
+        let duration = |name: &str| {
+            slices
+                .iter()
+                .find(|slice| slice["name"] == name)
+                .map(|slice| slice["dur"].as_f64().unwrap())
+                .unwrap()
+        };
+        assert!((duration("level 0") - 2.0).abs() < 1e-9);
+        assert!((duration("level 1") - 2.0).abs() < 1e-9);
     }
 
     #[test]

@@ -154,6 +154,17 @@ static int stop_capture(void)
             status = flush_activity_buffers(1, 1);
         }
     }
+    {
+        uint64_t invalid = atomic_exchange_explicit(&invalid_activity_buffers, 0U,
+                                                    memory_order_relaxed);
+
+        if (invalid != 0U) {
+            fprintf(stderr,
+                    "xprobe CUPTI: %llu activity buffers held an unreadable record; "
+                    "their remaining records count as dropped\n",
+                    (unsigned long long)invalid);
+        }
+    }
     /* Disable callbacks and activity even after a failed flush; the failed
      * capture state already tells the caller the records are incomplete. */
     if (subscriber_active != 0 || enabled_activity_mask != 0U) {

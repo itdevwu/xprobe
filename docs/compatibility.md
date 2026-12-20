@@ -1,6 +1,6 @@
 # Compatibility
 
-What stays stable between xprobe releases, and what may change. Versions are `0.MINOR.PATCH`: a patch release (0.7.6 → 0.7.7) keeps everything below that is marked stable, and a minor release (0.7 → 0.8) may change it, with the change listed in its release notes.
+What stays stable between xprobe releases, starting with 0.7.7, and what may change. Versions are `0.MINOR.PATCH`: a patch release (0.7.6 → 0.7.7) keeps everything below that is marked stable, and a minor release (0.7 → 0.8) may change it, with the change listed in its release notes.
 
 ## CLI
 
@@ -25,7 +25,7 @@ Every result, artifact line, and manifest carries `schema_version`; [CLI referen
 
 The CLI talks to the Agent over a control protocol and reads captures in a binary format, each with its own version; both are unchanged across 0.7.x. Features added since then are flagged in the capture header.
 
-- A target keeps an Agent once it is loaded, so a newer CLI may find one from an earlier release. With the same protocol and format versions, it works; features that Agent lacks are absent from the result (for example, `cuda.kernel_resources` before 0.7.5).
+- A target keeps an Agent once it is loaded, so a newer CLI may find one from an earlier release. With the same protocol and format versions, features both support work; data that Agent does not collect is absent from the result (for example, `cuda.kernel_resources` before 0.7.5), and a capture asking for an event kind it does not know (for example, `cuda:graph_*` before 0.7.3) fails when it arms. Restart the target to load the current Agent.
 - An earlier CLI fails when the Agent in the target uses a feature it does not know. Upgrade xprobe.
 - A change to the protocol or format version happens only in a minor release. A CLI then refuses an Agent with a different version; restart the target so it loads the new Agent.
 

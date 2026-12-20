@@ -101,26 +101,10 @@ pub(crate) fn completed_live_capture(
         if cuda.stop_reason == cupti::CuptiStopReason::GraphSnapshotUnsupported {
             return Err(graph_snapshot_unsupported());
         }
-        let dropped_records = cuda
-            .dropped_records
-            .checked_sub(collection.baseline_dropped)
-            .ok_or_else(|| {
-                CommandFailure::new(
-                    ErrorCode::TraceExportFailed,
-                    "CUPTI dropped-record counter moved backwards",
-                    false,
-                )
-            })?;
-        let unknown_records = cuda
-            .unknown_records
-            .checked_sub(collection.baseline_unknown)
-            .ok_or_else(|| {
-                CommandFailure::new(
-                    ErrorCode::TraceExportFailed,
-                    "CUPTI unknown-record counter moved backwards",
-                    false,
-                )
-            })?;
+        // The Agent resets its loss counters at ARM, so a drop it counted
+        // before the ARM reply belongs to this capture too.
+        let dropped_records = cuda.dropped_records;
+        let unknown_records = cuda.unknown_records;
         let observed_records = cuda
             .observed_records
             .checked_sub(collection.baseline_observed)

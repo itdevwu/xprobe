@@ -110,6 +110,7 @@ static void reset_capture(void)
     atomic_store_explicit(&ring_writers, 0U, memory_order_relaxed);
     atomic_store_explicit(&agent_dropped_records, 0U, memory_order_relaxed);
     atomic_store_explicit(&cupti_dropped_records, 0U, memory_order_relaxed);
+    atomic_store_explicit(&invalid_activity_buffers, 0U, memory_order_relaxed);
     atomic_store_explicit(&capture_peer_memcpy, 0, memory_order_relaxed);
     atomic_store_explicit(&unknown_records, 0U, memory_order_relaxed);
     atomic_store_explicit(&requested_buffers, 0U, memory_order_relaxed);

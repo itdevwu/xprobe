@@ -197,6 +197,8 @@ static _Atomic uint64_t committed_record_count;
 static _Atomic uint64_t ring_writers;
 static _Atomic uint64_t agent_dropped_records;
 static _Atomic uint64_t cupti_dropped_records;
+/* Activity buffers a normal flush delivered with an unreadable record. */
+static _Atomic uint64_t invalid_activity_buffers;
 /* Set while a forced flush hands over buffers that may hold activity still
  * running on the device; their zero timestamps mean "not finished", not loss. */
 static _Atomic int forced_flush_active;

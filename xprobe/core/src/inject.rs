@@ -113,15 +113,16 @@ impl InjectError {
             Self::ThreadChanged(_) => ErrorCode::TargetReused,
             Self::UnsupportedPlatform => ErrorCode::UnsupportedCudaVersion,
             Self::AgentBusy => ErrorCode::CuptiAgentBusy,
-            Self::CallAbandoned { .. } | Self::Cleanup { .. } => ErrorCode::CleanupFailed,
+            Self::CallAbandoned { .. } | Self::Cleanup { .. } | Self::RemoteCallTrap { .. } => {
+                ErrorCode::CleanupFailed
+            }
             Self::InvalidAgent(_)
             | Self::NoThreadInSystemCall
             | Self::TargetStopped
             | Self::LoadedAgentUnreachable(_)
             | Self::MissingRuntimeSymbol(_)
             | Self::ShortMemoryTransfer { .. }
-            | Self::RemoteCallFailed { .. }
-            | Self::RemoteCallTrap { .. } => ErrorCode::CuptiNotAvailable,
+            | Self::RemoteCallFailed { .. } => ErrorCode::CuptiNotAvailable,
         }
     }
 
@@ -129,7 +130,10 @@ impl InjectError {
     pub const fn recoverable(&self) -> bool {
         !matches!(
             self,
-            Self::ShortMemoryTransfer { .. } | Self::CallAbandoned { .. } | Self::Cleanup { .. }
+            Self::ShortMemoryTransfer { .. }
+                | Self::CallAbandoned { .. }
+                | Self::Cleanup { .. }
+                | Self::RemoteCallTrap { .. }
         )
     }
 }
@@ -186,7 +190,7 @@ impl fmt::Display for InjectError {
                 instruction_pointer,
             } => write!(
                 formatter,
-                "remote function trapped at {instruction_pointer:#x} before returning"
+                "remote function trapped at {instruction_pointer:#x} before returning; it may have stopped holding a lock in the target, so restart the target before profiling it again"
             ),
             Self::ShortMemoryTransfer { expected, actual } => write!(
                 formatter,
@@ -478,6 +482,9 @@ struct RemoteProcess {
     scratch: Option<Scratch>,
     /// The thread is running a remote call it could not be stopped from.
     in_call: bool,
+    /// The thread is in a signal-delivery stop, where detach can deliver a
+    /// signal; in a ptrace event stop the kernel ignores it.
+    signal_stop: bool,
 }
 
 /// Bytes of a borrowed thread's stack that `place_strings` overwrote.
@@ -490,6 +497,8 @@ struct Scratch {
 struct Mapping {
     start: u64,
     end: u64,
+    /// No access at all (`---p`), as a stack guard is.
+    guard: bool,
     path: String,
 }
 
@@ -502,10 +511,12 @@ fn mappings(pid: u32) -> Result<Vec<Mapping>, InjectError> {
 fn parse_mappings(text: &str) -> Vec<Mapping> {
     text.lines()
         .filter_map(|line| {
-            let (start, end) = line.split_whitespace().next()?.split_once('-')?;
+            let mut fields = line.split_whitespace();
+            let (start, end) = fields.next()?.split_once('-')?;
             Some(Mapping {
                 start: u64::from_str_radix(start, 16).ok()?,
                 end: u64::from_str_radix(end, 16).ok()?,
+                guard: fields.next()?.starts_with("---"),
                 path: inspect::maps_path(line).unwrap_or("").to_owned(),
             })
         })
@@ -654,6 +665,7 @@ impl RemoteProcess {
             pending: Vec::new(),
             scratch: None,
             in_call: false,
+            signal_stop: false,
         };
         match ptrace::seize(process.pid, ptrace::Options::empty()) {
             Ok(()) => process.attached = true,
@@ -711,9 +723,12 @@ impl RemoteProcess {
     /// The stopped thread can run the remote calls: it sits at a system
     /// call instruction (just after it on `x86_64`, at it or after it on
     /// aarch64, where the kernel rewinds an interrupted call before the
-    /// stop), outside the dynamic loader, which a thread blocked inside
-    /// `dlopen` would be entered again from, and with `STACK_HEADROOM` of
-    /// stack below its stack pointer.
+    /// stop), its instruction pointer is outside the dynamic loader, which a
+    /// thread blocked inside `dlopen` would be entered again from, and it
+    /// runs on the main stack or a guarded pthread stack with
+    /// `STACK_HEADROOM` below its stack pointer. The loader check is a
+    /// heuristic: a thread blocked in a library constructor or in the
+    /// allocator can still hold their locks.
     fn usable(&self, maps: &[Mapping]) -> Result<bool, InjectError> {
         let registers = ptrace::getregs(self.pid).map_err(|source| InjectError::Operation {
             operation: "read target registers",
@@ -734,9 +749,20 @@ impl RemoteProcess {
             return Ok(false);
         }
         let sp = arch::stack_pointer(&registers);
-        Ok(mapping(sp).is_some_and(|mapping| {
-            mapping.path == "[stack]" || sp - mapping.start >= STACK_HEADROOM
-        }))
+        Ok(maps
+            .iter()
+            .position(|mapping| mapping.start <= sp && sp < mapping.end)
+            .is_some_and(|index| {
+                let stack = &maps[index];
+                // A pthread stack: anonymous, with a guard mapping just below,
+                // so its start is the stack's real bottom. A signal stack or
+                // a stack carved out of a larger mapping has no such bound.
+                let guarded = index > 0
+                    && maps[index - 1].end == stack.start
+                    && maps[index - 1].guard
+                    && stack.path.is_empty();
+                stack.path == "[stack]" || (guarded && sp - stack.start >= STACK_HEADROOM)
+            }))
     }
 
     /// Write NUL-terminated strings below the thread's stack pointer, where
@@ -837,23 +863,25 @@ impl RemoteProcess {
         let mut saved_stack = [0_u8; 8];
         if let Some(address) = frame.return_slot {
             self.read_memory(address, &mut saved_stack)?;
-            self.write_memory(address, &[0_u8; 8])?;
+            if let Err(error) = self.write_memory(address, &[0_u8; 8]) {
+                return Err(self.undo_call(frame.return_slot, saved_stack, &saved, error));
+            }
         }
         let registers =
             arch::call_registers(&saved.registers, address, arguments, frame.stack_pointer);
         if let Err(source) = ptrace::setregs(self.pid, registers) {
-            self.restore_call_state(frame.return_slot, saved_stack, &saved)?;
-            return Err(InjectError::Operation {
+            let error = InjectError::Operation {
                 operation: "write target registers",
                 source,
-            });
+            };
+            return Err(self.undo_call(frame.return_slot, saved_stack, &saved, error));
         }
         if let Err(source) = ptrace::cont(self.pid, None) {
-            self.restore_call_state(frame.return_slot, saved_stack, &saved)?;
-            return Err(InjectError::Operation {
+            let error = InjectError::Operation {
                 operation: "continue target for remote call",
                 source,
-            });
+            };
+            return Err(self.undo_call(frame.return_slot, saved_stack, &saved, error));
         }
         self.in_call = true;
 
@@ -893,25 +921,43 @@ impl RemoteProcess {
         execution
     }
 
+    /// Restore the return slot, vector registers, and general registers,
+    /// trying each even after one fails; the first failure is returned.
     fn restore_call_state(
         &self,
         return_slot: Option<u64>,
         saved_stack: [u8; 8],
         saved: &SavedState,
     ) -> Result<(), InjectError> {
-        if let Some(address) = return_slot {
-            self.write_memory(address, &saved_stack)?;
-        }
-        ptrace::setregset::<ptrace::regset::NT_PRFPREG>(self.pid, saved.vectors).map_err(
-            |source| InjectError::Operation {
+        let stack = return_slot.map_or(Ok(()), |address| self.write_memory(address, &saved_stack));
+        let vectors = ptrace::setregset::<ptrace::regset::NT_PRFPREG>(self.pid, saved.vectors)
+            .map_err(|source| InjectError::Operation {
                 operation: "restore target vector registers",
                 source,
+            });
+        let registers =
+            ptrace::setregs(self.pid, saved.registers).map_err(|source| InjectError::Operation {
+                operation: "restore target registers",
+                source,
+            });
+        stack.and(vectors).and(registers)
+    }
+
+    /// A failed step before the call ran, after its state was put back.
+    fn undo_call(
+        &self,
+        return_slot: Option<u64>,
+        saved_stack: [u8; 8],
+        saved: &SavedState,
+        error: InjectError,
+    ) -> InjectError {
+        match self.restore_call_state(return_slot, saved_stack, saved) {
+            Ok(()) => error,
+            Err(restore) => InjectError::Cleanup {
+                cleanup: Box::new(restore),
+                earlier: Some(Box::new(error)),
             },
-        )?;
-        ptrace::setregs(self.pid, saved.registers).map_err(|source| InjectError::Operation {
-            operation: "restore target registers",
-            source,
-        })
+        }
     }
 
     fn read_memory(&self, address: u64, buffer: &mut [u8]) -> Result<(), InjectError> {
@@ -962,6 +1008,7 @@ impl RemoteProcess {
         loop {
             match self.wait_status(deadline)? {
                 WaitStatus::PtraceEvent(_, Signal::SIGTRAP, nix::libc::PTRACE_EVENT_STOP) => {
+                    self.signal_stop = false;
                     return Ok(());
                 }
                 WaitStatus::PtraceEvent(_, _, nix::libc::PTRACE_EVENT_STOP) => {
@@ -982,6 +1029,7 @@ impl RemoteProcess {
         loop {
             match self.wait_status(deadline)? {
                 WaitStatus::Stopped(_, Signal::SIGSEGV | Signal::SIGBUS | Signal::SIGILL) => {
+                    self.signal_stop = true;
                     return Ok(());
                 }
                 WaitStatus::Stopped(_, signal) => self.hold(signal)?,
@@ -1037,11 +1085,17 @@ impl RemoteProcess {
         self.wait_for_interrupt()
     }
 
-    /// Detach, delivering the first held signal to the thread and sending the
-    /// others to the process again.
+    /// Detach and deliver the held signals again: the first to the thread
+    /// when it sits in a signal-delivery stop, the rest to the process. Their
+    /// `siginfo` payloads are not kept.
     fn detach(&mut self) -> Result<(), InjectError> {
         let mut pending = std::mem::take(&mut self.pending).into_iter();
-        ptrace::detach(self.pid, pending.next()).map_err(|source| InjectError::Operation {
+        let first = if self.signal_stop {
+            pending.next()
+        } else {
+            None
+        };
+        ptrace::detach(self.pid, first).map_err(|source| InjectError::Operation {
             operation: "ptrace detach",
             source,
         })?;
@@ -1232,9 +1286,11 @@ mod tests {
         let maps = super::parse_mappings(
             "7f00-7f80 r-xp 00000000 08:01 42 /usr/lib/ld-linux-x86-64.so.2\n\
 7ffc0000-7ffe0000 rw-p 00000000 00:00 0 [stack]\n\
-1000-2000 rw-p 00000000 00:00 0\n",
+1000-2000 rw-p 00000000 00:00 0\n\
+3000-4000 ---p 00000000 00:00 0\n",
         );
-        assert_eq!(maps.len(), 3);
+        assert_eq!(maps.len(), 4);
+        assert!(maps[3].guard && !maps[2].guard);
         assert_eq!((maps[0].start, maps[0].end), (0x7f00, 0x7f80));
         assert!(super::is_dynamic_loader(&maps[0].path));
         assert_eq!(maps[1].path, "[stack]");
@@ -1480,6 +1536,34 @@ int main(int argc, char **argv) {
     }
 
     #[test]
+    fn a_signal_held_through_an_abandoned_call_is_delivered() {
+        let mut child = Command::new("sleep").arg("10").spawn().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let report = inspect::run(child.id()).unwrap();
+        let sleep = resolve_runtime_symbol(&report, "sleep").unwrap();
+        let mut remote = RemoteProcess::attach(child.id(), Duration::from_millis(300)).unwrap();
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        });
+        // The interrupt after the timeout leaves the thread in an event
+        // stop, where detach cannot deliver the held SIGTERM itself.
+        assert!(matches!(
+            remote.call("sleep", sleep, &[60]),
+            Err(InjectError::CallAbandoned { .. })
+        ));
+        sender.join().unwrap();
+        remote.finish(Ok(())).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(15),
+            "{status:?}"
+        );
+    }
+
+    #[test]
     fn a_signal_sent_during_injection_is_delivered_after_detach() {
         let mut child = Command::new("sleep").arg("10").spawn().unwrap();
         thread::sleep(Duration::from_millis(20));
@@ -1563,12 +1647,19 @@ threading.Thread(target=agent, daemon=True).start()\nwhile True: pass\n";
             remote.call("getpid", getpid, &[]).unwrap(),
             u64::from(child.id())
         );
-        assert!(matches!(
-            remote.call("address 1", 1, &[]),
-            Err(InjectError::RemoteCallTrap {
-                instruction_pointer: 1
-            })
-        ));
+        let trap = remote.call("address 1", 1, &[]).unwrap_err();
+        assert!(
+            matches!(
+                trap,
+                InjectError::RemoteCallTrap {
+                    instruction_pointer: 1
+                }
+            ),
+            "{trap:?}"
+        );
+        // A trap may leave a lock held, like a timed-out call.
+        assert_eq!(trap.code(), xprobe_protocol::ErrorCode::CleanupFailed);
+        assert!(!trap.recoverable());
         assert_eq!(
             remote.call("getpid", getpid, &[]).unwrap(),
             u64::from(child.id())

@@ -175,8 +175,6 @@ pub(crate) struct LiveCollection {
     pub(crate) deadline: Instant,
     pub(crate) collection_end: Option<Instant>,
     pub(crate) baseline_timestamp: Option<u64>,
-    pub(crate) baseline_dropped: u64,
-    pub(crate) baseline_unknown: u64,
     pub(crate) baseline_observed: u64,
     pub(crate) collectors: HostCollectors,
     pub(crate) host_captures: Option<Vec<HostCaptureResult>>,
@@ -573,12 +571,6 @@ pub(crate) fn start_live_collection(
         .as_ref()
         .and_then(|capture| capture.events.last())
         .map(|event| event.timestamp_ns);
-    let baseline_dropped = baseline
-        .as_ref()
-        .map_or(0, |capture| capture.dropped_records);
-    let baseline_unknown = baseline
-        .as_ref()
-        .map_or(0, |capture| capture.unknown_records);
     let baseline_observed = baseline
         .as_ref()
         .map_or(0, |capture| capture.observed_records);
@@ -607,8 +599,6 @@ pub(crate) fn start_live_collection(
         deadline,
         collection_end,
         baseline_timestamp,
-        baseline_dropped,
-        baseline_unknown,
         baseline_observed,
         collectors,
         host_captures,
