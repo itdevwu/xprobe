@@ -81,6 +81,18 @@ test-inject-agent-live: build
       XPROBE_TEST_CUPTI_DIR="$PWD/build/inject-agent" \
       cargo test -p xprobe-cli --test inject_agent -- --ignored
 
+# Run the Agent against a stand-in CUPTI: STOP while a callback is held up,
+# and on CUDA 12 the activity clock. Needs no GPU.
+test-cupti-capture-stop image=cuda13_devel_image:
+    docker run --rm -v "$PWD:/workspace:ro" -w /workspace "{{image}}" bash -euc '\
+      gcc -std=c11 -D_GNU_SOURCE -DXPROBE_HAS_CUPTI=1 -pthread -O2 \
+        -Wall -Wextra -Wpedantic -Werror -Icupti/include \
+        -isystem /usr/local/cuda/include cupti/tests/capture_stop.c -ldl -o /tmp/capture-stop; \
+      timeout 60 /tmp/capture-stop'
+
+test-cupti-capture-stop-cuda12:
+    just test-cupti-capture-stop "{{cuda12_devel_image}}"
+
 test-injection-live: build
     python3 tests/integration/test_inject.py "{{cuda13_devel_image}}"
 
@@ -145,6 +157,7 @@ test-release-live:
     [[ -n "${PYTORCH_ENV:-}" ]] || { echo "set PYTORCH_ENV to an existing environment with PyTorch" >&2; exit 2; }
     just test-bpf-live
     just test-cpu-live
+    just test-cupti-capture-stop-cuda12
     just test-cupti-live-cuda12
     just test-cupti-burst-live-cuda12
     just test-cupti-graph-stress-live-cuda12
@@ -153,6 +166,7 @@ test-release-live:
     just test-cupti-live-cuda12-min
     just test-injection-live-cuda12
     just test-multisource-live-cuda12
+    just test-cupti-capture-stop
     just test-cupti-live
     just test-cupti-burst-live
     just test-cupti-graph-stress-live

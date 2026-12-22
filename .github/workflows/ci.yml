@@ -73,6 +73,7 @@ jobs:
       - run: just test-cpu-live
       - run: just test-python-sample-live
       - run: just test-inject-agent-live
+      - run: just test-cupti-capture-stop
 
   release-package:
     strategy:

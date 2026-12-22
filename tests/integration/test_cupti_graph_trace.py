@@ -57,12 +57,15 @@ def main() -> None:
             left out before ARM, or cross-clock pairs inverted."""
             if result["ok"]:
                 return any(
-                    warning["code"] in {"CUPTI_RECORDS_BEFORE_ARM", "CLOCK_INVERTED_PAIRS"}
+                    warning["code"] in {"CUPTI_RECORDS_BEFORE_ARM", "CLOCK_INVERTED_PAIRS", "CUPTI_CLOCK_UNALIGNED"}
                     for warning in result["warnings"]
                 )
             details = result["error"]["details"]
             return result["error"]["code"] == "CLOCK_ALIGNMENT_FAILED" and (
-                "records_before_arm" in details or "inverted_pairs" in details
+                "records_before_arm" in details
+                or "inverted_pairs" in details
+                # The wall clock was set during the capture.
+                or details.get("end_clock") == "cupti"
             )
 
         # The only Agent messages expected are CUDA 12 refusing a snapshot,

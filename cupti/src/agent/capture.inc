@@ -191,47 +191,141 @@ static uint64_t activity_timestamp(void)
     (void)monotonic_timestamp_ns(&timestamp_ns);
     return timestamp_ns;
 }
+
+static uint64_t clock_ns(clockid_t clock)
+{
+    struct timespec timestamp;
+
+    if (clock_gettime(clock, &timestamp) != 0) {
+        return 0U;
+    }
+    return (uint64_t)timestamp.tv_sec * 1000000000U + (uint64_t)timestamp.tv_nsec;
+}
+
+static uint64_t realtime_timestamp(void)
+{
+    return clock_ns(CLOCK_REALTIME);
+}
+
+static uint64_t raw_timestamp(void)
+{
+    return clock_ns(CLOCK_MONOTONIC_RAW);
+}
+
+/* Remember the clock CUPTI uses now and switch it to CLOCK_MONOTONIC. CUPTI
+ * cannot unregister a timestamp callback or say which clock is its default,
+ * so the current clock is compared with the ones it may be. A clock that is
+ * neither, such as another profiler's callback, cannot be put back. */
+static CUptiResult use_monotonic_activity_clock(void)
+{
+    static const CUpti_TimestampCallbackFunc clocks[] = {realtime_timestamp, raw_timestamp};
+    CUptiResult result;
+
+    previous_activity_clock = NULL;
+    for (size_t index = 0U; index < sizeof(clocks) / sizeof(clocks[0]); ++index) {
+        uint64_t before = clocks[index]();
+        uint64_t cupti_timestamp = 0U;
+
+        if (cuptiGetTimestamp(&cupti_timestamp) == CUPTI_SUCCESS &&
+            before <= cupti_timestamp && cupti_timestamp <= clocks[index]()) {
+            previous_activity_clock = clocks[index];
+            break;
+        }
+    }
+    result = cuptiActivityRegisterTimestampCallback(activity_timestamp);
+    if (result != CUPTI_SUCCESS) {
+        previous_activity_clock = NULL;
+    }
+    return result;
+}
+
+/* Give a profiler that runs after this capture the clock CUPTI had before
+ * it. Only once no activity is enabled, so no record mixes the clocks. */
+static void restore_activity_clock(void)
+{
+    if (previous_activity_clock == NULL || enabled_activity_mask != 0U) {
+        return;
+    }
+    if (cuptiActivityRegisterTimestampCallback(previous_activity_clock) != CUPTI_SUCCESS) {
+        fprintf(stderr, "xprobe CUPTI: CUPTI's activity clock stays CLOCK_MONOTONIC\n");
+    }
+    previous_activity_clock = NULL;
+}
 #else
+
+/* CUPTI's clock minus CLOCK_MONOTONIC. A thread switched out between the
+ * reads widens a sample, so the narrowest of several is kept: `error_ns` is
+ * half its width. */
+static int sample_activity_clock(int64_t *offset_ns, uint64_t *error_ns)
+{
+    uint64_t narrowest = UINT64_MAX;
+
+    for (unsigned sample = 0U; sample < XPROBE_CUPTI_CLOCK_SAMPLES; ++sample) {
+        uint64_t before;
+        uint64_t after;
+        uint64_t cupti_timestamp;
+        CUptiResult result;
+
+        if (monotonic_timestamp_ns(&before) != XPROBE_CUPTI_AGENT_READY) {
+            return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+        }
+        result = cuptiGetTimestamp(&cupti_timestamp);
+        if (result != CUPTI_SUCCESS) {
+            report_cupti_error("cuptiGetTimestamp", result);
+            return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
+        }
+        if (monotonic_timestamp_ns(&after) != XPROBE_CUPTI_AGENT_READY) {
+            return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+        }
+        if (cupti_timestamp > (uint64_t)INT64_MAX || after > (uint64_t)INT64_MAX) {
+            fprintf(stderr, "xprobe CUPTI: activity clock offset exceeds int64\n");
+            remember_output_error();
+            return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+        }
+        if (after - before < narrowest) {
+            narrowest = after - before;
+            *offset_ns = (int64_t)cupti_timestamp - (int64_t)(before + narrowest / 2U);
+        }
+    }
+    *error_ns = narrowest / 2U;
+    return XPROBE_CUPTI_AGENT_READY;
+}
 
 static int calibrate_activity_timestamp(void)
 {
-    uint64_t host_before;
-    uint64_t host_after;
-    uint64_t host_midpoint;
-    uint64_t cupti_timestamp;
-    uint64_t difference;
-    CUptiResult result;
+    int64_t offset_ns = 0;
+    int status = sample_activity_clock(&offset_ns, &activity_timestamp_error_ns);
 
-    if (monotonic_timestamp_ns(&host_before) != XPROBE_CUPTI_AGENT_READY) {
-        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    if (status == XPROBE_CUPTI_AGENT_READY) {
+        activity_timestamp_offset_ns = -offset_ns;
     }
-    result = cuptiGetTimestamp(&cupti_timestamp);
-    if (result != CUPTI_SUCCESS) {
-        report_cupti_error("cuptiGetTimestamp", result);
-        return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
-    }
-    if (monotonic_timestamp_ns(&host_after) != XPROBE_CUPTI_AGENT_READY) {
-        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
-    }
-    host_midpoint = host_before + (host_after - host_before) / 2U;
-    if (cupti_timestamp >= host_midpoint) {
-        difference = cupti_timestamp - host_midpoint;
-        if (difference > (uint64_t)INT64_MAX) {
-            fprintf(stderr, "xprobe CUPTI: activity clock offset exceeds int64\n");
-            return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
-        }
-        activity_timestamp_offset_ns = -(int64_t)difference;
-    } else {
-        difference = host_midpoint - cupti_timestamp;
-        if (difference > (uint64_t)INT64_MAX) {
-            fprintf(stderr, "xprobe CUPTI: activity clock offset exceeds int64\n");
-            return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
-        }
-        activity_timestamp_offset_ns = (int64_t)difference;
-    }
-    return XPROBE_CUPTI_AGENT_READY;
+    return status;
 }
 #endif
+
+/* CUPTI 12 stamps activity with the wall clock, which can be set during a
+ * capture. Its activity is then no longer on CLOCK_MONOTONIC. */
+static void check_activity_clock_offset(void)
+{
+#if CUPTI_API_VERSION < 130000
+    int64_t offset_ns = 0;
+    uint64_t error_ns = 0U;
+    int64_t moved_ns;
+
+    if (sample_activity_clock(&offset_ns, &error_ns) != XPROBE_CUPTI_AGENT_READY) {
+        return;
+    }
+    moved_ns = offset_ns + activity_timestamp_offset_ns;
+    if (moved_ns < 0) {
+        moved_ns = -moved_ns;
+    }
+    if ((uint64_t)moved_ns >
+        XPROBE_CUPTI_CLOCK_STEP_NS + error_ns + activity_timestamp_error_ns) {
+        atomic_store_explicit(&activity_clock, XPROBE_CLOCK_UNALIGNED,
+                              memory_order_relaxed);
+    }
+#endif
+}
 
 static uint64_t normalize_activity_timestamp(uint64_t timestamp_ns)
 {

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use xprobe_collector::cupti;
 use xprobe_core::gpu_aggregate;
-use xprobe_protocol::{AggregateActivity, AggregateInventoryResult, ErrorCode};
+use xprobe_protocol::{AggregateActivity, AggregateInventoryResult, ClockDomain, ErrorCode};
 
 use super::{LiveCollection, LiveMeasureRequest, SNAPSHOT_QUIET_PERIOD};
 use crate::failure::CommandFailure;
@@ -128,6 +128,7 @@ pub(crate) fn append_cuda_capture(
             false,
         ));
     }
+    relabel_unaligned_activity(collection, &capture);
     // Raw and host-clock activity in one capture cannot be compared.
     for event in &capture.events {
         if xprobe_protocol::activity_boundary(&event.event_type).is_none() {
@@ -170,6 +171,30 @@ pub(crate) fn append_cuda_capture(
     }
     collection.cuda_record_offset = next_offset;
     Ok(())
+}
+
+/// The Agent labels activity unaligned from the snapshot that shows its clock
+/// moved. Earlier activity of the same capture came from that clock too, so
+/// it gets the same label. A ring's events are already handed to the trigger
+/// engine and cannot be relabeled.
+fn relabel_unaligned_activity(collection: &mut LiveCollection, capture: &cupti::CuptiCapture) {
+    if capture.ring
+        || collection.cuda_activity_clock != Some(ClockDomain::CuptiNormalizedToHostMonotonic)
+        || !capture.events.iter().any(|event| {
+            event.clock_domain == ClockDomain::Cupti
+                && xprobe_protocol::activity_boundary(&event.event_type).is_some()
+        })
+    {
+        return;
+    }
+    if let Some(accumulated) = collection.latest_cuda.as_mut() {
+        for event in &mut accumulated.events {
+            if event.clock_domain == ClockDomain::CuptiNormalizedToHostMonotonic {
+                event.clock_domain = ClockDomain::Cupti;
+            }
+        }
+    }
+    collection.cuda_activity_clock = Some(ClockDomain::Cupti);
 }
 
 pub(crate) fn aggregate_inventory_result(

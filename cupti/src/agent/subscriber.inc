@@ -252,6 +252,9 @@ static int shutdown_agent(void)
     CUptiResult result;
     int status = disable_activities(0);
 
+#if CUPTI_API_VERSION >= 130000
+    restore_activity_clock();
+#endif
     atomic_store_explicit(&graph_launch_tracking, 0, memory_order_relaxed);
     if (pthread_mutex_lock(&subscriber_mutex) != 0) {
         remember_output_error();

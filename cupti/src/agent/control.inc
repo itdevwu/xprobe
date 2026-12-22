@@ -38,19 +38,12 @@ static int valid_aggregate_filters(
                   XPROBE_CUPTI_NAME_LENGTH) == 0;
 }
 
-/* Leave the active state and wait until no callback can still be writing
- * capture storage: a session that exited without STOP left the capture
- * active, and ARM frees that storage next. */
-static int quiesce_capture_writers(void)
+/* Wait up to 1 s until no callback is writing capture storage. */
+static int wait_for_capture_writers(void)
 {
     uint64_t now_ns = 0U;
     uint64_t deadline_ns;
 
-    if (atomic_load_explicit(&capture_state, memory_order_seq_cst) ==
-        XPROBE_CUPTI_CAPTURE_ACTIVE) {
-        atomic_store_explicit(&capture_state, XPROBE_CUPTI_CAPTURE_STOPPED,
-                              memory_order_seq_cst);
-    }
     if (monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY) {
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
     }
@@ -58,14 +51,40 @@ static int quiesce_capture_writers(void)
     while (atomic_load_explicit(&capture_writers, memory_order_seq_cst) != 0) {
         if (monotonic_timestamp_ns(&now_ns) != XPROBE_CUPTI_AGENT_READY ||
             now_ns > deadline_ns) {
-            fprintf(stderr, "xprobe CUPTI: a callback kept writing the previous "
-                            "capture for 1 s; ARM refused\n");
-            remember_output_error();
             return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
         }
         sched_yield();
     }
     return XPROBE_CUPTI_AGENT_READY;
+}
+
+/* Leave the active state and wait until no callback can still be writing
+ * capture storage. ARM frees that storage next, and STOP reads it: a record
+ * claimed but not yet written would end the capture early. */
+static int quiesce_capture_writers(void)
+{
+    if (atomic_load_explicit(&capture_state, memory_order_seq_cst) ==
+        XPROBE_CUPTI_CAPTURE_ACTIVE) {
+        atomic_store_explicit(&capture_state, XPROBE_CUPTI_CAPTURE_STOPPED,
+                              memory_order_seq_cst);
+        atomic_store_explicit(&stop_reason, XPROBE_CUPTI_STOP_REQUESTED,
+                              memory_order_relaxed);
+    }
+    if (wait_for_capture_writers() != XPROBE_CUPTI_AGENT_READY) {
+        fprintf(stderr, "xprobe CUPTI: a callback kept writing the capture for "
+                        "1 s after it stopped\n");
+        remember_output_error();
+        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
+    }
+    return XPROBE_CUPTI_AGENT_READY;
+}
+
+/* End a capture whose callbacks are off. Callbacks already running finish
+ * while it is still active, so a buffer being read is read to its end. */
+static int finish_capture(void)
+{
+    (void)wait_for_capture_writers();
+    return quiesce_capture_writers();
 }
 
 static int arm_capture(const struct xprobe_cupti_control_request *request)
@@ -153,6 +172,9 @@ static int stop_capture(void)
         if (status == XPROBE_CUPTI_AGENT_READY) {
             status = flush_activity_buffers(1, 1);
         }
+        if (status == XPROBE_CUPTI_AGENT_READY) {
+            check_activity_clock_offset();
+        }
     }
     {
         uint64_t invalid = atomic_exchange_explicit(&invalid_activity_buffers, 0U,
@@ -180,13 +202,9 @@ static int stop_capture(void)
             status = shutdown_status;
         }
     }
-    if (status == XPROBE_CUPTI_AGENT_READY &&
-        atomic_load_explicit(&capture_state, memory_order_acquire) ==
-            XPROBE_CUPTI_CAPTURE_ACTIVE) {
-        atomic_store_explicit(&capture_state, XPROBE_CUPTI_CAPTURE_STOPPED,
-                              memory_order_release);
-        atomic_store_explicit(&stop_reason, XPROBE_CUPTI_STOP_REQUESTED,
-                              memory_order_relaxed);
+    if (finish_capture() != XPROBE_CUPTI_AGENT_READY &&
+        status == XPROBE_CUPTI_AGENT_READY) {
+        status = XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
     }
     return status;
 }

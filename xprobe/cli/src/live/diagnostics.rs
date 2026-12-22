@@ -3,16 +3,13 @@
 use std::collections::BTreeMap;
 
 use xprobe_collector::cupti;
-use xprobe_protocol::{ErrorCode, Event, Warning};
+use xprobe_protocol::{ClockDomain, ErrorCode, Event, Warning};
 
 use super::LiveCollection;
 use crate::failure::CommandFailure;
 
-/// CUPTI before 13.0.1 turns kernel tracing off at STOP only while no CUDA
-/// Graph launch is inside the driver; this capture could not, so the target
-/// keeps tracing kernels until the next capture turns it off.
-/// What the last CUPTI capture reports about itself: kernel tracing left on,
-/// and NVTX ranges it could not name.
+/// What the last CUPTI capture reports about itself, such as kernel tracing
+/// left on and NVTX ranges it could not name.
 pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
     let capture = collection.latest_cuda.as_ref();
     collection
@@ -20,6 +17,7 @@ pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
         .clone()
         .into_iter()
         .chain(kernel_activity_warning(collection))
+        .chain(activity_clock_warning(collection))
         .chain(
             capture
                 .filter(|capture| capture.nvtx_routing == cupti::NvtxRouting::AttachedAfterStart)
@@ -57,6 +55,14 @@ pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
         .collect()
 }
 
+fn activity_clock_warning(collection: &LiveCollection) -> Option<Warning> {
+    (collection.cuda_activity_clock == Some(ClockDomain::Cupti)).then(|| Warning {
+        code: "CUPTI_CLOCK_UNALIGNED".to_owned(),
+        message: "GPU timestamps are on CUPTI's own clock, not CLOCK_MONOTONIC, and cannot be compared with host, CUDA API, or NVTX events. CUPTI on CUDA 12 uses the wall clock: if that was set during the capture, GPU intervals that span the change are off by the same amount".to_owned(),
+        details: BTreeMap::new(),
+    })
+}
+
 /// Copies whose CUPTI memory kind this xprobe does not know still decode,
 /// with `unknown` source or destination memory.
 fn unrecognized_memory_kind_warning(capture: &cupti::CuptiCapture) -> Option<Warning> {
@@ -89,6 +95,9 @@ fn count_warning(code: &str, key: &str, count: u64, message: &str) -> Option<War
     })
 }
 
+/// CUPTI before 13.0.1 turns kernel tracing off at STOP only while no CUDA
+/// Graph launch is inside the driver; this capture could not, so the target
+/// keeps tracing kernels until the next capture turns it off.
 fn kernel_activity_warning(collection: &LiveCollection) -> Option<Warning> {
     collection
         .latest_cuda

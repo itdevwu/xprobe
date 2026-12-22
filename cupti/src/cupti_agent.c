@@ -98,6 +98,10 @@ extern CUptiResult CUPTIAPI cuptiNvtxInitialize2(void *get_export_table);
 /* Launch API entries a snapshot's clock check compares kernels with. */
 #define XPROBE_CUPTI_LAUNCH_SAMPLES 64U
 #define XPROBE_CUPTI_CORRELATION_CLOCK_MARGIN_NS 1000000U
+/* Reads of CUPTI's clock per calibration, and how far its offset may move
+ * during a capture before the activity counts as unaligned. */
+#define XPROBE_CUPTI_CLOCK_SAMPLES 32U
+#define XPROBE_CUPTI_CLOCK_STEP_NS 100000U
 /* Kernels whose launch API is checked against the kernel's start. */
 #define XPROBE_CUPTI_CORRELATION_CHECKS 4U
 
@@ -217,8 +221,8 @@ static _Atomic int stop_reason = XPROBE_CUPTI_STOP_NONE;
 /* Set when STOP starts, so API and NVTX calls made while the activity
  * buffers flush stay out of the capture; cleared on ARM. */
 static _Atomic int callbacks_stopped;
-/* Callbacks that may be writing capture storage. ARM waits for none after
- * leaving the active state, before it frees and reallocates that storage. */
+/* Callbacks that may be writing capture storage. STOP and ARM wait for none
+ * after leaving the active state, before they read or free that storage. */
 static _Atomic int capture_writers;
 /* CUPTI before 13.0.1 can deadlock disabling kernel activity while another
  * thread is inside cuGraphLaunch (NVIDIA bug 5350647). Graph launches pass a
@@ -236,6 +240,12 @@ static _Atomic unsigned int last_cupti_result;
 static _Atomic int output_written;
 static uint32_t runtime_cupti_version;
 static int64_t activity_timestamp_offset_ns;
+#if CUPTI_API_VERSION < 130000
+static uint64_t activity_timestamp_error_ns;
+#else
+/* The clock to give back to CUPTI after the capture; NULL for none. */
+static CUpti_TimestampCallbackFunc previous_activity_clock;
+#endif
 /* Activity this capture left out because CUPTI's clock placed it before
  * ARM or after STOP. */
 static _Atomic uint64_t records_before_arm;
@@ -365,6 +375,7 @@ static int disable_kernel_activity_between_graph_launches(void);
 static void read_device_table(void);
 static int activate_capture(void);
 static int quiesce_capture_writers(void);
+static int finish_capture(void);
 static int route_nvtx_table(void *get_export_table, int version, uintptr_t startup_base,
                             int *published);
 static void prepare_nvtx_for_arm(const struct xprobe_cupti_control_request *request,
@@ -389,9 +400,6 @@ static int flush_forced_with_graph_tracing_off(CUptiResult *result, int mark_for
 
 static int activate_capture(void)
 {
-#if CUPTI_API_VERSION >= 130000
-    CUpti_TimestampCallbackFunc timestamp_callback = activity_timestamp;
-#endif
     CUptiResult result;
     int needs_kernel =
         capture_needs_record_kind(XPROBE_CUPTI_GPU_KERNEL_START,
@@ -477,7 +485,7 @@ static int activate_capture(void)
             return calibration_status;
         }
 #else
-        result = cuptiActivityRegisterTimestampCallback(timestamp_callback);
+        result = use_monotonic_activity_clock();
         if (result != CUPTI_SUCCESS) {
             report_cupti_error("cuptiActivityRegisterTimestampCallback", result);
             shutdown_agent();
@@ -970,12 +978,13 @@ int xprobe_cupti_agent_flush(void)
         status = xprobe_cupti_agent_status();
         goto unlock;
     }
-    if (atomic_load_explicit(&capture_state, memory_order_relaxed) ==
-        XPROBE_CUPTI_CAPTURE_ACTIVE) {
-        atomic_store_explicit(&capture_state, XPROBE_CUPTI_CAPTURE_STOPPED,
-                              memory_order_relaxed);
-        atomic_store_explicit(&stop_reason, XPROBE_CUPTI_STOP_REQUESTED,
-                              memory_order_relaxed);
+    if (capture_uses_activity() != 0) {
+        check_activity_clock_offset();
+    }
+    atomic_store_explicit(&callbacks_stopped, 1, memory_order_relaxed);
+    status = finish_capture();
+    if (status != XPROBE_CUPTI_AGENT_READY) {
+        goto unlock;
     }
     status = write_output();
     if (status == XPROBE_CUPTI_AGENT_READY) {

@@ -573,6 +573,9 @@ static int deliver_completed_buffers(void)
                               memory_order_relaxed);
         return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
     }
+    if (capture_uses_activity() != 0) {
+        check_activity_clock_offset();
+    }
     return xprobe_cupti_agent_status();
 }
 

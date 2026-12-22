@@ -103,7 +103,8 @@ pub(crate) fn completed_live_capture(
         }
         // The Agent resets its loss counters at ARM, so a drop it counted
         // before the ARM reply belongs to this capture too.
-        let dropped_records = cuda.dropped_records;
+        let dropped_records =
+            cuda.dropped_records + unreturned_records(cuda, collection.cuda_record_offset);
         let unknown_records = cuda.unknown_records;
         let observed_records = cuda
             .observed_records
@@ -152,6 +153,16 @@ pub(crate) fn completed_live_capture(
     completed::merge(captures, session_id).map_err(|error| {
         CommandFailure::new(ErrorCode::TraceExportFailed, error.to_string(), false)
     })
+}
+
+/// Records a stopped capture counted but never returned: a callback that was
+/// still writing one also held back every record after it.
+pub(super) fn unreturned_records(cuda: &cupti::CuptiCapture, returned: u64) -> u64 {
+    if cuda.state == cupti::CuptiCaptureState::Stopped && !cuda.ring {
+        cuda.observed_records.saturating_sub(returned)
+    } else {
+        0
+    }
 }
 
 /// CUDA 12 delivers graph records only at STOP; the Agent fails a graph

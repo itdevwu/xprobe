@@ -102,6 +102,18 @@ fn incremental_snapshots_carry_the_latest_nvtx_counters() {
     );
 }
 
+#[test]
+fn records_a_stopped_capture_never_returned_count_as_dropped() {
+    let mut capture = capture_snapshot(0, false, false);
+    capture.observed_records = 10;
+    assert_eq!(super::result::unreturned_records(&capture, 7), 0);
+    capture.state = cupti::CuptiCaptureState::Stopped;
+    assert_eq!(super::result::unreturned_records(&capture, 7), 3);
+    assert_eq!(super::result::unreturned_records(&capture, 10), 0);
+    capture.ring = true;
+    assert_eq!(super::result::unreturned_records(&capture, 7), 0);
+}
+
 /// Graph validation predicts the filter count ARM lowers to.
 #[test]
 fn validation_filter_slots_match_the_armed_filters() {
