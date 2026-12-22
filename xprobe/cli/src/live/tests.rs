@@ -103,6 +103,32 @@ fn incremental_snapshots_carry_the_latest_nvtx_counters() {
 }
 
 #[test]
+fn host_event_limit_leaves_room_for_unpaired_events() {
+    let limit = |samples, max_events, endpoints| {
+        super::host::host_endpoint_event_limit(
+            &xprobe_correlator::MeasureOptions {
+                session_id: String::new(),
+                name: None,
+                start_selector: String::new(),
+                end_selector: String::new(),
+                match_policy: xprobe_protocol::MatchPolicy::Exact,
+                samples,
+                duration: None,
+                max_events,
+                dropped_events: 0,
+            },
+            endpoints,
+        )
+    };
+    assert_eq!(limit(Some(100), 100_000, 2), 1224);
+    // Two endpoints together stay within --max-events.
+    assert_eq!(limit(Some(100), 1000, 2), 500);
+    // Never fewer than the samples asked for.
+    assert_eq!(limit(Some(100), 100, 2), 100);
+    assert_eq!(limit(None, 1000, 2), 1000);
+}
+
+#[test]
 fn records_a_stopped_capture_never_returned_count_as_dropped() {
     let mut capture = capture_snapshot(0, false, false);
     capture.observed_records = 10;

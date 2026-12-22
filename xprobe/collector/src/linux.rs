@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::SyncSender,
+        mpsc::{Sender, SyncSender},
     },
     time::{Duration, Instant},
 };
@@ -40,6 +40,8 @@ pub struct LinuxCaptureRequest {
     pub timeout: Duration,
     pub cancelled: Arc<AtomicBool>,
     pub ready: Option<SyncSender<()>>,
+    /// Receives events as they arrive; the final result still holds them all.
+    pub publish: Option<Sender<Vec<Event>>>,
 }
 
 #[derive(Debug)]
@@ -192,17 +194,19 @@ pub fn capture(request: &LinuxCaptureRequest) -> Result<HostCaptureResult, Linux
         .ok_or_else(|| LinuxCaptureError::InvalidRequest("timeout exceeds Instant range".into()))?;
     let object = load_object(request.event_limit)?;
     configure_object(&object, request)?;
-    let (raw_events, dropped) = collect_raw_events(&object, request, deadline)?;
     let session_id = format!(
         "xp_linux_{}_{}_{}",
         request.target.pid,
         std::process::id(),
         SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    let events = raw_events
-        .iter()
-        .map(|event| normalize_event(event, request, &session_id))
-        .collect::<Result<Vec<_>, _>>()?;
+    let normalize = |raw: &[RawEvent]| {
+        raw.iter()
+            .map(|event| normalize_event(event, request, &session_id))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let (raw_events, dropped) = collect_raw_events(&object, request, deadline, &normalize)?;
+    let events = normalize(&raw_events)?;
 
     Ok(HostCaptureResult {
         schema_version: SchemaVersion::current(),
@@ -286,12 +290,15 @@ fn configure_object(
         .map_err(|source| libbpf_error("configure Linux BPF map", source))
 }
 
+type Normalize<'a> = dyn Fn(&[RawEvent]) -> Result<Vec<Event>, LinuxCaptureError> + 'a;
+
 fn collect_raw_events(
     object: &Object,
     request: &LinuxCaptureRequest,
     deadline: Instant,
+    normalize: &Normalize<'_>,
 ) -> Result<(Vec<RawEvent>, u64), LinuxCaptureError> {
-    let raw_events = Rc::new(RefCell::new(Vec::with_capacity(request.event_limit)));
+    let raw_events = Rc::new(RefCell::new(Vec::new()));
     let callback_events = Rc::clone(&raw_events);
     let callback_error = Rc::new(RefCell::new(None));
     let callback_error_slot = Rc::clone(&callback_error);
@@ -329,6 +336,7 @@ fn collect_raw_events(
         })?;
     }
 
+    let mut published = 0;
     while raw_events.borrow().len() < request.event_limit
         && !request.cancelled.load(Ordering::Acquire)
     {
@@ -342,6 +350,14 @@ fn collect_raw_events(
                 return Err(error);
             }
             return Err(libbpf_error("poll Linux ring buffer", source));
+        }
+        let raw = raw_events.borrow();
+        if let Some(publish) = &request.publish
+            && raw.len() > published
+        {
+            // Without a receiver, only the final result is wanted.
+            let _ = publish.send(normalize(&raw[published..])?);
+            published = raw.len();
         }
     }
 
@@ -663,6 +679,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             cancelled: Arc::new(AtomicBool::new(false)),
             ready: None,
+            publish: None,
         }
     }
 

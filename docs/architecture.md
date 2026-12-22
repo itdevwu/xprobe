@@ -64,7 +64,7 @@ CPU sampling, syscall aggregation, and measurement graphs each have their own va
 ## Collection paths
 
 ### Host eBPF (`bpf/`, `xprobe/collector`)
-- **Uprobes**: one PID-scoped `uprobe`/`uretprobe` per unique endpoint.
+- **Uprobes**: one PID-scoped `uprobe`/`uretprobe` per unique endpoint. With `--samples`, host collectors hand over events as they arrive and stop once enough pairs match, so calls already running at attach do not use up the count.
 - **Syscalls**: shared raw `sys_enter`/`sys_exit` links filtering PID and up to two syscall numbers before reading the six scalar ABI registers (entry) and return value (exit), through the build architecture's `pt_regs` layout (x86_64 or arm64). Names and numbers come from one per-architecture table in `xprobe/core/src/syscalls.rs`. Pointer arguments are never dereferenced.
 - **Tracepoints & CPython GC USDT**: record identity and timestamps only; both endpoint links attach before arming so setup events cannot leak in.
 - **Syscall aggregate**: PID-filtered raw entry/exit programs aggregating into a fixed in-flight map and a per-CPU hash map (a full map counts the calls it could not hold), merged in userspace with selector hints.

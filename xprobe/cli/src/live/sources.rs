@@ -19,6 +19,7 @@ pub(crate) fn refresh_live_sources(
     if collection.host_captures.is_none() && collection.collectors.finished() {
         collection.host_captures = Some(collection.collectors.join()?);
     }
+    collection.collectors.read_published();
     let Some(path) = collection.socket.as_deref() else {
         return Ok(());
     };

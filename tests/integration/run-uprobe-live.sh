@@ -38,4 +38,24 @@ printf ',"return":'
   --json \
   --non-interactive \
   --no-color
+kill "${target_pid}"
+wait "${target_pid}" 2>/dev/null || true
+"${target}" threads &
+target_pid=$!
+sleep 0.3
+# Calls in progress at attach return without an entry; the capture must still
+# collect as many pairs as asked for.
+printf ',"samples":'
+/workspace/target/debug/xprobe measure \
+  --pid "${target_pid}" \
+  --from "uprobe:${target}:xprobe_test_slow_marker:entry" \
+  --to "uprobe:${target}:xprobe_test_slow_marker:return" \
+  --match stack-nested \
+  --samples 12 \
+  --timeout-ms 8000 \
+  --json \
+  --non-interactive \
+  --no-color
+printf ',"doctor":'
+/workspace/target/debug/xprobe doctor --json
 printf '}\n'

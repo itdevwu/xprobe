@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::SyncSender,
+        mpsc::{Sender, SyncSender},
     },
     time::{Duration, Instant},
 };
@@ -41,6 +41,8 @@ pub struct UprobeRequest {
     pub timeout: Duration,
     pub cancelled: Arc<AtomicBool>,
     pub ready: Option<SyncSender<()>>,
+    /// Receives events as they arrive; the final result still holds them all.
+    pub publish: Option<Sender<Vec<Event>>>,
 }
 
 #[derive(Debug)]
@@ -188,17 +190,19 @@ pub fn capture(request: &UprobeRequest) -> Result<HostCaptureResult, UprobeError
         .to_owned();
     let object = load_object()?;
     configure_object(&object, request)?;
-    let (raw_events, dropped) = collect_raw_events(&object, request, pid, deadline)?;
     let session_id = format!(
         "xp_uprobe_{}_{}_{}",
         request.target.pid,
         std::process::id(),
         SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    let events = raw_events
-        .iter()
-        .map(|event| normalize_event(event, request, &session_id, &binary_path))
-        .collect::<Vec<_>>();
+    let normalize = |raw: &[RawEvent]| {
+        raw.iter()
+            .map(|event| normalize_event(event, request, &session_id, &binary_path))
+            .collect::<Vec<_>>()
+    };
+    let (raw_events, dropped) = collect_raw_events(&object, request, pid, deadline, &normalize)?;
+    let events = normalize(&raw_events);
 
     Ok(HostCaptureResult {
         schema_version: SchemaVersion::current(),
@@ -267,11 +271,12 @@ fn collect_raw_events(
     request: &UprobeRequest,
     pid: i32,
     deadline: Instant,
+    normalize: &dyn Fn(&[RawEvent]) -> Vec<Event>,
 ) -> Result<(Vec<RawEvent>, u64), UprobeError> {
     let offset = usize::try_from(request.offset).map_err(|_| {
         UprobeError::InvalidRequest("probe offset exceeds the platform address size".to_owned())
     })?;
-    let raw_events = Rc::new(RefCell::new(Vec::with_capacity(request.samples)));
+    let raw_events = Rc::new(RefCell::new(Vec::new()));
     let callback_events = Rc::clone(&raw_events);
     let callback_error = Rc::new(RefCell::new(None));
     let callback_error_slot = Rc::clone(&callback_error);
@@ -333,6 +338,7 @@ fn collect_raw_events(
         })?;
     }
 
+    let mut published = 0;
     while raw_events.borrow().len() < request.samples && !request.cancelled.load(Ordering::Acquire)
     {
         let now = Instant::now();
@@ -345,6 +351,14 @@ fn collect_raw_events(
                 return Err(error);
             }
             return Err(libbpf_error("poll ring buffer", source));
+        }
+        let raw = raw_events.borrow();
+        if let Some(publish) = &request.publish
+            && raw.len() > published
+        {
+            // Without a receiver, only the final result is wanted.
+            let _ = publish.send(normalize(&raw[published..]));
+            published = raw.len();
         }
     }
 
@@ -515,6 +529,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             cancelled: Arc::new(AtomicBool::new(false)),
             ready: None,
+            publish: None,
         };
         let raw = RawEvent {
             timestamp_ns: 1000,
@@ -549,6 +564,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             cancelled: Arc::new(AtomicBool::new(false)),
             ready: None,
+            publish: None,
         };
         assert!(matches!(
             validate_request(&request),
@@ -573,6 +589,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             cancelled: Arc::new(AtomicBool::new(false)),
             ready: None,
+            publish: None,
         };
         let raw = RawEvent {
             timestamp_ns: 1000,

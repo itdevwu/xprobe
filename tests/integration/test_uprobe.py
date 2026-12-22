@@ -53,6 +53,14 @@ def main() -> None:
     )
     assert entry["target"] == returned["target"]
 
+    sampled = captures["samples"]
+    assert sampled["status"] == "completed", sampled
+    assert sampled["measurement"]["samples"]["matched"] == 12, sampled["measurement"]
+    assert sampled["measurement"]["samples"]["dropped"] == 0
+    assert 90e6 < sampled["measurement"]["latency_ns"]["p50"] < 200e6
+    doctor = captures["doctor"]
+    assert doctor["checks"]["ebpf_permissions"]["status"] == "available", doctor["checks"]
+
     print(
         f"captured {entry['captured']} uprobe and {returned['captured']} "
         f"uretprobe events from PID {entry['target']['pid']}"

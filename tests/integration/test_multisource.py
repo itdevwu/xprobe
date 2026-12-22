@@ -63,7 +63,8 @@ def main() -> None:
         )
         assert live_result["status"] == "completed"
         assert live_result["measurement"]["samples"]["matched"] == 3
-        assert live_result["collection"]["host_events"] == 3
+        # The host collector runs until enough pairs matched.
+        assert live_result["collection"]["host_events"] >= 3
         spec_result = json.loads(
             (pathlib.Path(output_dir) / "spec-measure.json").read_text()
         )

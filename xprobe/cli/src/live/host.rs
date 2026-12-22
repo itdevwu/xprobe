@@ -14,11 +14,15 @@ use xprobe_collector::{
 use xprobe_core::inspect;
 use xprobe_correlator::MeasureOptions;
 use xprobe_protocol::{
-    ErrorCode, ProcessReport, ResolvedLinuxSelector, ResolvedProbe, ValidatedEndpoint,
+    ErrorCode, HostCaptureResult, ProcessReport, ResolvedLinuxSelector, ResolvedProbe,
+    SchemaVersion, TargetIdentity, ValidatedEndpoint,
 };
 
-use super::{HostCollectors, LiveMeasureRequest};
+use super::{HostCaptureHandle, HostCollectors, LiveMeasureRequest};
 use crate::failure::CommandFailure;
+
+/// Room for host events without a partner, on top of twice `--samples`.
+const UNPAIRED_EVENT_ROOM: usize = 1024;
 
 pub(crate) fn start_host_collectors(
     report: &ProcessReport,
@@ -51,10 +55,8 @@ pub(crate) fn start_host_collectors(
         .options
         .duration
         .map_or(request.timeout, |duration| duration.min(request.timeout));
-    let host_samples = request
-        .options
-        .samples
-        .unwrap_or(request.options.max_events);
+    let endpoint_limit = host_endpoint_event_limit(&request.options, endpoints.len());
+    let mut published = Vec::new();
     let mut receivers = Vec::with_capacity(probes.len() + usize::from(!linux_probes.is_empty()));
     let mut handles = probes
         .into_iter()
@@ -62,12 +64,14 @@ pub(crate) fn start_host_collectors(
         .map(|(index, probe)| {
             let (ready, receiver) = mpsc::sync_channel(1);
             receivers.push(receiver);
+            let (publish, events) = mpsc::channel();
+            published.push(events);
             let offset = if probe.symbol.is_some() {
                 0
             } else {
                 probe.file_offset
             };
-            let capture_request = UprobeRequest {
+            spawn_uprobe_collector(UprobeRequest {
                 target: report.target.clone(),
                 binary: PathBuf::from(&probe.binary_path),
                 symbol: probe.symbol,
@@ -75,23 +79,22 @@ pub(crate) fn start_host_collectors(
                 offset,
                 probe_kind: probe.probe_kind,
                 probe_id: u32::try_from(index + 1).expect("bounded endpoints fit u32"),
-                samples: host_samples,
+                samples: endpoint_limit,
                 timeout: host_timeout,
                 cancelled: Arc::clone(&cancelled),
                 ready: Some(ready),
-            };
-            thread::spawn(move || {
-                uprobe::capture(&capture_request).map_err(|error| {
-                    CommandFailure::new(error.code(), error.to_string(), error.recoverable())
-                })
+                publish: Some(publish),
             })
         })
         .collect::<Vec<_>>();
     if !linux_probes.is_empty() {
         let (ready, receiver) = mpsc::sync_channel(1);
         receivers.push(receiver);
-        let endpoint_count = linux_probes.len();
-        let event_limit = linux_capture_event_limit(&request.options, endpoint_count);
+        let (publish, events) = mpsc::channel();
+        published.push(events);
+        let event_limit = endpoint_limit
+            .saturating_mul(linux_probes.len())
+            .min(request.options.max_events);
         let capture_request = LinuxCaptureRequest {
             target: report.target.clone(),
             probes: linux_probes,
@@ -100,6 +103,7 @@ pub(crate) fn start_host_collectors(
             timeout: host_timeout,
             cancelled: Arc::clone(&cancelled),
             ready: Some(ready),
+            publish: Some(publish),
         };
         handles.push(thread::spawn(move || {
             linux::capture(&capture_request).map_err(|error| {
@@ -107,7 +111,12 @@ pub(crate) fn start_host_collectors(
             })
         }));
     }
-    let mut collectors = HostCollectors { cancelled, handles };
+    let mut collectors = HostCollectors {
+        cancelled,
+        handles,
+        so_far: vec![empty_host_capture(&report.target); published.len()],
+        published,
+    };
     wait_for_host_collectors(&mut collectors, receivers, request.timeout)?;
     if let Err(error) = inspect::verify_target(&report.target) {
         collectors.cancel();
@@ -121,15 +130,43 @@ pub(crate) fn start_host_collectors(
     Ok(collectors)
 }
 
-pub(crate) fn linux_capture_event_limit(options: &MeasureOptions, endpoint_count: usize) -> usize {
-    options
-        .samples
-        .and_then(|samples| {
-            samples
-                .checked_mul(endpoint_count)
-                .and_then(|events| events.checked_add(endpoint_count))
+fn spawn_uprobe_collector(request: UprobeRequest) -> HostCaptureHandle {
+    thread::spawn(move || {
+        uprobe::capture(&request).map_err(|error| {
+            CommandFailure::new(error.code(), error.to_string(), error.recoverable())
         })
-        .unwrap_or(options.max_events)
+    })
+}
+
+fn empty_host_capture(target: &TargetIdentity) -> HostCaptureResult {
+    HostCaptureResult {
+        schema_version: SchemaVersion::current(),
+        ok: true,
+        session_id: String::new(),
+        target: target.clone(),
+        probe_id: 0,
+        captured: 0,
+        dropped: 0,
+        timed_out: false,
+        record_limit_reached: false,
+        events: Vec::new(),
+    }
+}
+
+/// Events to collect per host endpoint. With `--samples` the live loop stops
+/// the collectors once enough pairs match. This cap only has to leave room
+/// for events without a partner: calls in progress at attach, and probes that
+/// attach one after another.
+pub(crate) fn host_endpoint_event_limit(options: &MeasureOptions, endpoint_count: usize) -> usize {
+    let Some(samples) = options.samples else {
+        return options.max_events;
+    };
+    let share = options.max_events / endpoint_count.max(1);
+    samples
+        .saturating_mul(2)
+        .saturating_add(UNPAIRED_EVENT_ROOM)
+        .min(share)
+        .max(samples)
         .min(options.max_events)
 }
 

@@ -3,6 +3,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -134,9 +135,22 @@ pub(crate) const SNAPSHOT_QUIET_PERIOD: Duration = Duration::from_millis(100);
 pub(crate) struct HostCollectors {
     pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) handles: Vec<HostCaptureHandle>,
+    /// Events of each collector as they arrive, read into `so_far`.
+    pub(crate) published: Vec<mpsc::Receiver<Vec<Event>>>,
+    /// What each running collector captured so far.
+    pub(crate) so_far: Vec<HostCaptureResult>,
 }
 
 impl HostCollectors {
+    pub(crate) fn read_published(&mut self) {
+        for (published, capture) in self.published.iter().zip(&mut self.so_far) {
+            for events in published.try_iter() {
+                capture.captured += events.len() as u64;
+                capture.events.extend(events);
+            }
+        }
+    }
+
     pub(crate) fn finished(&self) -> bool {
         self.handles.iter().all(JoinHandle::is_finished)
     }
@@ -218,10 +232,6 @@ pub(crate) fn collect_live_measurement(
     collect_live(plan, request, &SingleEdge(&request.options))
 }
 
-/// Run one bounded exact capture of `plan` and correlate it with `evaluator`.
-///
-/// Attachment, polling, timeout, CUPTI shutdown, cleanup failures, and
-/// artifact preservation are shared by every exact live measurement.
 /// Refresh and evaluate until the samples, duration, or timeout end the
 /// capture. `Err(status)`: the timeout (`TimedOut`) or duration (`Completed`)
 /// ended it, and the evaluation after CUPTI stops reports what matched.
@@ -241,7 +251,10 @@ fn run_live_loop<E: LiveEvaluator>(
         if !duration_only {
             refresh_live_sources(collection, request)?;
             if let Some(result) = evaluate_live_result(collection, evaluator, now)? {
-                return Ok(Ok(result));
+                if collection.host_captures.is_some() {
+                    return Ok(Ok(result));
+                }
+                return finish_host_collectors(collection, evaluator, result).map(Ok);
             }
         } else if collection.host_captures.is_none() && collection.collectors.finished() {
             collection.host_captures = Some(collection.collectors.join()?);
@@ -264,6 +277,29 @@ fn run_live_loop<E: LiveEvaluator>(
     }
 }
 
+/// Stop collectors that were still running when enough pairs matched, and
+/// evaluate everything they captured.
+fn finish_host_collectors<E: LiveEvaluator>(
+    collection: &mut LiveCollection,
+    evaluator: &E,
+    (outcome, status): (E::Outcome, SessionStatus),
+) -> Result<(E::Outcome, SessionStatus), CommandFailure> {
+    collection.collectors.cancel();
+    let captures = collection.collectors.join()?;
+    let captures = collection.host_captures.insert(captures).clone();
+    if collection.cupti_armed {
+        // Evaluated again once CUPTI stops.
+        return Ok((outcome, status));
+    }
+    let mut outcome = evaluator.evaluate(&captures, collection, true)?;
+    outcome.set_status(status);
+    Ok((outcome, status))
+}
+
+/// Run one bounded exact capture of `plan` and correlate it with `evaluator`.
+///
+/// Attachment, polling, timeout, CUPTI shutdown, cleanup failures, and
+/// artifact preservation are shared by every exact live measurement.
 pub(crate) fn collect_live<E: LiveEvaluator>(
     plan: LivePlan,
     request: &LiveMeasureRequest,
@@ -604,7 +640,6 @@ pub(crate) fn start_live_collection(
     })
 }
 
-/// `CLOCK_MONOTONIC` now, the clock capture windows are recorded in.
 /// `CLOCK_REALTIME` against `CLOCK_MONOTONIC` now.
 pub(crate) fn clock_anchor() -> Result<xprobe_protocol::ClockAnchor, CommandFailure> {
     xprobe_core::clock::clock_anchor().map_err(|error| {
@@ -616,6 +651,7 @@ pub(crate) fn clock_anchor() -> Result<xprobe_protocol::ClockAnchor, CommandFail
     })
 }
 
+/// `CLOCK_MONOTONIC` now, the clock capture windows are recorded in.
 pub(crate) fn monotonic_now() -> Result<u64, CommandFailure> {
     xprobe_core::clock::monotonic_ns().map_err(|error| {
         CommandFailure::new(
@@ -704,9 +740,12 @@ pub(crate) fn evaluate_live_result<E: LiveEvaluator>(
     evaluator: &E,
     now: Instant,
 ) -> Result<Option<(E::Outcome, SessionStatus)>, CommandFailure> {
-    let Some(host) = collection.host_captures.as_ref() else {
-        return Ok(None);
-    };
+    // Running collectors have a partial capture, enough to see that the
+    // sample count is reached.
+    let host = collection
+        .host_captures
+        .as_ref()
+        .unwrap_or(&collection.collectors.so_far);
     if collection.socket.is_some() && collection.latest_cuda.is_none() {
         return Ok(None);
     }

@@ -105,7 +105,7 @@ cat >"${graph}" <<GRAPH
           {"name":"launch_to_kernel","from":"launch_exit","to":"kernel_start","match_policy":"exact","samples":3},
           {"name":"kernel_duration","from":"kernel_start","to":"kernel_end","match_policy":"exact","samples":3},
           {"name":"kernel_to_auxiliary","from":"kernel_end","to":"auxiliary_start","match_policy":"stream_order","samples":3}],
- "duration_ms":null,"timeout_ms":10000,"max_events":100000}
+ "duration_ms":null,"timeout_ms":30000,"max_events":100000}
 GRAPH
 /workspace/target/debug/xprobe validate --spec "${graph}" >"${graph_validation}"
 /workspace/target/debug/xprobe measure \

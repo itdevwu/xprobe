@@ -426,6 +426,7 @@ pub(crate) fn run_uprobe(args: UprobeArgs) -> ExitCode {
         timeout: Duration::from_millis(timeout_ms),
         cancelled: Arc::new(AtomicBool::new(false)),
         ready: None,
+        publish: None,
     };
     let result = match uprobe::capture(&request) {
         Ok(result) => result,
