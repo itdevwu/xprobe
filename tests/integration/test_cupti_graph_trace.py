@@ -153,6 +153,12 @@ def main() -> None:
         # records every node: each launch inside the window (not one cut by
         # its edges) has all 24 node kernels under its correlation ID.
         node_kernels = json.loads(read("graph-trace-node-kernels.json"))
+        timed = [
+            warning["details"]
+            for warning in node_kernels["warnings"]
+            if warning["code"] == "CUDA_GRAPH_NODES_TIMED"
+        ]
+        assert [details["max_kernels_per_launch"] for details in timed] == [24], timed
         assert node_kernels["ok"] is True, node_kernels
         launches: dict[int, list[int]] = {}
         for line in read("graph-trace-node-kernels.jsonl").splitlines():

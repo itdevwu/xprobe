@@ -46,9 +46,21 @@ Use file offsets (not runtime virtual addresses) for `+0x<offset>`. Re-validate 
 
 **API ↔ GPU activity**: a kernel, copy, or memset carries the `correlation_id` of the outermost API call that issued it, so `cuda:runtime_api:cudaMemcpyAsync:entry` → `cuda:memcpy_start` pairs exactly. A Driver API endpoint matches only work issued through the Driver API directly (`validate` warns `DRIVER_API_CORRELATION`). One call that issues several activities, such as `cudaGraphLaunch` replaying a CUDA Graph, pairs with each of them. With graph tracing, `cuda:runtime_api:cudaGraphLaunch:entry` → `cuda:graph_end` pairs once per replay.
 
-**CUDA Graph modes**:
-- **Per-kernel breakdown (`cuda:kernel_*`)**: attaches live with no startup env vars; records every kernel inside each replay.
+### CUDA Graph modes
+
+- **Per-kernel breakdown (`cuda:kernel_*`)**: attaches live with no startup env vars; records every kernel inside each replay, and CUPTI spends extra time on each one (table below).
 - **Whole-graph timing (`cuda:graph_start|graph_end`)**: one pair per replay with `attributes.graph_id`, much lower overhead in decode loops. Start the target with `XPROBE_CUPTI_GRAPH_TRACE=1` and `CUDA_INJECTION64_PATH` pointing to `libxprobe-cupti.so` (`<env>/libexec/xprobe/cuda12|cuda13/` for pip, `~/.local/lib/xprobe/cuda12|cuda13/` for the archive; can be set alongside `NVTX_INJECTION64_PATH`). Because CUPTI reports either whole-graph records or per-node kernels, capture `cuda:graph_*` separately from `cuda:kernel_*` and `stream-order` (`validate` rejects the mix). On CUDA 12, CUPTI delivers graph records at stop only — use `--duration-ms` (`validate` warns `GRAPH_RECORDS_AT_STOP_ONLY`; CUDA 13 also supports `--samples` and triggers). `--aggregate` covers `kernel`/`memcpy`/`memset` only; for per-graph summaries, pass the `--duration-ms` trace to `analyze_trace.py` (`devices[].graph_ns`, `graphs.by_graph`).
+
+Per-node timing is work CUPTI does for each node, whichever tool asks for it. Measured with CUPTI alone, without xprobe, on an RTX 3060 Laptop GPU with 1-thread kernels (p50; launch call / launch to completion):
+
+| Graph | CUPTI off | Whole-graph | Every node |
+| --- | --- | --- | --- |
+| 256 empty kernels, CUDA 12.9 | 0.03 / 0.22 ms | 0.03 / 0.22 ms | 0.12 / 0.41 ms |
+| 2,000 empty kernels, CUDA 12.9 | 0.16 / 1.28 ms | 0.17 / 1.30 ms | 1.00 / 2.67 ms |
+| 2,000 kernels of about 2 µs, CUDA 12.9 | 0.19 / 5.35 ms | 0.19 / 5.37 ms | 1.18 / 6.89 ms |
+| 2,000 kernels of about 2 µs, CUDA 13.3 | 0.36 / 5.54 ms | 0.25 / 5.44 ms | 1.51 / 7.18 ms |
+
+That is about 0.5 µs of launch time and 0.8 µs of replay time per node, so long kernels hide it and short ones do not. Other GPUs and drivers will differ.
 
 ## JSON specs & measurement graphs
 

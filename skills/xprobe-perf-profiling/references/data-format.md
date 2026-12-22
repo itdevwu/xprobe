@@ -115,6 +115,7 @@ One line per sample at `result["artifact"]["path"]`:
 - **`NVTX_ATTACHED_AFTER_START`**: the Agent attached to the target's NVTX libraries when capture started (no `NVTX_INJECTION64_PATH` at startup); ranges already open are not paired, pre-registered strings stay unnamed, and the Agent keeps its CUPTI subscriber for the process lifetime.
 - **`NVTX_RANGES_UNNAMED`** (`details.unnamed_ranges`): NVTX ranges whose name could not be read (strings registered before attach, or wide strings); never matched by a `name~` selector.
 - **`NVTX_DOMAIN_UNKNOWN`** (`details.unknown_domain_ranges`): NVTX ranges dropped because their domain was not recorded (over 255 domain names, a name over 127 bytes, or over 4096 domain handles).
+- **`CUDA_GRAPH_NODES_TIMED`**: the capture recorded many kernels from single CUDA Graph launches (`details.{graph_launches, max_kernels_per_launch}`). CUPTI timed each node, which lengthens the launch call and the replay; kernel names and counts are unaffected, while launch time and gaps between nodes include that cost. See "CUDA Graph modes" in [selectors.md](selectors.md).
 - **`CUPTI_KERNEL_ACTIVITY_LEFT_ON`** (warning on CUPTI < 13.0.1): a graph launch stayed inside the CUDA driver for 1 s during `STOP`, so kernel tracing remained on to avoid a CUPTI deadlock; run one short capture to turn it off before measuring unprofiled throughput.
 - **`CLOCK_ERROR_UNAVAILABLE`**: informational (`info`, does not make `quality.verdict` `caution`). CUPTI reports no numeric interpolation error bound for `cupti_normalized_to_host_monotonic`.
 

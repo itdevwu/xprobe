@@ -81,6 +81,8 @@ Cost on an RTX 3060 Laptop GPU, replaying an empty-kernel graph:
 | GPU span per 24-node replay (CUDA events), CUDA 12.9 | 28 µs | 35 µs | 46 µs |
 | GPU span per 24-node replay (CUDA events), CUDA 13.3 | 32 µs | 38 µs | 50 µs |
 
+Kernel tracing costs more because CUPTI timestamps every node, on the host inside `cudaGraphLaunch` and on the GPU. Any CUPTI client pays this; Nsight Systems traces whole graphs by default and [notes](https://docs.nvidia.com/nsight-systems/UserGuide/index.html) that its `node` mode "may cause significant runtime overhead". With CUPTI alone (no xprobe) on the same GPU and CUDA 12.9, a 2,000-node graph of empty kernels went from 0.16 to 1.00 ms per launch call and from 1.28 to 2.67 ms per replay; whole-graph tracing took 0.17 and 1.30 ms.
+
 A graph instantiated with tracing on costs about the same per replay whether tracing is on or off (3–4 µs more per replay on CUDA 12.9, none measurable on 13.3).
 
 ### Aggregate mode

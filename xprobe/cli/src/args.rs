@@ -34,12 +34,19 @@ const MEASURE_HELP: &str = "Selectors (--from / --to):
   python:gc_start | python:gc_end           CPython garbage collection
   cuda:launch_api:entry|exit                any kernel launch API
   cuda:runtime_api:<name>:entry|exit        CUDA Runtime API (also driver_api)
-  cuda:kernel_start|kernel_end[:name~REGEX] kernel activity
+  cuda:kernel_start|kernel_end[:name~REGEX] kernel activity, every CUDA Graph node included
   cuda:memcpy_start|memcpy_end[:kind=HtoD|DtoH|DtoD|HtoH|PtoP]
   cuda:memset_start|memset_end
   cuda:graph_start|graph_end                whole CUDA Graph replay (target started with
                                             XPROBE_CUPTI_GRAPH_TRACE=1; see docs)
   cuda:nvtx_range_start|nvtx_range_end:[domain=NAME:]name~REGEX
+
+CUDA Graphs:
+  CUPTI can time a replay as a whole or time each node in it. Timing each node
+  adds host and GPU work per node, in any tool built on CUPTI, so replays of
+  large graphs run noticeably slower while kernel_*, stream-order, or a kernel
+  --aggregate is capturing. A name~ filter does not change that. graph_* times
+  whole replays at close to their normal speed.
 
 Policies (--match):
   exact          same CUPTI correlation ID, API entry/exit, activity start/end,

@@ -1,10 +1,10 @@
 //! Capture warnings and the clues attached to an unmatched capture.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use xprobe_collector::cupti;
 use xprobe_core::inject::BorrowedThread;
-use xprobe_protocol::{ClockDomain, ErrorCode, Event, Warning};
+use xprobe_protocol::{ClockDomain, ErrorCode, Event, EventType, Warning};
 
 use super::LiveCollection;
 use crate::failure::CommandFailure;
@@ -20,6 +20,7 @@ pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
         .chain(kernel_activity_warning(collection))
         .chain(vectors_at_risk_warning(collection))
         .chain(activity_clock_warning(collection))
+        .chain(capture.and_then(|capture| graph_nodes_warning(&capture.events)))
         .chain(
             capture
                 .filter(|capture| capture.nvtx_routing == cupti::NvtxRouting::AttachedAfterStart)
@@ -62,6 +63,44 @@ fn vectors_at_risk_warning(collection: &LiveCollection) -> Option<Warning> {
         code: "CUPTI_AGENT_STARTED_OUTSIDE_LIBC".to_owned(),
         message: "no thread of the target was blocked in a C library call, so xprobe started the Agent from one that makes system calls itself; AVX registers that code keeps across the call may have changed. Start the target with CUDA_INJECTION64_PATH set to the Agent to avoid borrowing a thread".to_owned(),
         details: BTreeMap::new(),
+    })
+}
+
+/// Kernels of one launch call from which it counts as a CUDA Graph replay
+/// large enough to mention what timing each node costs.
+const GRAPH_NODES_WORTH_NOTING: u64 = 16;
+
+/// Only a CUDA Graph launch issues many kernels under one correlation ID.
+pub(super) fn graph_nodes_warning(events: &[Event]) -> Option<Warning> {
+    let mut kernels: BTreeMap<(u32, bool), u64> = BTreeMap::new();
+    for event in events {
+        let start = match event.event_type {
+            EventType::GpuKernelStart => true,
+            EventType::GpuKernelEnd => false,
+            _ => continue,
+        };
+        if let Some(id) = event.cuda.as_ref().and_then(|cuda| cuda.correlation_id) {
+            *kernels.entry((id, start)).or_default() += 1;
+        }
+    }
+    let launches = kernels
+        .iter()
+        .filter(|(_, count)| **count >= GRAPH_NODES_WORTH_NOTING)
+        .map(|((id, _), _)| id)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let largest = kernels.values().copied().max().unwrap_or(0);
+    (launches != 0).then(|| {
+        let mut details = BTreeMap::new();
+        details.insert("graph_launches".to_owned(), launches.into());
+        details.insert("max_kernels_per_launch".to_owned(), largest.into());
+        Warning {
+            code: "CUDA_GRAPH_NODES_TIMED".to_owned(),
+            message: format!(
+                "{launches} CUDA Graph launches ran up to {largest} recorded kernels each. CUPTI does extra host and GPU work for every node it times, in any tool that uses it, so these replays ran slower than unprofiled ones and launch times and gaps between nodes include that cost. cuda:graph_start -> cuda:graph_end times whole replays at close to their normal speed"
+            ),
+            details,
+        }
     })
 }
 

@@ -103,6 +103,37 @@ fn incremental_snapshots_carry_the_latest_nvtx_counters() {
 }
 
 #[test]
+fn many_kernels_of_one_launch_report_the_cost_of_timing_graph_nodes() {
+    let kernels = |launches: u32, nodes: u64| {
+        let mut events = Vec::new();
+        for launch in 0..launches {
+            for node in 0..nodes {
+                for event_type in ["gpu_kernel_start", "gpu_kernel_end"] {
+                    events.push(
+                        serde_json::from_value(serde_json::json!({
+                            "schema_version": "2.0", "session_id": "s",
+                            "event_id": format!("{launch}-{node}"), "sequence": node,
+                            "source": "cupti_activity", "event_type": event_type,
+                            "pid": 1, "tid": 1, "timestamp_raw": 1, "timestamp_ns": 1,
+                            "clock_domain": "cupti",
+                            "cuda": {"correlation_id": launch + 1}, "attributes": {},
+                        }))
+                        .expect("event"),
+                    );
+                }
+            }
+        }
+        events
+    };
+    // Ordinary launches run one kernel each.
+    assert!(super::diagnostics::graph_nodes_warning(&kernels(100, 1)).is_none());
+    let warning = super::diagnostics::graph_nodes_warning(&kernels(3, 24)).expect("warning");
+    assert_eq!(warning.code, "CUDA_GRAPH_NODES_TIMED");
+    assert_eq!(warning.details["graph_launches"], 3);
+    assert_eq!(warning.details["max_kernels_per_launch"], 24);
+}
+
+#[test]
 fn host_event_limit_leaves_room_for_unpaired_events() {
     let limit = |samples, max_events, endpoints| {
         super::host::host_endpoint_event_limit(
