@@ -7,7 +7,11 @@ use std::{
 };
 
 use xprobe_collector::cupti;
-use xprobe_core::{cupti_compat, inject, validate};
+use xprobe_core::{
+    cupti_compat,
+    inject::{self, BorrowedThread},
+    validate,
+};
 use xprobe_protocol::{
     ErrorCode, ProcessReport, ValidatedEndpoint, ValidationRequirements, Warning,
 };
@@ -225,6 +229,7 @@ pub(crate) struct CuptiActivation {
     pub(crate) socket: Option<PathBuf>,
     pub(crate) managed: bool,
     pub(crate) injected: bool,
+    pub(crate) borrowed_thread: BorrowedThread,
     pub(crate) major: Option<u32>,
     pub(crate) agent_path: Option<PathBuf>,
     pub(crate) cupti_path: Option<PathBuf>,
@@ -285,6 +290,7 @@ pub(crate) fn prepare_cupti_activation(
             socket: None,
             managed: false,
             injected: false,
+            borrowed_thread: BorrowedThread::Safe,
             major: None,
             agent_path: None,
             cupti_path: None,
@@ -296,6 +302,7 @@ pub(crate) fn prepare_cupti_activation(
             socket: Some(socket),
             managed: false,
             injected: false,
+            borrowed_thread: BorrowedThread::Safe,
             major: None,
             agent_path: None,
             cupti_path: None,
@@ -349,6 +356,7 @@ pub(crate) fn prepare_cupti_activation(
         socket: Some(activation.socket_path),
         managed: true,
         injected: activation.injected,
+        borrowed_thread: activation.borrowed_thread,
         major: selection.major,
         agent_path: activation.injected.then_some(selection.path),
         cupti_path: selection.cupti_path,

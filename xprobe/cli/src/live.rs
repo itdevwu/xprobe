@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -10,7 +9,7 @@ use std::{
 };
 
 use xprobe_collector::cupti;
-use xprobe_core::{inspect, validate};
+use xprobe_core::{inject::BorrowedThread, inspect, validate};
 use xprobe_correlator::MeasureOptions;
 use xprobe_protocol::{
     AggregateInventoryResult, ErrorCode, Event, EventType, HostCaptureResult, MatchPolicy,
@@ -183,6 +182,7 @@ pub(crate) struct LiveCollection {
     pub(crate) managed_agent: bool,
     pub(crate) cupti_armed: bool,
     pub(crate) agent_injected: bool,
+    pub(crate) borrowed_thread: BorrowedThread,
     pub(crate) agent_major: Option<u32>,
     pub(crate) agent_path: Option<PathBuf>,
     pub(crate) cupti_path: Option<PathBuf>,
@@ -332,27 +332,7 @@ pub(crate) fn collect_live<E: LiveEvaluator>(
         }
     };
     if collection.agent_injected {
-        let mut details = BTreeMap::new();
-        if let Some(major) = collection.agent_major {
-            details.insert("cuda_major".to_owned(), serde_json::Value::from(major));
-        }
-        if let Some(path) = collection.agent_path.as_deref() {
-            details.insert(
-                "agent_path".to_owned(),
-                serde_json::Value::from(path.display().to_string()),
-            );
-        }
-        if let Some(path) = collection.cupti_path.as_deref() {
-            details.insert(
-                "cupti_path".to_owned(),
-                serde_json::Value::from(path.display().to_string()),
-            );
-        }
-        execution.push_warning(Warning {
-            code: "CUPTI_AGENT_INJECTED".to_owned(),
-            message: "xprobe injected the CUPTI agent and left the shared object mapped".to_owned(),
-            details,
-        });
+        execution.push_warning(injection_warning(&collection));
     }
     for warning in capture_warnings(&collection) {
         execution.push_warning(warning);
@@ -607,6 +587,7 @@ pub(crate) fn start_live_collection(
         managed_agent: activation.managed,
         cupti_armed: baseline.is_some(),
         agent_injected: activation.injected,
+        borrowed_thread: activation.borrowed_thread,
         agent_major: activation.major,
         agent_path: activation.agent_path,
         cupti_path: activation.cupti_path,

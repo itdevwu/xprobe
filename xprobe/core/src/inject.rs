@@ -35,6 +35,9 @@ const AGENT_START_SYMBOL: &str = "xprobe_cupti_agent_start";
 const AGENT_THREAD_NAME: &str = "xprobe-agent";
 /// `XPROBE_CUPTI_AGENT_BUSY` from `xprobe_cupti_agent_start`.
 const AGENT_BUSY: u64 = 4;
+/// How long to wait for a thread blocked in the C library before borrowing
+/// one that makes system calls itself, at most a tenth of the timeout.
+const C_LIBRARY_THREAD_WAIT: Duration = Duration::from_millis(200);
 /// Bytes left untouched below the interrupted stack pointer, past the
 /// `x86_64` red zone.
 const STACK_GAP: u64 = 256;
@@ -47,6 +50,18 @@ const STACK_HEADROOM: u64 = 256 * 1024;
 pub struct InjectionResult {
     pub socket_path: PathBuf,
     pub injected: bool,
+    pub borrowed_thread: BorrowedThread,
+}
+
+/// Where the thread that ran the remote calls was blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BorrowedThread {
+    /// In the C library, or on a platform where every register a system call
+    /// preserves is restored.
+    Safe,
+    /// In a system call made outside the C library: AVX state the thread
+    /// keeps across that call may have been overwritten.
+    VectorsAtRisk,
 }
 
 #[derive(Debug)]
@@ -316,6 +331,7 @@ pub fn activate(
         socket_path,
         record_capacity,
     );
+    let borrowed_thread = remote.borrowed_thread;
     let status = remote.finish(outcome)?;
     inspect::verify_target(&report.target)?;
     if status == AGENT_BUSY {
@@ -330,6 +346,7 @@ pub fn activate(
     Ok(InjectionResult {
         socket_path: socket_path.to_owned(),
         injected,
+        borrowed_thread,
     })
 }
 
@@ -443,6 +460,20 @@ fn is_runtime_library(name: &str) -> bool {
     })
 }
 
+/// The C library's own files, whose system call wrappers are called as
+/// functions.
+fn is_c_library(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            ["libc", "libpthread"].iter().any(|library| {
+                name.strip_prefix(library)
+                    .is_some_and(|rest| rest.starts_with(".so") || rest.starts_with('-'))
+            })
+        })
+}
+
 /// The path the target loaded the Agent from, as its maps name it without a
 /// ` (deleted)` suffix, and whether the file was deleted. `None` when the
 /// target has not loaded the Agent.
@@ -485,6 +516,7 @@ struct RemoteProcess {
     /// The thread is in a signal-delivery stop, where detach can deliver a
     /// signal; in a ptrace event stop the kernel ignores it.
     signal_stop: bool,
+    borrowed_thread: BorrowedThread,
 }
 
 /// Bytes of a borrowed thread's stack that `place_strings` overwrote.
@@ -565,9 +597,16 @@ fn thread_file(pid: u32, thread: u32, file: &str) -> Result<Option<String>, Inje
     }
 }
 
-/// The system call a thread is blocked in, from procfs: its number and six
-/// arguments. `None` when the thread runs, is outside a call, or exited.
-fn blocked_call(pid: u32, thread: u32) -> Result<Option<(i64, [u64; 6])>, InjectError> {
+/// The system call a thread is blocked in, from procfs.
+struct BlockedCall {
+    number: i64,
+    arguments: [u64; 6],
+    /// Instruction pointer, or 0 when procfs did not report one.
+    pc: u64,
+}
+
+/// `None` when the thread runs, is outside a call, or exited.
+fn blocked_call(pid: u32, thread: u32) -> Result<Option<BlockedCall>, InjectError> {
     let Some(text) = thread_file(pid, thread, "syscall")? else {
         return Ok(None);
     };
@@ -578,14 +617,20 @@ fn blocked_call(pid: u32, thread: u32) -> Result<Option<(i64, [u64; 6])>, Inject
     if number < 0 {
         return Ok(None);
     }
-    let mut arguments = [0_u64; 6];
-    for argument in &mut arguments {
-        *argument = fields
+    // Six arguments, the stack pointer, and the instruction pointer.
+    let mut values = [0_u64; 8];
+    for value in &mut values {
+        *value = fields
             .next()
             .and_then(|field| u64::from_str_radix(field.trim_start_matches("0x"), 16).ok())
             .unwrap_or(0);
     }
-    Ok(Some((number, arguments)))
+    let [arguments @ .., _, pc] = values;
+    Ok(Some(BlockedCall {
+        number,
+        arguments,
+        pc,
+    }))
 }
 
 /// On aarch64 the kernel sets up `restart_syscall` only when the thread
@@ -611,32 +656,52 @@ impl RemoteProcess {
     /// caller-saved register to survive; `call` also saves and restores the
     /// floating-point and SIMD registers a system call preserves. The Agent's
     /// own thread is never used.
+    ///
+    /// On `x86_64` that leaves out the upper halves of the AVX registers and
+    /// all of `zmm16` to `zmm31`. A thread in the C library got there by a
+    /// function call, which preserves none of them, so only such threads are
+    /// used at first. After a short wait any thread is.
     fn attach(pid: u32, timeout: Duration) -> Result<Self, InjectError> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or(InjectError::TimedOut)?;
+        let started = Instant::now();
+        let deadline = started.checked_add(timeout).ok_or(InjectError::TimedOut)?;
+        let c_library_only_until = started + C_LIBRARY_THREAD_WAIT.min(timeout / 10);
         loop {
+            let maps = mappings(pid)?;
+            let any_thread = Instant::now() >= c_library_only_until;
             let mut candidates = Vec::new();
             for thread in thread_ids(pid)? {
                 let name = thread_file(pid, thread, "comm")?;
                 if name.as_deref().map(str::trim) == Some(AGENT_THREAD_NAME) {
                     continue;
                 }
-                if let Some((number, arguments)) = blocked_call(pid, thread)? {
+                if let Some(call) = blocked_call(pid, thread)? {
+                    let vectors_at_risk = cfg!(target_arch = "x86_64")
+                        && !maps.iter().any(|mapping| {
+                            (mapping.start..mapping.end).contains(&call.pc)
+                                && is_c_library(&mapping.path)
+                        });
+                    if vectors_at_risk && !any_thread {
+                        continue;
+                    }
                     candidates.push((
-                        restarts_with_full_timeout(number, &arguments),
+                        if vectors_at_risk {
+                            BorrowedThread::VectorsAtRisk
+                        } else {
+                            BorrowedThread::Safe
+                        },
+                        restarts_with_full_timeout(call.number, &call.arguments),
                         thread != pid,
                         thread,
                     ));
                 }
             }
             candidates.sort_unstable();
-            let maps = mappings(pid)?;
-            for (_, _, thread) in candidates {
+            for (borrowed_thread, _, _, thread) in candidates {
                 let Some(mut process) = Self::stop_thread(pid, thread, timeout)? else {
                     continue;
                 };
                 if process.usable(&maps)? {
+                    process.borrowed_thread = borrowed_thread;
                     return Ok(process);
                 }
                 // It returned to user code before the stop, sits in the
@@ -666,6 +731,7 @@ impl RemoteProcess {
             scratch: None,
             in_call: false,
             signal_stop: false,
+            borrowed_thread: BorrowedThread::Safe,
         };
         match ptrace::seize(process.pid, ptrace::Options::empty()) {
             Ok(()) => process.attached = true,
@@ -1260,7 +1326,7 @@ mod tests {
 
     use std::{process::Command, thread, time::Duration};
 
-    use super::{InjectError, RemoteProcess, resolve_runtime_symbol};
+    use super::{BorrowedThread, InjectError, RemoteProcess, resolve_runtime_symbol};
 
     #[test]
     fn recognizes_the_dynamic_loader() {
@@ -1405,6 +1471,11 @@ int main(void) {
         let report = inspect::run(child.id()).unwrap();
         let strtod = resolve_runtime_symbol(&report, "strtod").unwrap();
         let mut remote = RemoteProcess::attach(child.id(), Duration::from_secs(2)).unwrap();
+        // Its only thread makes the call itself.
+        assert_eq!(
+            remote.borrowed_thread == BorrowedThread::VectorsAtRisk,
+            cfg!(target_arch = "x86_64")
+        );
         // strtod returns its double in xmm0 or v0 and computes in others.
         let [text] = remote.place_strings([b"31415.9265e-3"]).unwrap();
         remote.call("strtod", strtod, &[text, 0]).unwrap();
@@ -1413,6 +1484,59 @@ int main(void) {
         let status = child.wait().unwrap();
         std::fs::remove_dir_all(binary.parent().unwrap()).unwrap();
         assert!(status.success(), "vector registers changed: {status:?}");
+    }
+
+    /// A child whose main thread blocks in an inline `read(0)` and whose
+    /// other thread blocks in the C library's `read`.
+    #[cfg(target_arch = "x86_64")]
+    const MIXED_CHILD: &str = r#"
+#include <pthread.h>
+#include <unistd.h>
+static void *helper(void *pipe) { char byte; (void)!read(*(int *)pipe, &byte, 1); return 0; }
+int main(void) {
+    int fds[2];
+    pthread_t thread;
+    char byte;
+    if (pipe(fds) != 0 || pthread_create(&thread, 0, helper, fds) != 0) return 1;
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(0L), "D"(0L), "S"(&byte), "d"(1L)
+                     : "rcx", "r11", "memory");
+    return 0;
+}
+"#;
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn prefers_a_thread_blocked_in_the_c_library() {
+        use std::process::Stdio;
+
+        let binary = compile("mixed", MIXED_CHILD);
+        let mut child = Command::new(&binary).stdin(Stdio::piped()).spawn().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let remote = RemoteProcess::attach(child.id(), Duration::from_secs(2)).unwrap();
+        let borrowed = u32::try_from(remote.pid.as_raw()).unwrap();
+        let borrowed_thread = remote.borrowed_thread;
+        remote.finish(Ok(())).unwrap();
+        drop(child.stdin.take());
+        let status = child.wait().unwrap();
+        std::fs::remove_dir_all(binary.parent().unwrap()).unwrap();
+        assert_ne!(borrowed, child.id(), "the main thread calls inline");
+        assert_eq!(borrowed_thread, BorrowedThread::Safe);
+        assert!(status.success(), "{status:?}");
+    }
+
+    #[test]
+    fn recognizes_the_c_library() {
+        for path in [
+            "/lib/libc.so.6",
+            "/lib64/libc-2.28.so",
+            "/lib64/libpthread-2.28.so",
+        ] {
+            assert!(super::is_c_library(path), "{path}");
+        }
+        for path in ["/lib/libcrypto.so.3", "/lib/libcuda.so.1", "[vdso]", ""] {
+            assert!(!super::is_c_library(path), "{path}");
+        }
     }
 
     /// Compile a C child into a fresh directory and return its path.

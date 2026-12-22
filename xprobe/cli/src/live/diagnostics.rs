@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use xprobe_collector::cupti;
+use xprobe_core::inject::BorrowedThread;
 use xprobe_protocol::{ClockDomain, ErrorCode, Event, Warning};
 
 use super::LiveCollection;
@@ -17,6 +18,7 @@ pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
         .clone()
         .into_iter()
         .chain(kernel_activity_warning(collection))
+        .chain(vectors_at_risk_warning(collection))
         .chain(activity_clock_warning(collection))
         .chain(
             capture
@@ -53,6 +55,14 @@ pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
         }))
         .chain(capture.and_then(unrecognized_memory_kind_warning))
         .collect()
+}
+
+fn vectors_at_risk_warning(collection: &LiveCollection) -> Option<Warning> {
+    (collection.borrowed_thread == BorrowedThread::VectorsAtRisk).then(|| Warning {
+        code: "CUPTI_AGENT_STARTED_OUTSIDE_LIBC".to_owned(),
+        message: "no thread of the target was blocked in a C library call, so xprobe started the Agent from one that makes system calls itself; AVX registers that code keeps across the call may have changed. Start the target with CUDA_INJECTION64_PATH set to the Agent to avoid borrowing a thread".to_owned(),
+        details: BTreeMap::new(),
+    })
 }
 
 fn activity_clock_warning(collection: &LiveCollection) -> Option<Warning> {
