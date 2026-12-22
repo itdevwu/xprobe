@@ -209,7 +209,9 @@ struct {
 } syscall_aggregate_config SEC(".maps");
 
 struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    /* Not LRU: a full table must refuse new calls and count them, not evict
+     * the calls blocked longest. */
+    __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 1024);
     __type(key, __u32);
     __type(value, struct xprobe_syscall_start);
@@ -451,6 +453,17 @@ xprobe_count_syscall_summary(__u64 *field)
         __sync_fetch_and_add(field, 1);
 }
 
+/* exit and exit_group: their entry would stay in the in-flight table. */
+static __attribute__((always_inline)) int
+xprobe_syscall_never_returns(__u64 number)
+{
+#if defined(__TARGET_ARCH_x86)
+    return number == 60 || number == 231;
+#else
+    return number == 93 || number == 94;
+#endif
+}
+
 SEC("raw_tracepoint")
 int xprobe_aggregate_syscall_entry(struct xprobe_raw_tracepoint_context *context)
 {
@@ -463,7 +476,8 @@ int xprobe_aggregate_syscall_entry(struct xprobe_raw_tracepoint_context *context
     __u32 thread_id;
 
     if (!xprobe_target_syscall_aggregate(current, &nsdata) ||
-        (__s64)context->arguments[1] < 0)
+        (__s64)context->arguments[1] < 0 ||
+        xprobe_syscall_never_returns(context->arguments[1]))
         return 0;
     thread_id = nsdata.pid;
     start.timestamp_ns = bpf_ktime_get_ns();

@@ -244,7 +244,7 @@ Each inventory is a live mode that runs for `--duration-ms` and reports totals i
 - Frames report `first_line`, the line where the function starts, not the current line.
 - Every stack group and native wait has `estimated_ns`, and every hotspot has `inclusive_estimated_ns` and `exclusive_estimated_ns`. A GIL sample counts one average GIL tick (wall time of the GIL holder); a sweep sample counts the interval of its own sweep (thread time summed over threads).
 
-**`--syscall-aggregate`** filters by PID in BPF maps sized by `--max-inflight` and `--max-groups`. It reports each syscall's count, errors, min, mean, max, and total duration, with selector hints. It records no per-call events and no pointer values.
+**`--syscall-aggregate`** filters by PID in BPF maps sized by `--max-inflight` and `--max-groups`. It reports each syscall's count, errors, min, mean, max, and total duration, with selector hints. A call that does not fit in `--max-inflight` or `--max-groups` is counted in `SYSCALL_AGGREGATES_DROPPED`. It records no per-call events and no pointer values.
 
 **`--aggregate`** groups in the Agent, up to `--max-groups` (default 4,096).
 
