@@ -56,10 +56,6 @@ pub(crate) fn exemplars(pairs: &[MatchedEventPair]) -> Vec<EvidenceExemplar> {
         .collect()
 }
 
-/// Recompute quality and apply the requested evidence mode.
-///
-/// Call this after every caller-side change to status, collection, or
-/// warnings so the verdict describes the emitted result.
 /// Record what the capture covered. Stream order without a capture of every
 /// activity cannot prove adjacency, so its pairs become heuristic.
 pub fn apply_coverage(result: &mut MeasurementResult, coverage: CaptureCoverage) {
@@ -70,6 +66,10 @@ pub fn apply_coverage(result: &mut MeasurementResult, coverage: CaptureCoverage)
     result.quality = assess(result);
 }
 
+/// Recompute quality and apply the requested evidence mode.
+///
+/// Call this after every caller-side change to status, collection, or
+/// warnings so the verdict describes the emitted result.
 pub fn finalize(result: &mut MeasurementResult, mode: EvidenceMode) {
     result.quality = assess(result);
     result.evidence.mode = mode;
