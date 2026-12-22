@@ -14,7 +14,7 @@ use xprobe_collector::{
 use xprobe_core::inspect;
 use xprobe_correlator::MeasureOptions;
 use xprobe_protocol::{
-    ErrorCode, HostCaptureResult, ProcessReport, ResolvedLinuxSelector, ResolvedProbe,
+    ErrorCode, Event, HostCaptureResult, ProcessReport, ResolvedLinuxSelector, ResolvedProbe,
     SchemaVersion, TargetIdentity, ValidatedEndpoint,
 };
 
@@ -64,8 +64,6 @@ pub(crate) fn start_host_collectors(
         .map(|(index, probe)| {
             let (ready, receiver) = mpsc::sync_channel(1);
             receivers.push(receiver);
-            let (publish, events) = mpsc::channel();
-            published.push(events);
             let offset = if probe.symbol.is_some() {
                 0
             } else {
@@ -83,15 +81,13 @@ pub(crate) fn start_host_collectors(
                 timeout: host_timeout,
                 cancelled: Arc::clone(&cancelled),
                 ready: Some(ready),
-                publish: Some(publish),
+                publish: event_channel(&request.options, &mut published),
             })
         })
         .collect::<Vec<_>>();
     if !linux_probes.is_empty() {
         let (ready, receiver) = mpsc::sync_channel(1);
         receivers.push(receiver);
-        let (publish, events) = mpsc::channel();
-        published.push(events);
         let event_limit = endpoint_limit
             .saturating_mul(linux_probes.len())
             .min(request.options.max_events);
@@ -103,7 +99,7 @@ pub(crate) fn start_host_collectors(
             timeout: host_timeout,
             cancelled: Arc::clone(&cancelled),
             ready: Some(ready),
-            publish: Some(publish),
+            publish: event_channel(&request.options, &mut published),
         };
         handles.push(thread::spawn(move || {
             linux::capture(&capture_request).map_err(|error| {
@@ -128,6 +124,19 @@ pub(crate) fn start_host_collectors(
         ));
     }
     Ok(collectors)
+}
+
+/// Only `--samples` looks at events before the capture ends; otherwise the
+/// collector keeps them until then.
+fn event_channel(
+    options: &MeasureOptions,
+    published: &mut Vec<mpsc::Receiver<Vec<Event>>>,
+) -> Option<mpsc::Sender<Vec<Event>>> {
+    options.samples.is_some().then(|| {
+        let (publish, events) = mpsc::channel();
+        published.push(events);
+        publish
+    })
 }
 
 fn spawn_uprobe_collector(request: UprobeRequest) -> HostCaptureHandle {
