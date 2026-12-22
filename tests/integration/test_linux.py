@@ -59,7 +59,9 @@ def assert_syscall_capture(result: dict, name: str) -> None:
     assert result["correlation"]["method"] == "exact_syscall_tid_lifecycle"
     assert result["correlation"]["confidence"] == "exact"
     assert 0 < result["correlation"]["score"] <= 1
-    assert result["collection"]["host_events"] == 8
+    # Both ends of three pairs, plus what arrives until the collector stops, up
+    # to --max-events.
+    assert 6 <= result["collection"]["host_events"] <= 64
     assert result["collection"]["cuda_events"] == 0
     assert result["collection"]["dropped_events"] == 0
     assert len(result["evidence"]["pairs"]) == 3
