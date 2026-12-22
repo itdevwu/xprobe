@@ -214,6 +214,18 @@ pub fn capture(request: &UprobeRequest) -> Result<HostCaptureResult, UprobeError
     })
 }
 
+/// Load the eBPF programs without attaching any, to see whether this host
+/// allows it.
+///
+/// # Errors
+///
+/// Returns [`UprobeError`] when the kernel refuses to load them.
+pub fn check_load() -> Result<(), UprobeError> {
+    // The error carries the reason; libbpf's log would only repeat it.
+    libbpf_rs::set_print(None);
+    load_object().map(drop)
+}
+
 fn load_object() -> Result<Object, UprobeError> {
     let mut builder = ObjectBuilder::default();
     builder

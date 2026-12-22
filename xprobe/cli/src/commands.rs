@@ -154,7 +154,9 @@ pub(super) fn run_doctor(args: DoctorArgs) -> ExitCode {
         non_interactive: _,
     } = args;
 
-    match doctor::run() {
+    match doctor::run_with_bpf_check(|| {
+        xprobe_collector::uprobe::check_load().map_err(|error| error.to_string())
+    }) {
         Ok(report) => {
             if json {
                 println!(

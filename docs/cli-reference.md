@@ -43,7 +43,7 @@ xprobe doctor
 
 Reports kernel and OS identity, BTF, BPF and perf permissions, lockdown, ptrace policy, the NVIDIA driver, the CUDA toolkit and driver, each installed CUPTI major with its path, namespaces, and capability booleans. The CUDA driver check finds `libcuda.so` in `LD_LIBRARY_PATH` (as GPU containers such as Colab expose it), the linker cache, or `/usr/lib/wsl/lib`. `ok: true` means the diagnostics ran, not that every collector is available.
 
-Privilege checks read `CapEff` (the effective capability set), not the UID. Root in a container without `CAP_BPF` and `CAP_PERFMON` (or `CAP_SYS_ADMIN`) reports eBPF as restricted. Live injection needs `CAP_SYS_PTRACE` unless `ptrace_scope` allows tracing a process of the same user.
+Privilege checks read `CapEff` (the effective capability set), not the UID. Root in a container without `CAP_BPF` and `CAP_PERFMON` (or `CAP_SYS_ADMIN`) reports eBPF as restricted. With them, `doctor` also loads xprobe's eBPF programs without attaching any, and reports the kernel's error when it refuses. Live injection needs `CAP_SYS_PTRACE` unless `ptrace_scope` allows tracing a process of the same user.
 
 ## `discover`
 

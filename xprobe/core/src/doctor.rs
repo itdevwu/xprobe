@@ -61,6 +61,18 @@ impl Error for DoctorError {
 /// a kernel setting contains an invalid value.
 #[must_use = "doctor failures must be reported to the caller"]
 pub fn run() -> Result<CapabilityReport, DoctorError> {
+    run_with_bpf_check(|| Ok(()))
+}
+
+/// [`run`], and when the capabilities allow eBPF also try `load_bpf`: a
+/// kernel setting, seccomp filter, or LSM can still refuse to load programs.
+///
+/// # Errors
+///
+/// Same as [`run`]; a refused load is reported in the checks.
+pub fn run_with_bpf_check(
+    load_bpf: impl FnOnce() -> Result<(), String>,
+) -> Result<CapabilityReport, DoctorError> {
     let proc_status = read_required("/proc/self/status")?;
     // Uid: lists real, effective, saved, and filesystem IDs.
     let effective_uid = parse_status_field(&proc_status, "Uid:", 1, "/proc/self/status")?;
@@ -77,7 +89,7 @@ pub fn run() -> Result<CapabilityReport, DoctorError> {
     let perf_event_paranoid = integer_setting_check("/proc/sys/kernel/perf_event_paranoid", 2)?;
     let ptrace_scope = integer_setting_check("/proc/sys/kernel/yama/ptrace_scope", 0)?;
     let kernel_lockdown = lockdown_check()?;
-    let ebpf_permissions = ebpf_permission_check(effective_capabilities);
+    let ebpf_permissions = ebpf_load_check(ebpf_permission_check(effective_capabilities), load_bpf);
     let nvidia_driver = nvidia_driver_check()?;
     let cuda_driver = cuda_driver_check(&nvidia_driver)?;
     let cuda_toolkit = cuda_toolkit_check()?;
@@ -239,6 +251,24 @@ fn ebpf_permission_check(capabilities: u64) -> CheckResult {
                 "requires CAP_BPF + CAP_PERFMON or CAP_SYS_ADMIN in CapEff (have {capabilities:#018x})"
             ),
         )
+    }
+}
+
+fn ebpf_load_check(
+    permissions: CheckResult,
+    load_bpf: impl FnOnce() -> Result<(), String>,
+) -> CheckResult {
+    if permissions.status != CheckStatus::Available {
+        return permissions;
+    }
+    match load_bpf() {
+        Ok(()) => permissions,
+        Err(error) => check(
+            CheckStatus::Restricted,
+            format!(
+                "the capabilities are present, but loading xprobe's eBPF programs failed: {error}"
+            ),
+        ),
     }
 }
 
@@ -470,8 +500,8 @@ mod tests {
     use xprobe_protocol::CheckStatus;
 
     use super::{
-        CAP_BPF, CAP_PERFMON, CAP_SYS_ADMIN, ebpf_permission_check, has_capability,
-        library_path_lookup, parse_status_field, parse_status_hex,
+        CAP_BPF, CAP_PERFMON, CAP_SYS_ADMIN, ebpf_load_check, ebpf_permission_check,
+        has_capability, library_path_lookup, parse_status_field, parse_status_hex,
     };
 
     #[test]
@@ -537,6 +567,21 @@ mod tests {
             ebpf_permission_check(1_u64 << CAP_BPF).status,
             CheckStatus::Restricted
         );
+    }
+
+    #[test]
+    fn a_refused_bpf_load_is_restricted() {
+        let allowed = || ebpf_permission_check(1_u64 << CAP_SYS_ADMIN);
+        assert_eq!(
+            ebpf_load_check(allowed(), || Ok(())).status,
+            CheckStatus::Available
+        );
+        let refused = ebpf_load_check(allowed(), || Err("EPERM".to_owned()));
+        assert_eq!(refused.status, CheckStatus::Restricted);
+        assert!(refused.detail.unwrap().contains("EPERM"));
+        // Without the capabilities nothing is loaded.
+        let missing = ebpf_load_check(ebpf_permission_check(0), || panic!("must not load"));
+        assert_eq!(missing.status, CheckStatus::Restricted);
     }
 
     #[test]
