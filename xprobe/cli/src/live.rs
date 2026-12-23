@@ -202,6 +202,8 @@ pub(crate) struct LiveCollection {
     pub(crate) cupti_path: Option<PathBuf>,
     /// Set when the target maps two CUDA majors and the Agent picked one.
     pub(crate) agent_major_warning: Option<Warning>,
+    /// Set when the target's CUPTI can crash it on the first subscription.
+    pub(crate) subscribe_race_warning: Option<Warning>,
     pub(crate) capture_plan: CapturePlan,
     /// Ring records overwritten before a snapshot read them.
     pub(crate) ring_overwritten: u64,
@@ -579,7 +581,14 @@ pub(crate) fn start_live_collection(
         arm_config.as_ref(),
         requirements.needs_nvtx,
         request,
-    )?;
+    )
+    .map_err(|error| match &activation.subscribe_race_warning {
+        Some(warning) => error.with_hint(format!(
+            "if the target crashed in libcupti: {}",
+            warning.message
+        )),
+        None => error,
+    })?;
     // Host-clock activity before the ARM reply may predate the capture.
     let capture_start_ns = monotonic_now()?;
     let socket = activation.socket;
@@ -628,6 +637,7 @@ pub(crate) fn start_live_collection(
         agent_path: activation.agent_path,
         cupti_path: activation.cupti_path,
         agent_major_warning: activation.agent_major_warning,
+        subscribe_race_warning: activation.subscribe_race_warning,
         capture_plan: CapturePlan {
             start_ns: capture_start_ns,
             selectors,

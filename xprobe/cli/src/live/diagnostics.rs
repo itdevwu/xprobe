@@ -17,6 +17,7 @@ pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
         .agent_major_warning
         .clone()
         .into_iter()
+        .chain(collection.subscribe_race_warning.clone())
         .chain(kernel_activity_warning(collection))
         .chain(vectors_at_risk_warning(collection))
         .chain(activity_clock_warning(collection))

@@ -467,6 +467,75 @@ fn dynamic_strings(path: &Path, tag: u32) -> Result<Vec<String>, CuptiCompatibil
         .collect()
 }
 
+/// The CUPTI 12 the target uses, when it is one whose `cuptiSubscribe` can
+/// crash the process.
+///
+/// CUPTI 12.1 to 12.3 mark themselves subscribed before allocating their
+/// callback tables, so a CUDA call on another thread in between reads through
+/// a null pointer. CUPTI 12.0 and 12.4 onward do not. A library that cannot
+/// be read is not reported.
+#[must_use]
+pub fn cupti_with_subscribe_race(report: &ProcessReport) -> Option<PathBuf> {
+    let library = resolve_library(report).ok()?;
+    let file = if library.already_loaded {
+        PathBuf::from(format!("/proc/{}/root", report.target.pid))
+            .join(library.path.strip_prefix("/").unwrap_or(&library.path))
+    } else {
+        library.path.clone()
+    };
+    (library.major == 12 && has_subscribe_race(&file)?).then_some(library.path)
+}
+
+fn has_subscribe_race(path: &Path) -> Option<bool> {
+    use object::{Object, ObjectSegment, ObjectSymbol};
+    let cache = object::ReadCache::new(fs::File::open(path).ok()?);
+    let file = object::File::parse(&cache).ok()?;
+    let symbol = |name: &str| {
+        file.dynamic_symbols()
+            .find(|symbol| symbol.is_definition() && symbol.name() == Ok(name))
+    };
+    let address = symbol("cuptiGetVersion")?.address();
+    let code = file
+        .segments()
+        .find_map(|segment| segment.data_range(address, 32).ok().flatten())?;
+    let version = match file.architecture() {
+        object::Architecture::X86_64 => stored_constant_x86_64(code),
+        object::Architecture::Aarch64 => stored_constant_aarch64(code),
+        _ => None,
+    }?;
+    Some(match version {
+        // 12.0 and 12.1 share a version; 12.1 added this function.
+        18 => symbol("cuptiGetGlobalCallbackState").is_some(),
+        20 | 21 => true,
+        _ => false,
+    })
+}
+
+/// The constant `cuptiGetVersion` stores through its argument:
+/// `movl $imm32, (%rdi)`.
+fn stored_constant_x86_64(code: &[u8]) -> Option<u32> {
+    let at = code.windows(2).position(|bytes| bytes == [0xc7, 0x07])?;
+    let bytes = code.get(at + 2..at + 6)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// The same on aarch64: `mov wN, #imm16`, then `str wN, [xM]`.
+fn stored_constant_aarch64(code: &[u8]) -> Option<u32> {
+    let words = code
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes")))
+        .collect::<Vec<_>>();
+    let store = words
+        .iter()
+        .position(|word| word & 0xffff_fc00 == 0xb900_0000)?;
+    let register = words[store] & 0x1f;
+    words[..store]
+        .iter()
+        .rev()
+        .find(|word| **word & 0xffe0_001f == 0x5280_0000 | register)
+        .map(|word| (word >> 5) & 0xffff)
+}
+
 /// Locate the CUPTI library matching the target process.
 ///
 /// # Errors
@@ -641,9 +710,9 @@ mod tests {
     };
 
     use super::{
-        CuptiCompatibilityError, LoadedCupti, library_major, other_runtime_majors,
-        parse_linker_cache, soname_major, target_major, target_major_from_libraries,
-        target_major_with_agent,
+        CuptiCompatibilityError, LoadedCupti, has_subscribe_race, library_major,
+        other_runtime_majors, parse_linker_cache, soname_major, stored_constant_aarch64,
+        stored_constant_x86_64, target_major, target_major_from_libraries, target_major_with_agent,
     };
 
     #[test]
@@ -688,6 +757,44 @@ mod tests {
                     })
             })
             .collect()
+    }
+
+    #[test]
+    fn reads_the_version_cupti_returns() {
+        // cuptiGetVersion of CUPTI 12.1 on x86_64, and of 12.3 on aarch64.
+        let x86_64 = [
+            0x48, 0x85, 0xff, 0x74, 0x0b, 0xc7, 0x07, 0x12, 0, 0, 0, 0x31, 0xc0, 0xc3,
+        ];
+        assert_eq!(stored_constant_x86_64(&x86_64), Some(18));
+        let aarch64 = [
+            0xaa00_03e1_u32,
+            0xb400_00a0,
+            0x5280_02a2,
+            0x5280_0000,
+            0xb900_0022,
+            0xd65f_03c0,
+        ]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect::<Vec<_>>();
+        assert_eq!(stored_constant_aarch64(&aarch64), Some(21));
+        assert_eq!(stored_constant_x86_64(&[0x90; 32]), None);
+        assert_eq!(stored_constant_aarch64(&[0; 32]), None);
+    }
+
+    /// Real CUPTI libraries, as `VERSION=PATH` separated by commas.
+    #[test]
+    #[ignore = "needs XPROBE_TEST_CUPTI_LIBRARIES"]
+    fn finds_the_cupti_versions_with_the_subscribe_race() {
+        let libraries = std::env::var("XPROBE_TEST_CUPTI_LIBRARIES").unwrap();
+        for entry in libraries.split(',') {
+            let (version, path) = entry.split_once('=').unwrap();
+            assert_eq!(
+                has_subscribe_race(Path::new(path)),
+                Some(matches!(version, "12.1" | "12.2" | "12.3")),
+                "{entry}"
+            );
+        }
     }
 
     /// A shared library at `directory/file` with the given SONAME.

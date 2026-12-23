@@ -234,6 +234,7 @@ pub(crate) struct CuptiActivation {
     pub(crate) agent_path: Option<PathBuf>,
     pub(crate) cupti_path: Option<PathBuf>,
     pub(crate) agent_major_warning: Option<Warning>,
+    pub(crate) subscribe_race_warning: Option<Warning>,
 }
 
 pub(crate) struct AgentSelection {
@@ -295,7 +296,14 @@ pub(crate) fn prepare_cupti_activation(
             agent_path: None,
             cupti_path: None,
             agent_major_warning: None,
+            subscribe_race_warning: None,
         });
+    }
+    // Printed before the Agent subscribes: a crash leaves no result to
+    // carry the warning.
+    let subscribe_race_warning = validate::subscribe_race_warning(report);
+    if let Some(warning) = &subscribe_race_warning {
+        eprintln!("xprobe: warning: {}", warning.message);
     }
     if let Some(socket) = request.cupti_socket.clone() {
         return Ok(CuptiActivation {
@@ -307,6 +315,7 @@ pub(crate) fn prepare_cupti_activation(
             agent_path: None,
             cupti_path: None,
             agent_major_warning: None,
+            subscribe_race_warning,
         });
     }
 
@@ -361,6 +370,7 @@ pub(crate) fn prepare_cupti_activation(
         agent_path: activation.injected.then_some(selection.path),
         cupti_path: selection.cupti_path,
         agent_major_warning: selection.major_warning,
+        subscribe_race_warning,
     })
 }
 

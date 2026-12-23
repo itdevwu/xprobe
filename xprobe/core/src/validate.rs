@@ -330,6 +330,7 @@ fn check_cupti_compatibility(
             if let Some(settled) = settled_by {
                 warnings.push(settled_major_warning(major, &settled));
             }
+            warnings.extend(subscribe_race_warning(report));
             if needs_graph_trace && major < 13 {
                 warnings.push(warning(
                     "GRAPH_RECORDS_AT_STOP_ONLY",
@@ -358,6 +359,22 @@ fn check_cupti_compatibility(
             }
         }
     }
+}
+
+/// Warn when the target's own CUPTI can crash it on the first subscription.
+#[must_use]
+pub fn subscribe_race_warning(report: &ProcessReport) -> Option<Warning> {
+    cupti_compat::cupti_with_subscribe_race(report).map(|path| {
+        let mut warning = warning(
+            "CUPTI_SUBSCRIBE_MAY_CRASH",
+            "the target uses NVIDIA CUPTI 12.1, 12.2, or 12.3, which has a bug in cuptiSubscribe: on the first subscription in a process it marks itself subscribed before its callback tables exist, so a CUDA call on another thread at that moment can crash the process. The crash is inside libcupti and reproduces with CUPTI alone, without xprobe; any tool that subscribes to CUPTI in a running process can trigger it. It is rare, and did not reproduce with CUPTI 12.4 or later. If the target must not restart, measure a replica first",
+        );
+        warning.details.insert(
+            "cupti_path".to_owned(),
+            serde_json::Value::from(path.display().to_string()),
+        );
+        warning
+    })
 }
 
 /// The target maps two CUDA majors and the Agent's libcupti picked one.

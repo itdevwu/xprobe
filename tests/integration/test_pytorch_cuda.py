@@ -229,6 +229,9 @@ def run_inner(xprobe: pathlib.Path) -> None:
         codes = warning_codes(result)
         assert "NVTX_ATTACHED_AFTER_START" in codes, codes
         assert ("CUPTI_AGENT_INJECTED" in codes) == (index == 0), codes
+        # PyTorch's own CUPTI has NVIDIA's cuptiSubscribe race in 12.1 to 12.3.
+        if metadata["cuda"] in {"12.1", "12.4", "12.6", "12.8"}:
+            assert ("CUPTI_SUBSCRIBE_MAY_CRASH" in codes) == (metadata["cuda"] == "12.1"), codes
 
     print(
         json.dumps(
