@@ -10,7 +10,7 @@ use xprobe_collector::cupti;
 use xprobe_core::{
     cupti_compat,
     inject::{self, BorrowedThread},
-    validate,
+    rocm, validate,
 };
 use xprobe_protocol::{
     ErrorCode, ProcessReport, ValidatedEndpoint, ValidationRequirements, Warning,
@@ -50,46 +50,7 @@ pub(crate) fn arm_cupti_capture(
             return cleanup_failed_arm(activation, request, failure);
         }
     };
-    if capture.stop_reason == cupti::CuptiStopReason::SubscriberConflict {
-        let failure = CommandFailure::new(
-            ErrorCode::CuptiNotAvailable,
-            "another CUPTI client holds the target's CUPTI subscriber",
-            true,
-        )
-        .with_hint(
-            "Nsight Systems, Nsight Compute, and cuda-gdb hold it while attached; torch.profiler keeps it after its first run unless the target set TEARDOWN_CUPTI=1",
-        );
-        return cleanup_failed_arm(activation, request, failure);
-    }
-    if capture.stop_reason == cupti::CuptiStopReason::GraphTraceUnavailable {
-        let failure = CommandFailure::new(
-            ErrorCode::CuptiNotAvailable,
-            "CUDA Graph tracing is unavailable in the target",
-            true,
-        )
-        .with_hint(
-            "start the target with CUDA_INJECTION64_PATH set to the xprobe CUPTI agent and XPROBE_CUPTI_GRAPH_TRACE=1; if it was, the target's stderr says why the Agent could not trace a graph",
-        );
-        return cleanup_failed_arm(activation, request, failure);
-    }
-    let nvtx_failure = match capture.stop_reason {
-        cupti::CuptiStopReason::NvtxUnavailable => Some((
-            "the CUPTI agent found no NVTX library it could attach in the target",
-            "the target has not loaded NVTX yet, or its NVTX v3 copies sit in libraries without a symbol table; restart it with NVTX_INJECTION64_PATH set to the xprobe CUPTI agent",
-        )),
-        cupti::CuptiStopReason::NvtxAttachFailed => Some((
-            "CUPTI refused to attach an NVTX library in the target",
-            "the target's stderr names the library and the CUPTI error; restart it with NVTX_INJECTION64_PATH set to the xprobe CUPTI agent",
-        )),
-        cupti::CuptiStopReason::NvtxOtherTool => Some((
-            "the target's NVTX_INJECTION64_PATH loads another NVTX tool, which owns its NVTX",
-            "restart the target without that tool, or with NVTX_INJECTION64_PATH set to the xprobe CUPTI agent",
-        )),
-        _ => None,
-    };
-    if let Some((message, hint)) = nvtx_failure {
-        let failure =
-            CommandFailure::new(ErrorCode::CuptiNotAvailable, message, true).with_hint(hint);
+    if let Some(failure) = stop_reason_failure(capture.stop_reason) {
         return cleanup_failed_arm(activation, request, failure);
     }
     if needs_nvtx && capture.nvtx_routing == cupti::NvtxRouting::Inactive {
@@ -104,7 +65,7 @@ pub(crate) fn arm_cupti_capture(
         let failure = CommandFailure::new(
             ErrorCode::CuptiNotAvailable,
             format!(
-                "CUPTI Agent did not enter active state after ARM: {:?}",
+                "the Agent did not enter active state after ARM: {:?}",
                 capture.state
             ),
             true,
@@ -114,10 +75,61 @@ pub(crate) fn arm_cupti_capture(
     Ok(Some(capture))
 }
 
+/// Why the Agent refused ARM, for the reasons with something to do about them.
+fn stop_reason_failure(reason: cupti::CuptiStopReason) -> Option<CommandFailure> {
+    let (message, hint) = match reason {
+        cupti::CuptiStopReason::SubscriberConflict => (
+            "another CUPTI client holds the target's CUPTI subscriber",
+            "Nsight Systems, Nsight Compute, and cuda-gdb hold it while attached; torch.profiler keeps it after its first run unless the target set TEARDOWN_CUPTI=1",
+        ),
+        cupti::CuptiStopReason::GraphTraceUnavailable => (
+            "CUDA Graph tracing is unavailable in the target",
+            "start the target with CUDA_INJECTION64_PATH set to the xprobe CUPTI agent and XPROBE_CUPTI_GRAPH_TRACE=1; if it was, the target's stderr says why the Agent could not trace a graph",
+        ),
+        cupti::CuptiStopReason::NvtxUnavailable => (
+            "the CUPTI agent found no NVTX library it could attach in the target",
+            "the target has not loaded NVTX yet, or its NVTX v3 copies sit in libraries without a symbol table; restart it with NVTX_INJECTION64_PATH set to the xprobe CUPTI agent",
+        ),
+        cupti::CuptiStopReason::NvtxAttachFailed => (
+            "CUPTI refused to attach an NVTX library in the target",
+            "the target's stderr names the library and the CUPTI error; restart it with NVTX_INJECTION64_PATH set to the xprobe CUPTI agent",
+        ),
+        cupti::CuptiStopReason::NvtxOtherTool => (
+            "the target's NVTX_INJECTION64_PATH loads another NVTX tool, which owns its NVTX",
+            "restart the target without that tool, or with NVTX_INJECTION64_PATH set to the xprobe CUPTI agent",
+        ),
+        cupti::CuptiStopReason::RocmSdkUnavailable => (
+            "the ROCm Agent could not load the target's rocprofiler-sdk",
+            "the target's stderr names the file and the error; usually the rocprofiler-sdk package of its ROCm release, or a library it needs such as libdw.so.1, is not installed in the target's environment",
+        ),
+        cupti::CuptiStopReason::RocmSdkRefused => (
+            "rocprofiler-sdk refused the ROCm Agent",
+            "the target's stderr says why; a process that is exiting accepts no tool",
+        ),
+        cupti::CuptiStopReason::RocmSdkInUse => (
+            "another tool in the target already initialized rocprofiler-sdk, which accepts no further tool before 1.4.1 (ROCm 10.1)",
+            "PyTorch and JAX builds for ROCm register one themselves; restart the target with ROCP_TOOL_LIBRARIES set to the ROCm Agent, which then joins together with theirs, or use ROCm 10.1 or later",
+        ),
+        cupti::CuptiStopReason::RocmUnknownApi => (
+            "the target's HIP has no runtime function of the selected name",
+            "check the spelling in hip:runtime_api:<name>; per-thread-stream variants such as hipLaunchKernel_spt go by the plain name",
+        ),
+        _ => return None,
+    };
+    let code = match reason {
+        cupti::CuptiStopReason::RocmUnknownApi => ErrorCode::InvalidEventSelector,
+        cupti::CuptiStopReason::RocmSdkUnavailable
+        | cupti::CuptiStopReason::RocmSdkRefused
+        | cupti::CuptiStopReason::RocmSdkInUse => ErrorCode::RocmNotAvailable,
+        _ => ErrorCode::CuptiNotAvailable,
+    };
+    Some(CommandFailure::new(code, message, true).with_hint(hint))
+}
+
 pub(crate) fn agent_busy_failure() -> CommandFailure {
     CommandFailure::new(
         ErrorCode::CuptiAgentBusy,
-        "the CUPTI Agent in the target is serving another xprobe session",
+        "the Agent in the target is serving another xprobe session",
         true,
     )
     .with_hint(
@@ -274,8 +286,28 @@ fn selected_major(
     Ok((target.major, warning))
 }
 
+impl CuptiActivation {
+    /// No Agent, or one another process started and owns.
+    const fn unmanaged(socket: Option<PathBuf>, subscribe_race_warning: Option<Warning>) -> Self {
+        Self {
+            socket,
+            managed: false,
+            injected: false,
+            borrowed_thread: BorrowedThread::Safe,
+            major: None,
+            agent_path: None,
+            cupti_path: None,
+            agent_major_warning: None,
+            subscribe_race_warning,
+        }
+    }
+}
+
+/// Load or start the Agent for a target: the ROCm one when `hip`, else the
+/// CUPTI one.
 pub(crate) fn prepare_cupti_activation(
     report: &ProcessReport,
+    hip: bool,
     requirements: &ValidationRequirements,
     request: &LiveMeasureRequest,
 ) -> Result<CuptiActivation, CommandFailure> {
@@ -287,36 +319,23 @@ pub(crate) fn prepare_cupti_activation(
                 true,
             ));
         }
-        return Ok(CuptiActivation {
-            socket: None,
-            managed: false,
-            injected: false,
-            borrowed_thread: BorrowedThread::Safe,
-            major: None,
-            agent_path: None,
-            cupti_path: None,
-            agent_major_warning: None,
-            subscribe_race_warning: None,
-        });
+        return Ok(CuptiActivation::unmanaged(None, None));
     }
     // Printed before the Agent subscribes: a crash leaves no result to
     // carry the warning.
-    let subscribe_race_warning = validate::subscribe_race_warning(report);
+    let subscribe_race_warning = if hip {
+        None
+    } else {
+        validate::subscribe_race_warning(report)
+    };
     if let Some(warning) = &subscribe_race_warning {
         eprintln!("xprobe: warning: {}", warning.message);
     }
     if let Some(socket) = request.cupti_socket.clone() {
-        return Ok(CuptiActivation {
-            socket: Some(socket),
-            managed: false,
-            injected: false,
-            borrowed_thread: BorrowedThread::Safe,
-            major: None,
-            agent_path: None,
-            cupti_path: None,
-            agent_major_warning: None,
+        return Ok(CuptiActivation::unmanaged(
+            Some(socket),
             subscribe_race_warning,
-        });
+        ));
     }
 
     let socket = std::env::temp_dir().join(format!(
@@ -324,7 +343,9 @@ pub(crate) fn prepare_cupti_activation(
         request.pid,
         std::process::id()
     ));
-    let selection = if report.cuda.xprobe_cupti_loaded {
+    let selection = if hip {
+        rocm_agent(report, request.agent_path.as_deref())?
+    } else if report.cuda.xprobe_cupti_loaded {
         let (major, major_warning) = selected_major(report, None)?;
         AgentSelection {
             path: PathBuf::new(),
@@ -336,7 +357,8 @@ pub(crate) fn prepare_cupti_activation(
         resolve_agent_path(report, request.agent_path.as_deref())?
     };
     eprintln!(
-        "xprobe: warning: activating the CUPTI agent modifies target PID {}{}{}",
+        "xprobe: warning: activating the {} agent modifies target PID {}{}{}",
+        if hip { "ROCm" } else { "CUPTI" },
         request.pid,
         selection
             .major
@@ -355,12 +377,23 @@ pub(crate) fn prepare_cupti_activation(
     })?;
     let activation = inject::activate(
         report,
+        if hip {
+            inject::AgentKind::Rocm
+        } else {
+            inject::AgentKind::Cupti
+        },
         &selection.path,
         &socket,
         record_capacity,
         request.timeout,
     )
-    .map_err(|error| CommandFailure::new(error.code(), error.to_string(), error.recoverable()))?;
+    .map_err(|error| {
+        let code = match error.code() {
+            ErrorCode::CuptiNotAvailable if hip => ErrorCode::RocmNotAvailable,
+            code => code,
+        };
+        CommandFailure::new(code, error.to_string(), error.recoverable())
+    })?;
     Ok(CuptiActivation {
         socket: Some(activation.socket_path),
         managed: true,
@@ -372,6 +405,51 @@ pub(crate) fn prepare_cupti_activation(
         agent_major_warning: selection.major_warning,
         subscribe_race_warning,
     })
+}
+
+/// The ROCm Agent to inject; none is needed when the target already has it.
+fn rocm_agent(
+    report: &ProcessReport,
+    configured: Option<&Path>,
+) -> Result<AgentSelection, CommandFailure> {
+    let selection = |path| AgentSelection {
+        path,
+        major: None,
+        cupti_path: None,
+        major_warning: None,
+    };
+    if rocm::agent_loaded(report) {
+        return Ok(selection(PathBuf::new()));
+    }
+    if let Some(path) = configured
+        .map(Path::to_owned)
+        .or_else(|| std::env::var_os("XPROBE_ROCM_AGENT_PATH").map(PathBuf::from))
+    {
+        return Ok(selection(path));
+    }
+    let executable = std::env::current_exe().map_err(|error| {
+        CommandFailure::new(
+            ErrorCode::RocmNotAvailable,
+            format!("failed to locate xprobe executable: {error}"),
+            true,
+        )
+    })?;
+    let parent = executable
+        .parent()
+        .expect("executable has a parent directory");
+    ["../lib/xprobe/rocm", "../libexec/xprobe/rocm", "rocm"]
+        .iter()
+        .map(|directory| parent.join(directory).join(rocm::AGENT_LIBRARY))
+        .chain([PathBuf::from("build/rocm").join(rocm::AGENT_LIBRARY)])
+        .find(|path| path.is_file())
+        .map(selection)
+        .ok_or_else(|| {
+            CommandFailure::new(
+                ErrorCode::RocmNotAvailable,
+                "the ROCm agent was not found; build it from rocm/ and pass --agent or set XPROBE_ROCM_AGENT_PATH",
+                true,
+            )
+        })
 }
 
 pub(crate) fn resolve_agent_path(

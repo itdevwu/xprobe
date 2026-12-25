@@ -1,7 +1,7 @@
 use xprobe_protocol::{
-    AgentActivation, ElfObjectKind, EndpointSource, EventType, HostProbeKind, MatchPolicy,
-    MemcpyKind, PolicyRecommendationReason, ProcessMapping, ResolvedLinuxSelector, ResolvedProbe,
-    SchemaVersion, TargetIdentity, ValidatedEndpoint,
+    AgentActivation, ElfObjectKind, EndpointSource, ErrorCode, EventType, HostProbeKind,
+    MatchPolicy, MemcpyKind, PolicyRecommendationReason, ProcessMapping, ProcessReport,
+    ResolvedLinuxSelector, ResolvedProbe, SchemaVersion, TargetIdentity, ValidatedEndpoint,
 };
 
 use super::{
@@ -652,4 +652,76 @@ fn accepts_api_to_kernel_when_normalized_agent_is_available() {
         result.issues,
         Vec::<xprobe_protocol::ValidationIssue>::new()
     );
+}
+
+#[test]
+fn hip_selectors_need_a_hip_target_with_rocprofiler_sdk() {
+    let directory = std::env::temp_dir().join(format!("xprobe-validate-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut report = inspect::run(std::process::id()).unwrap();
+    let check = |report: &ProcessReport, from: &str, to: &str| {
+        let result = run(report, from, to, "exact", None).unwrap();
+        let warnings = result
+            .warnings
+            .iter()
+            .map(|warning| warning.code.clone())
+            .collect::<Vec<_>>();
+        (
+            result
+                .issues
+                .iter()
+                .map(|issue| issue.code)
+                .collect::<Vec<_>>(),
+            warnings,
+            result.requirements.agent_activation,
+        )
+    };
+    let kernels = ("hip:kernel_start", "hip:kernel_end");
+    let api = (
+        "hip:runtime_api:hipMalloc:entry",
+        "hip:runtime_api:hipMalloc:exit",
+    );
+    assert_eq!(
+        check(&report, kernels.0, kernels.1).0,
+        [ErrorCode::RocmNotAvailable]
+    );
+    for library in ["libamdhip64.so.7.2.70204", "libhsa-runtime64.so.1.18.70204"] {
+        report
+            .loaded_libraries
+            .push(directory.join(library).display().to_string());
+    }
+    // The target's loader may still find an SDK that is not beside HIP.
+    let (issues, warnings, _) = check(&report, api.0, api.1);
+    assert!(issues.is_empty(), "{issues:?}");
+    assert!(warnings.contains(&"ROCM_SDK_NOT_FOUND".to_owned()));
+    std::fs::write(directory.join("librocprofiler-sdk.so.1"), "").unwrap();
+
+    // An SDK of unknown version may miss kernels; HIP calls are not affected.
+    let (issues, warnings, activation) = check(&report, kernels.0, kernels.1);
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(activation, AgentActivation::InjectionRequired);
+    let missed = "ROCM_EXISTING_QUEUES_MISSED".to_owned();
+    assert!(warnings.contains(&missed));
+    let (issues, warnings, _) = check(&report, api.0, api.1);
+    assert!(issues.is_empty() && !warnings.contains(&missed));
+
+    // The Agent joined at startup.
+    report
+        .loaded_libraries
+        .push("/opt/xprobe/libxprobe-rocm.so".to_owned());
+    let (issues, warnings, activation) = check(&report, kernels.0, kernels.1);
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(activation, AgentActivation::AlreadyLoaded);
+    assert!(!warnings.contains(&missed));
+    assert!(warnings.contains(&"ROCM_AGENT_ALREADY_LOADED".to_owned()));
+
+    assert_eq!(
+        run(&report, api.0, "cuda:kernel_start", "first-after", None)
+            .unwrap()
+            .issues[0]
+            .code,
+        ErrorCode::InvalidEventSelector
+    );
+    assert!(run(&report, "hip:memset_start", "hip:memset_end", "exact", None).is_err());
+    std::fs::remove_dir_all(&directory).unwrap();
 }

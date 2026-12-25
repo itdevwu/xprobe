@@ -568,7 +568,10 @@ fn pair_key(event: &Event) -> Option<(PairKey, bool)> {
 }
 
 fn is_gpu_activity(event: &Event) -> bool {
-    event.source == EventSource::CuptiActivity
+    matches!(
+        event.source,
+        EventSource::CuptiActivity | EventSource::RocprofilerBuffer
+    )
 }
 
 /// Timestamps in the same group compare directly: CUPTI timestamps
@@ -622,6 +625,8 @@ const fn category(event: &Event) -> &'static str {
             _ => "cuda.api",
         },
         EventSource::CuptiActivity => "cuda.activity",
+        EventSource::RocprofilerCallback => "hip.api",
+        EventSource::RocprofilerBuffer => "hip.activity",
         EventSource::Marker => "marker",
     }
 }
@@ -806,6 +811,37 @@ mod tests {
             1
         );
         assert_eq!(with_phase(&trace, "i").len(), 0);
+    }
+
+    #[test]
+    fn places_hip_activity_like_cuda_activity() {
+        let cuda = [
+            api(0, true, 1_000, 42),
+            api(1, false, 3_000, 42),
+            kernel(2, true, 5_000, 7, 42),
+            kernel(3, false, 6_000, 7, 42),
+            kernel(4, true, 9_000, 7, 43),
+            kernel(5, false, 9_500, 7, 43),
+        ];
+        let mut hip = cuda.clone();
+        for event in &mut hip {
+            event.source = if event.source == EventSource::CuptiActivity {
+                EventSource::RocprofilerBuffer
+            } else {
+                EventSource::RocprofilerCallback
+            };
+        }
+        let places = |events: &[Event]| {
+            trace(events, true)["traceEvents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| {
+                    ["ph", "name", "pid", "tid", "ts", "dur"].map(|field| event[field].clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(places(&hip), places(&cuda));
     }
 
     #[test]

@@ -139,7 +139,7 @@ pub fn analyze(
         u64::try_from(groups.len()).map_err(|_| GpuAggregateError::CountOverflow)?;
     let groups = groups
         .into_iter()
-        .map(protocol_group)
+        .map(|group| protocol_group(group, crate::rocm::is_hip_selector(&request.start_selector)))
         .collect::<Result<Vec<_>, _>>()?;
     let quality = quality(&groups);
     Ok(AggregateInventoryResult {
@@ -243,11 +243,19 @@ const fn memcpy_kind_rank(kind: Option<&MemcpyKind>) -> u8 {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn protocol_group(group: RawGpuAggregateGroup) -> Result<AggregateGroup, GpuAggregateError> {
+fn protocol_group(
+    group: RawGpuAggregateGroup,
+    rocm: bool,
+) -> Result<AggregateGroup, GpuAggregateError> {
     if group.count == 0 {
         return Err(GpuAggregateError::EmptyGroup);
     }
-    let (start_selector_hint, end_selector_hint) = selector_hints(&group)?;
+    let (mut start_selector_hint, mut end_selector_hint) = selector_hints(&group)?;
+    if rocm {
+        for hint in [&mut start_selector_hint, &mut end_selector_hint] {
+            *hint = hint.replacen("cuda:", crate::rocm::SELECTOR_PREFIX, 1);
+        }
+    }
     Ok(AggregateGroup {
         activity: group.activity,
         name: group.name,

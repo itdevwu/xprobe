@@ -43,6 +43,11 @@ const FEATURE_NVTX_TABLE: u32 = 1 << 10;
 const FEATURE_NVTX_ATTACHED: u32 = 1 << 11;
 const FEATURE_CLOCK_TABLE: u32 = 1 << 12;
 const FEATURE_KERNEL_RESOURCES: u32 = 1 << 13;
+/// The ROCm Agent sent the capture.
+const FEATURE_ROCM: u32 = 1 << 14;
+const FEATURE_ROCM_QUEUES_MISSED: u32 = 1 << 15;
+const FEATURE_ROCM_UNFINISHED: u32 = 1 << 16;
+const FEATURE_ROCM_UNNAMED: u32 = 1 << 17;
 const CLOCK_TABLE_SIZE: usize = 16;
 /// NVTX table: domain count, entry size, unnamed-range count, then entries.
 const NVTX_TABLE_HEADER: usize = 24;
@@ -144,7 +149,11 @@ const SUPPORTED_FEATURES: u32 = FEATURE_DEVICE_TABLE
     | FEATURE_NVTX_TABLE
     | FEATURE_NVTX_ATTACHED
     | FEATURE_CLOCK_TABLE
-    | FEATURE_KERNEL_RESOURCES;
+    | FEATURE_KERNEL_RESOURCES
+    | FEATURE_ROCM
+    | FEATURE_ROCM_QUEUES_MISSED
+    | FEATURE_ROCM_UNFINISHED
+    | FEATURE_ROCM_UNNAMED;
 const UNKNOWN_U32: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +336,8 @@ pub struct CuptiCapture {
     pub record_offset: u64,
     pub state: CuptiCaptureState,
     pub stop_reason: CuptiStopReason,
+    /// Set when the ROCm Agent made the capture.
+    pub rocm: Option<RocmCaptureGaps>,
     pub record_capacity: u64,
     pub observed_records: u64,
     pub agent_dropped_records: u64,
@@ -341,6 +352,17 @@ pub struct CuptiCapture {
     pub devices: Vec<xprobe_protocol::CudaDevice>,
     pub events: Vec<Event>,
     pub aggregate_groups: Vec<CuptiAggregateGroup>,
+}
+
+/// What a ROCm capture knows it lacks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RocmCaptureGaps {
+    /// Kernels on HSA queues that existed before the Agent.
+    pub queues_missed: bool,
+    /// Kernels or copies still running 1 s after STOP.
+    pub unfinished: bool,
+    /// The names of some kernels, recorded as `unknown_kernel`.
+    pub unnamed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,6 +400,14 @@ pub enum CuptiStopReason {
     NvtxAttachFailed,
     /// `NVTX_INJECTION64_PATH` loads another NVTX tool.
     NvtxOtherTool,
+    /// ROCm: the target's ROCm has no usable rocprofiler-sdk.
+    RocmSdkUnavailable,
+    /// ROCm: rocprofiler-sdk refused the Agent's configuration.
+    RocmSdkRefused,
+    /// ROCm: another tool initialized a rocprofiler-sdk that takes no more.
+    RocmSdkInUse,
+    /// ROCm: no HIP function has a selected name.
+    RocmUnknownApi,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -568,8 +598,9 @@ impl fmt::Display for CuptiSnapshotError {
             Self::Write(source) => write!(formatter, "failed to request CUPTI snapshot: {source}"),
             Self::Read(source) => write!(formatter, "failed to read CUPTI snapshot: {source}"),
             Self::Decode(source) => write!(formatter, "failed to decode CUPTI snapshot: {source}"),
-            Self::SessionBusy => formatter
-                .write_str("the CUPTI Agent in the target is serving another xprobe session"),
+            Self::SessionBusy => {
+                formatter.write_str("the Agent in the target is serving another xprobe session")
+            }
         }
     }
 }

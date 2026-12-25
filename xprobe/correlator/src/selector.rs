@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use regex::Regex;
 use xprobe_protocol::{
-    ActivityBoundary, Event, EventType, HostProbeKind, MemcpyKind, activity_boundary,
+    ActivityBoundary, Event, EventType, HostProbeKind, MemcpyKind, activity_boundary, is_rocm_event,
 };
 
 use super::{MeasureError, policies::correlation_key};
@@ -36,14 +36,18 @@ pub(super) enum Selector {
     },
     LaunchApi {
         event_type: EventType,
+        rocm: bool,
     },
     Kernel {
         event_type: EventType,
         name: Option<Regex>,
+        /// `hip:` rather than `cuda:`.
+        rocm: bool,
     },
     Memcpy {
         event_type: EventType,
         kind: Option<MemcpyKind>,
+        rocm: bool,
     },
     Memset {
         event_type: EventType,
@@ -89,9 +93,9 @@ impl Selector {
             return Self::parse_python(text);
         }
         let fields: Vec<&str> = text.splitn(3, ':').collect();
-        if fields.first() != Some(&"cuda") || fields.len() < 2 {
+        if !matches!(fields.first(), Some(&"cuda" | &"hip")) || fields.len() < 2 {
             return Err(MeasureError::InvalidSelector(
-                "completed captures require a uprobe:, syscall:, tracepoint:, python:, or cuda: selector"
+                "completed captures require a uprobe:, syscall:, tracepoint:, python:, cuda:, or hip: selector"
                     .to_owned(),
             ));
         }
@@ -100,9 +104,13 @@ impl Selector {
             "launch_api" => Self::parse_launch(&fields),
             "kernel_start" | "kernel_end" => Self::parse_kernel(&fields),
             "memcpy_start" | "memcpy_end" => Self::parse_memcpy(&fields),
-            "memset_start" | "memset_end" => Self::parse_memset(text, &fields),
-            "graph_start" | "graph_end" => Self::parse_graph(text, &fields),
-            "nvtx_range_start" | "nvtx_range_end" => Self::parse_nvtx(&fields),
+            "memset_start" | "memset_end" if fields[0] == "cuda" => {
+                Self::parse_memset(text, &fields)
+            }
+            "graph_start" | "graph_end" if fields[0] == "cuda" => Self::parse_graph(text, &fields),
+            "nvtx_range_start" | "nvtx_range_end" if fields[0] == "cuda" => {
+                Self::parse_nvtx(&fields)
+            }
             event => Err(MeasureError::InvalidSelector(format!(
                 "event {event:?} is not present in completed CUPTI captures"
             ))),
@@ -178,24 +186,36 @@ impl Selector {
                 ));
             }
         };
+        let domain = match (fields[0], fields[1]) {
+            ("hip", "runtime_api") => xprobe_protocol::HIP_RUNTIME_API,
+            ("hip", _) => {
+                return Err(MeasureError::InvalidSelector(
+                    "HIP has no driver_api; use hip:runtime_api".to_owned(),
+                ));
+            }
+            (_, domain) => domain,
+        };
         Ok(Self::Api {
             event_type,
-            domain: fields[1].to_owned(),
+            domain: domain.to_owned(),
             name: fields[2].to_owned(),
         })
     }
 
     fn parse_launch(fields: &[&str]) -> Result<Self, MeasureError> {
         let event_type = match fields {
-            ["cuda", "launch_api", "entry"] => EventType::CudaApiEntry,
-            ["cuda", "launch_api", "exit"] => EventType::CudaApiExit,
+            ["cuda" | "hip", "launch_api", "entry"] => EventType::CudaApiEntry,
+            ["cuda" | "hip", "launch_api", "exit"] => EventType::CudaApiExit,
             _ => {
                 return Err(MeasureError::InvalidSelector(
                     "CUDA launch selector must be cuda:launch_api:<entry|exit>".to_owned(),
                 ));
             }
         };
-        Ok(Self::LaunchApi { event_type })
+        Ok(Self::LaunchApi {
+            event_type,
+            rocm: fields[0] == "hip",
+        })
     }
 
     fn parse_syscall(text: &str) -> Result<Self, MeasureError> {
@@ -286,7 +306,11 @@ impl Selector {
                 })?)
             }
         };
-        Ok(Self::Kernel { event_type, name })
+        Ok(Self::Kernel {
+            event_type,
+            name,
+            rocm: fields[0] == "hip",
+        })
     }
 
     fn parse_memcpy(fields: &[&str]) -> Result<Self, MeasureError> {
@@ -317,7 +341,11 @@ impl Selector {
                 })
             }
         };
-        Ok(Self::Memcpy { event_type, kind })
+        Ok(Self::Memcpy {
+            event_type,
+            kind,
+            rocm: fields[0] == "hip",
+        })
     }
 
     fn parse_memset(text: &str, fields: &[&str]) -> Result<Self, MeasureError> {
@@ -390,6 +418,21 @@ impl Selector {
     }
 
     pub(super) fn matches(&self, event: &Event) -> bool {
+        self.runtime_matches(event) && self.event_matches(event)
+    }
+
+    /// `cuda:` selects only CUDA events and `hip:` only ROCm ones. An API
+    /// selector tells them apart by its domain.
+    fn runtime_matches(&self, event: &Event) -> bool {
+        match self {
+            Self::LaunchApi { rocm, .. }
+            | Self::Kernel { rocm, .. }
+            | Self::Memcpy { rocm, .. } => is_rocm_event(event) == *rocm,
+            _ => true,
+        }
+    }
+
+    fn event_matches(&self, event: &Event) -> bool {
         match self {
             Self::Host {
                 event_type,
@@ -418,13 +461,15 @@ impl Selector {
                 event.event_type == *event_type
                     && cuda_api(event) == Some((domain.as_str(), name.as_str()))
             }
-            Self::LaunchApi { event_type } => {
+            Self::LaunchApi { event_type, .. } => {
                 event.event_type == *event_type
                     && cuda_api(event).is_some_and(|(domain, name)| {
                         xprobe_protocol::is_cuda_launch_api(domain, name)
                     })
             }
-            Self::Kernel { event_type, name } => {
+            Self::Kernel {
+                event_type, name, ..
+            } => {
                 event.event_type == *event_type
                     && name.as_ref().is_none_or(|pattern| {
                         event
@@ -465,7 +510,9 @@ impl Selector {
                         .and_then(serde_json::Value::as_str)
                         == Some("python")
             }
-            Self::Memcpy { event_type, kind } => {
+            Self::Memcpy {
+                event_type, kind, ..
+            } => {
                 event.event_type == *event_type
                     && kind.as_ref().is_none_or(|kind| {
                         event

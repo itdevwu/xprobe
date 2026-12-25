@@ -546,6 +546,25 @@ pub(crate) fn single_edge_plan(request: &LiveMeasureRequest) -> Result<LivePlan,
     })
 }
 
+/// Whether the endpoints are AMD GPU ones. One Agent serves a capture, so they
+/// cannot be mixed with CUDA's.
+fn uses_hip(endpoints: &[ValidatedEndpoint]) -> Result<bool, CommandFailure> {
+    let uses = |prefix: &str| {
+        endpoints
+            .iter()
+            .any(|endpoint| endpoint.selector.starts_with(prefix))
+    };
+    let hip = uses(xprobe_core::rocm::SELECTOR_PREFIX);
+    if hip && uses("cuda:") {
+        return Err(CommandFailure::new(
+            ErrorCode::InvalidEventSelector,
+            xprobe_core::validate::MIXED_RUNTIMES,
+            true,
+        ));
+    }
+    Ok(hip)
+}
+
 /// Arm CUPTI and attach host collectors for a validated plan.
 pub(crate) fn start_live_collection(
     plan: LivePlan,
@@ -561,7 +580,8 @@ pub(crate) fn start_live_collection(
     // Read before anything touches the target, so a failure leaves nothing
     // to clean up; the anchor maps clocks, not a moment of the capture.
     let wall_clock_start = clock_anchor()?;
-    let activation = prepare_cupti_activation(&report, &requirements, request)?;
+    let hip = uses_hip(&endpoints)?;
+    let activation = prepare_cupti_activation(&report, hip, &requirements, request)?;
     let arm_config = cupti_arm_config(
         &endpoints,
         &requirements,

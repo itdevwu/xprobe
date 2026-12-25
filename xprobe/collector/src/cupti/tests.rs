@@ -533,10 +533,10 @@ fn places_activity_running_at_stop_after_its_streams_last_end() {
 #[test]
 fn rejects_unknown_feature_flags() {
     let mut bytes = capture(&[]);
-    bytes[20..24].copy_from_slice(&16384_u32.to_le_bytes());
+    bytes[20..24].copy_from_slice(&(1_u32 << 31).to_le_bytes());
     assert_eq!(
         decode_capture(&bytes, "xp_test"),
-        Err(CuptiDecodeError::UnsupportedFeatureFlags(16384))
+        Err(CuptiDecodeError::UnsupportedFeatureFlags(1 << 31))
     );
 }
 
@@ -1010,4 +1010,37 @@ fn encodes_incremental_snapshot_offset() {
 
     assert_eq!(u64::from_ne_bytes(control[24..32].try_into().unwrap()), 42);
     assert!(control[32..].iter().all(|byte| *byte == 0));
+}
+
+#[test]
+fn rocm_captures_name_their_source_and_api_domain() {
+    let mut api = record(1, 100, 9, "hipLaunchKernel");
+    api[36..40].copy_from_slice(&2_u32.to_le_bytes());
+    let mut bytes = transfer_capture(&[api, record(3, 120, 9, "_Z6kernelPf")]);
+    let features = super::FEATURE_HOST_MONOTONIC_TIMESTAMPS
+        | super::FEATURE_TRANSFER_RECORDS
+        | super::FEATURE_ROCM
+        | super::FEATURE_ROCM_QUEUES_MISSED
+        | super::FEATURE_ROCM_UNNAMED;
+    bytes[20..24].copy_from_slice(&features.to_le_bytes());
+    let decoded = decode_capture(&bytes, "xp_test").unwrap();
+    let gaps = decoded.rocm.unwrap();
+    assert!(gaps.queues_missed && gaps.unnamed && !gaps.unfinished);
+    assert_eq!(decoded.events[0].source, EventSource::RocprofilerCallback);
+    assert_eq!(
+        decoded.events[0].attributes["cuda_api_domain"],
+        xprobe_protocol::HIP_RUNTIME_API
+    );
+    assert_eq!(decoded.events[1].source, EventSource::RocprofilerBuffer);
+
+    bytes[20..24].copy_from_slice(
+        &(super::FEATURE_HOST_MONOTONIC_TIMESTAMPS | super::FEATURE_TRANSFER_RECORDS).to_le_bytes(),
+    );
+    let decoded = decode_capture(&bytes, "xp_test").unwrap();
+    assert_eq!(decoded.rocm, None);
+    assert_eq!(decoded.events[0].source, EventSource::CuptiCallback);
+    assert_eq!(
+        decoded.events[0].attributes["cuda_api_domain"],
+        "runtime_api"
+    );
 }

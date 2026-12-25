@@ -11,6 +11,7 @@ use crate::{
     cupti_compat,
     inspect::{self, InspectError},
     resolve::ResolveError,
+    rocm,
     usdt::UsdtError,
 };
 
@@ -196,9 +197,10 @@ pub fn run(
     let needs_graph_trace = start.kind.needs_graph_trace() || end.kind.needs_graph_trace();
     let needs_cupti = needs_cupti_callback || needs_cupti_activity;
     let needs_clock_alignment = start.kind.uses_host_clock() != end.kind.uses_host_clock();
+    let hip = rocm::is_hip_selector(start_selector) || rocm::is_hip_selector(end_selector);
     let agent_activation = if !needs_cupti {
         AgentActivation::NotRequired
-    } else if report.cuda.xprobe_cupti_loaded {
+    } else if hip && rocm::agent_loaded(report) || !hip && report.cuda.xprobe_cupti_loaded {
         AgentActivation::AlreadyLoaded
     } else if needs_graph_trace {
         AgentActivation::StartupRequired
@@ -228,17 +230,21 @@ pub fn run(
         &mut issues,
         &mut warnings,
     );
-    check_cupti_compatibility(
-        report,
-        agent,
-        &requirements,
-        needs_graph_trace,
-        &mut issues,
-        &mut warnings,
-    );
+    if hip {
+        check_rocm(report, &start, &end, &mut issues, &mut warnings);
+    } else {
+        check_cupti_compatibility(
+            report,
+            agent,
+            &requirements,
+            needs_graph_trace,
+            &mut issues,
+            &mut warnings,
+        );
+    }
     check_graph_mix(&start, &end, &mut issues);
     if requirements.agent_activation == AgentActivation::AlreadyLoaded {
-        warnings.extend(loaded_agent(report));
+        warnings.extend(loaded_agent(report, hip));
     }
     check_policy(&start, &end, match_policy, &mut issues, &mut warnings);
     let policy_recommendation = recommend_policy(&start, &end);
@@ -302,6 +308,71 @@ fn recommend_policy(start: &Endpoint, end: &Endpoint) -> PolicyRecommendation {
         reason,
         compatible_policies,
     }
+}
+
+/// Whether the target is a HIP process whose ROCm has a rocprofiler-sdk, and
+/// what that SDK will miss when the Agent joins late.
+/// Why `cuda:` and `hip:` endpoints are refused together: each needs its own
+/// Agent, and a capture has one.
+pub const MIXED_RUNTIMES: &str = "cuda: and hip: endpoints cannot share a measurement";
+
+fn check_rocm(
+    report: &ProcessReport,
+    start: &Endpoint,
+    end: &Endpoint,
+    issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<Warning>,
+) {
+    let cuda = |endpoint: &Endpoint| endpoint.public.selector.starts_with("cuda:");
+    if cuda(start) || cuda(end) {
+        issues.push(issue(
+            ErrorCode::InvalidEventSelector,
+            MIXED_RUNTIMES.to_owned(),
+        ));
+    }
+    if !rocm::hip_loaded(report) {
+        issues.push(issue(
+            ErrorCode::RocmNotAvailable,
+            "the target has not loaded libamdhip64, the HIP runtime".to_owned(),
+        ));
+        return;
+    }
+    if rocm::sdk_library(report).is_none() && !rocm::agent_loaded(report) {
+        warnings.push(warning(
+            "ROCM_SDK_NOT_FOUND",
+            "no librocprofiler-sdk.so.1 beside the target's ROCm libraries; unless its loader finds one elsewhere, measure fails with ROCM_NOT_AVAILABLE. Install the rocprofiler-sdk package of the target's ROCm release (7.0 or later) in the target's environment",
+        ));
+    }
+    warnings.push(rocm_experimental_warning());
+    if rocm::sdk_may_be_in_use(report) {
+        warnings.push(warning(
+            "ROCM_SDK_IN_USE",
+            "the target already loaded rocprofiler-sdk, probably for another tool such as PyTorch's or JAX's profiler; before 1.4.1 (ROCm 10.1) the SDK then refuses the ROCm Agent. Starting the target with ROCP_TOOL_LIBRARIES set to the ROCm Agent lets both in",
+        ));
+    }
+    if (start.kind.needs_activity() || end.kind.needs_activity())
+        && rocm::may_miss_existing_queues(report) != Some(false)
+    {
+        warnings.push(rocm_queues_warning());
+    }
+}
+
+#[must_use]
+pub fn rocm_experimental_warning() -> Warning {
+    warning(
+        "ROCM_SUPPORT_EXPERIMENTAL",
+        "the ROCm Agent has not been tested on an AMD GPU; check the results against rocprofv3",
+    )
+}
+
+/// Kernels on HSA queues the target made before the Agent joined may be
+/// missing.
+#[must_use]
+pub fn rocm_queues_warning() -> Warning {
+    warning(
+        "ROCM_EXISTING_QUEUES_MISSED",
+        "rocprofiler-sdk before 1.5.2 (ROCm 10.3) traces kernels only on HSA queues created after it loads, and HIP creates its queues early and reuses them, so kernels and copies of a target that was already running may be missing. HIP calls are unaffected. Start the target with ROCP_TOOL_ATTACH=1 (ROCm 7.1 or later), or with ROCP_TOOL_LIBRARIES set to the ROCm Agent, to see every queue",
+    )
 }
 
 fn check_cupti_compatibility(
@@ -429,6 +500,10 @@ fn check_collectability(endpoint: &Endpoint, name: &str, issues: &mut Vec<Valida
     }
 }
 
+fn hip_endpoints(start: &Endpoint, end: &Endpoint) -> bool {
+    rocm::is_hip_selector(&start.public.selector) || rocm::is_hip_selector(&end.public.selector)
+}
+
 fn check_capabilities(
     report: &ProcessReport,
     start: &Endpoint,
@@ -473,7 +548,11 @@ fn check_capabilities(
     match requirements.agent_activation {
         AgentActivation::InjectionRequired => warnings.push(warning(
             "TARGET_PROCESS_WILL_BE_MODIFIED",
-            "measure must inject the xprobe CUPTI agent into the target process",
+            if hip_endpoints(start, end) {
+                "measure must inject the xprobe ROCm agent into the target process"
+            } else {
+                "measure must inject the xprobe CUPTI agent into the target process"
+            },
         )),
         AgentActivation::StartupRequired => issues.push(issue(
             ErrorCode::CuptiAgentNotLoaded,
@@ -514,13 +593,14 @@ fn check_capabilities(
         requirements.agent_activation,
         AgentActivation::NotRequired | AgentActivation::AlreadyLoaded
     ) {
-        if requirements.needs_cupti_callback && !report.capabilities.cuda_callback {
+        let hip = hip_endpoints(start, end);
+        if requirements.needs_cupti_callback && !hip && !report.capabilities.cuda_callback {
             issues.push(issue(
                 ErrorCode::CuptiNotAvailable,
                 "CUPTI callback collection is unavailable for the target".to_owned(),
             ));
         }
-        if requirements.needs_cupti_activity && !report.capabilities.cuda_activity {
+        if requirements.needs_cupti_activity && !hip && !report.capabilities.cuda_activity {
             issues.push(issue(
                 ErrorCode::CuptiNotAvailable,
                 "CUPTI activity collection is unavailable for the target".to_owned(),
@@ -712,7 +792,7 @@ fn check_selector_breadth(endpoint: &Endpoint, name: &str, warnings: &mut Vec<Wa
     if broad_kernel {
         warnings.push(warning(
             "BROAD_EVENT_SELECTOR",
-            &format!("{name} selector matches every CUDA kernel activity"),
+            &format!("{name} selector matches every GPU kernel activity"),
         ));
     }
 }
@@ -726,19 +806,29 @@ fn issue(code: ErrorCode, message: String) -> ValidationIssue {
     }
 }
 
-/// What an Agent loaded by an earlier measure leaves in the target.
-fn loaded_agent(report: &ProcessReport) -> Option<Warning> {
+/// What a loaded Agent leaves in the target.
+fn loaded_agent(report: &ProcessReport, hip: bool) -> Option<Warning> {
+    let (library, code, message) = if hip {
+        (
+            rocm::AGENT_LIBRARY,
+            "ROCM_AGENT_ALREADY_LOADED",
+            "the target holds the ROCm Agent, from an earlier measure or ROCP_TOOL_LIBRARIES; it stays mapped until the target exits, with its tracing off between captures, and keeps its last capture's record buffers (200 bytes per --max-events record, twice for triggers) until the next capture",
+        )
+    } else {
+        (
+            "libxprobe-cupti.so",
+            "CUPTI_AGENT_ALREADY_LOADED",
+            "an earlier measure loaded the CUPTI Agent; it stays mapped until the target exits, with CUPTI callbacks and activity off between captures, and keeps its last capture's record buffers (200 bytes per --max-events record, twice for triggers) until the next capture",
+        )
+    };
     let mapped = report.loaded_libraries.iter().find(|path| {
         Path::new(path.strip_suffix(" (deleted)").unwrap_or(path))
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("libxprobe-cupti.so"))
+            .is_some_and(|name| name.starts_with(library))
     })?;
     let path = mapped.strip_suffix(" (deleted)").unwrap_or(mapped);
-    let mut warning = warning(
-        "CUPTI_AGENT_ALREADY_LOADED",
-        "an earlier measure loaded the CUPTI Agent; it stays mapped until the target exits, with CUPTI callbacks and activity off between captures, and keeps its last capture's record buffers (200 bytes per --max-events record, twice for triggers) until the next capture",
-    );
+    let mut warning = warning(code, message);
     warning
         .details
         .insert("agent_path".to_owned(), serde_json::Value::from(path));
@@ -755,8 +845,13 @@ fn loaded_agent(report: &ProcessReport) -> Option<Warning> {
 #[must_use]
 pub fn kernel_selector_warnings(selector: &str) -> Vec<Warning> {
     let Some(pattern) = selector
-        .strip_prefix("cuda:kernel_start:name~")
-        .or_else(|| selector.strip_prefix("cuda:kernel_end:name~"))
+        .strip_prefix("cuda:")
+        .or_else(|| selector.strip_prefix(rocm::SELECTOR_PREFIX))
+        .and_then(|event| {
+            event
+                .strip_prefix("kernel_start:name~")
+                .or_else(|| event.strip_prefix("kernel_end:name~"))
+        })
     else {
         return Vec::new();
     };

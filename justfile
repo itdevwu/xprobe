@@ -107,6 +107,10 @@ test-rocm-agent base=rocm_image flags="-O2": (rocm-test-image base)
     docker run --rm --security-opt seccomp=unconfined -v "$PWD:/workspace:ro" -w /workspace \
       "xprobe-rocm-test:$(echo "{{base}}" | tr -c 'A-Za-z0-9.\n' -)" rocm/tests/run-agent-test.sh {{flags}}
 
+# Inject the ROCm Agent into a process already using a real HIP runtime.
+test-rocm-inject-live base=rocm_image: build (rocm-test-image base)
+    python3 tests/integration/test_rocm_inject.py "xprobe-rocm-test:$(echo "{{base}}" | tr -c 'A-Za-z0-9.\n' -)"
+
 test-injection-live: build
     python3 tests/integration/test_inject.py "{{cuda13_devel_image}}"
 

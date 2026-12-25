@@ -12,6 +12,10 @@ pub enum EventSource {
     Ebpf,
     CuptiCallback,
     CuptiActivity,
+    /// A HIP Runtime call, reported by rocprofiler-sdk.
+    RocprofilerCallback,
+    /// AMD GPU activity, reported by rocprofiler-sdk.
+    RocprofilerBuffer,
     Marker,
 }
 
@@ -233,10 +237,36 @@ pub const CUDA_LAUNCH_APIS: [(&str, &str); 6] = [
     ("driver_api", "cuLaunchCooperativeKernel"),
 ];
 
-/// Whether a CUDA API call launches a kernel, including the `_ptsz`
+/// API domain of HIP Runtime calls, as `runtime_api` is CUDA's.
+pub const HIP_RUNTIME_API: &str = "hip_runtime_api";
+/// What `hip:launch_api` resolves to.
+pub const HIP_LAUNCH_API: &str = "hip_launch_api";
+
+/// Whether a HIP Runtime function launches kernels: `hipLaunchKernel`,
+/// `hipModuleLaunchKernel`, `hipExtLaunchKernel`, their cooperative and
+/// multi-device forms, and `hipLaunchByPtr`. By shape rather than by list,
+/// since ROCm releases add variants.
+fn is_hip_launch_api(name: &str) -> bool {
+    name == "hipLaunchByPtr"
+        || (name.starts_with("hip") && name.contains("Launch") && name.contains("Kernel"))
+}
+
+/// Whether an event is a HIP call or AMD GPU activity.
+#[must_use]
+pub fn is_rocm_event(event: &Event) -> bool {
+    matches!(
+        event.source,
+        EventSource::RocprofilerCallback | EventSource::RocprofilerBuffer
+    )
+}
+
+/// Whether a CUDA or HIP API call launches a kernel, including CUDA's `_ptsz`
 /// per-thread default stream variants.
 #[must_use]
 pub fn is_cuda_launch_api(domain: &str, name: &str) -> bool {
+    if domain == HIP_RUNTIME_API {
+        return is_hip_launch_api(name);
+    }
     let name = name.strip_suffix("_ptsz").unwrap_or(name);
     CUDA_LAUNCH_APIS
         .iter()
