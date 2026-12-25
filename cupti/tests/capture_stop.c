@@ -276,6 +276,20 @@ static void cuda13_clock_is_given_back(void)
 }
 #endif
 
+/* CUPTI delivered the pop during an NVTX capture; the thread runs it in the
+ * next one, which keeps no ranges. */
+static void a_late_pop_finds_no_range(void)
+{
+    struct xprobe_cupti_control_request request =
+        request_for(XPROBE_CUPTI_GPU_KERNEL_START, XPROBE_CUPTI_GPU_KERNEL_END);
+    struct xprobe_cupti_record record;
+
+    assert(arm_capture(&request) == XPROBE_CUPTI_AGENT_READY);
+    assert(nvtx_range_capacity == 0U);
+    assert(take_nvtx_range(XPROBE_NVTX_RANGE_THREAD, 1U, &record) == 0);
+    assert(stop_capture() == XPROBE_CUPTI_AGENT_READY);
+}
+
 int main(void)
 {
 #if CUPTI_API_VERSION < 130000
@@ -284,6 +298,7 @@ int main(void)
     cuda13_clock_is_given_back();
 #endif
     stop_waits_for_a_claimed_record();
+    a_late_pop_finds_no_range();
     puts("capture stop: ok");
     /* The Agent was never started, so nothing is left to clean up. */
     return 0;

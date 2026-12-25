@@ -94,9 +94,15 @@ static int take_nvtx_range(uint32_t range_kind, uint64_t range_id,
                            struct xprobe_cupti_record *record)
 {
     uint64_t hash = nvtx_range_hash(range_kind, range_id);
-    uint64_t first = hash % nvtx_range_capacity;
+    uint64_t first;
     uint64_t timestamp_ns;
 
+    /* A pop CUPTI delivered during an NVTX capture can arrive in the next
+     * one, which may hold no ranges. */
+    if (nvtx_range_capacity == 0U) {
+        return 0;
+    }
+    first = hash % nvtx_range_capacity;
     for (uint64_t probe = 0U; probe < nvtx_range_capacity; ++probe) {
         uint64_t index = (first + probe) % nvtx_range_capacity;
         struct xprobe_nvtx_range_slot *slot = &nvtx_range_slots[index];
