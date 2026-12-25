@@ -105,6 +105,8 @@ extern CUptiResult CUPTIAPI cuptiNvtxInitialize2(void *get_export_table);
 /* Kernels whose launch API is checked against the kernel's start. */
 #define XPROBE_CUPTI_CORRELATION_CHECKS 4U
 
+#define XPROBE_AGENT_LOG "xprobe CUPTI: "
+
 _Static_assert(sizeof(struct xprobe_cupti_output_header) == 88U,
                "unexpected CUPTI output header layout");
 _Static_assert(sizeof(struct xprobe_cupti_record) == 200U,
@@ -116,20 +118,7 @@ _Static_assert(sizeof(struct xprobe_cupti_filter) == 144U,
 _Static_assert(sizeof(struct xprobe_cupti_control_request) == 1192U,
                "unexpected CUPTI control request layout");
 
-struct xprobe_cupti_aggregate_slot {
-    _Atomic uint64_t state;
-    _Atomic uint64_t count;
-    _Atomic uint64_t total_duration_ns;
-    _Atomic uint64_t min_duration_ns;
-    _Atomic uint64_t max_duration_ns;
-    _Atomic uint64_t total_bytes;
-    uint32_t kind;
-    uint32_t device_id;
-    uint32_t memcpy_kind;
-    uint32_t src_memory_kind;
-    uint32_t dst_memory_kind;
-    char name[XPROBE_CUPTI_NAME_LENGTH];
-};
+#include "agent/common/state.inc"
 
 struct xprobe_nvtx_range_slot {
     _Atomic uint64_t state;
@@ -181,25 +170,8 @@ static pthread_mutex_t nvtx_names_mutex = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t nvtx_unnamed_ranges;
 static _Atomic uint64_t nvtx_unknown_domain_ranges;
 
-static struct xprobe_cupti_record *records;
-/* Per slot: the logical record index plus one once the record is written,
- * zero while it is empty or being rewritten. Ring snapshots read slots as a
- * sequence lock against this value. */
-static _Atomic uint64_t *record_sequence;
-/* Ring mode: verified copies of the records a snapshot returns. */
-static struct xprobe_cupti_record *ring_snapshot;
-static struct xprobe_cupti_aggregate_slot *aggregate_slots;
 static struct xprobe_nvtx_range_slot *nvtx_range_slots;
 static uint64_t nvtx_range_capacity;
-static uint64_t record_capacity;
-static uint32_t capture_mode;
-static _Atomic uint64_t record_count;
-static _Atomic uint64_t committed_record_count;
-/* Ring mode: callbacks between taking a record index and publishing or
- * dropping it. With none pending, an index whose slot never shows it was
- * dropped rather than still being written. */
-static _Atomic uint64_t ring_writers;
-static _Atomic uint64_t agent_dropped_records;
 static _Atomic uint64_t cupti_dropped_records;
 /* Activity buffers a normal flush delivered with an unreadable record. */
 static _Atomic uint64_t invalid_activity_buffers;
@@ -215,15 +187,6 @@ static _Atomic uint64_t kept_while_stopping;
 static _Atomic uint64_t unknown_records;
 static _Atomic uint64_t requested_buffers;
 static _Atomic uint64_t completed_buffers;
-static _Atomic int agent_status = XPROBE_CUPTI_AGENT_UNAVAILABLE;
-static _Atomic int capture_state = XPROBE_CUPTI_CAPTURE_IDLE;
-static _Atomic int stop_reason = XPROBE_CUPTI_STOP_NONE;
-/* Set when STOP starts, so API and NVTX calls made while the activity
- * buffers flush stay out of the capture; cleared on ARM. */
-static _Atomic int callbacks_stopped;
-/* Callbacks that may be writing capture storage. STOP and ARM wait for none
- * after leaving the active state, before they read or free that storage. */
-static _Atomic int capture_writers;
 /* CUPTI before 13.0.1 can deadlock disabling kernel activity while another
  * thread is inside cuGraphLaunch (NVIDIA bug 5350647). Graph launches pass a
  * gate in their API ENTER callback: STOP closes it, waits for the launches
@@ -305,25 +268,7 @@ static _Atomic int small_activity_buffers;
 /* This capture asked for kernel records; set at ARM, kept through STOP. */
 static _Atomic int capture_wants_kernels;
 static char output_path[PATH_MAX];
-static char snapshot_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
-/* The xprobe process that armed the current capture, by PID and start time,
- * as seen through the control socket. 0 when no session owns it, or when the
- * owner's PID is not visible from the target. Guarded by flush_mutex. */
-static pid_t owner_pid;
-static unsigned long long owner_start_time;
-/* A start is closing and reopening the control socket. Guarded by
- * flush_mutex. */
-static int restarting;
-static pthread_mutex_t flush_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t subscriber_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_t snapshot_thread;
-static _Atomic int snapshot_thread_stop;
-static _Atomic int snapshot_listener = -1;
-static _Atomic int snapshot_thread_started;
-static struct xprobe_cupti_filter capture_filters[XPROBE_CUPTI_FILTER_COUNT];
-/* Written only while capture is inactive; hot paths scan just these slots. */
-static size_t capture_filter_count;
-static _Atomic int capture_filter_enabled;
 static _Atomic int capture_peer_memcpy;
 static _Atomic int nvtx_injection_active;
 /* NVTX_INJECTION64_PATH loaded the Agent: every NVTX v3 copy reports to it. */
@@ -387,14 +332,19 @@ static void release_prepared_nvtx(void);
 static int capture_needs_record_kind(uint32_t first_kind, uint32_t second_kind);
 static int flush_forced_with_graph_tracing_off(CUptiResult *result, int mark_forced);
 
+#include "agent/common/util.inc"
 #include "agent/capture.inc"
 #include "agent/nvtx_names.inc"
-#include "agent/records.inc"
+#include "agent/common/records.inc"
 #include "agent/nvtx_ranges.inc"
 #include "agent/callbacks.inc"
 #include "agent/activity.inc"
+#include "agent/common/wire.inc"
 #include "agent/output.inc"
+#include "agent/common/writers.inc"
+#include "agent/common/session.inc"
 #include "agent/control.inc"
+#include "agent/common/server.inc"
 #include "agent/subscriber.inc"
 #include "agent/nvtx_attach.inc"
 

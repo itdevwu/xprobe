@@ -1,5 +1,5 @@
 /* Endpoint filters, the record ring, and aggregate slots.
- * Included by cupti_agent.c; not a separate translation unit. */
+ * Shared by the CUPTI and ROCm Agents; not a separate translation unit. */
 
 static size_t bounded_name_length(const char *name)
 {

@@ -139,16 +139,6 @@ static void remember_cupti_error(CUptiResult result)
                           memory_order_relaxed);
 }
 
-static void remember_output_error(void)
-{
-    atomic_store_explicit(&agent_status, XPROBE_CUPTI_AGENT_OUTPUT_ERROR,
-                          memory_order_relaxed);
-    atomic_store_explicit(&capture_state, XPROBE_CUPTI_CAPTURE_FAILED,
-                          memory_order_relaxed);
-    atomic_store_explicit(&stop_reason, XPROBE_CUPTI_STOP_OUTPUT_ERROR,
-                          memory_order_relaxed);
-}
-
 static void report_cupti_error(const char *operation, CUptiResult result)
 {
     const char *message = NULL;
@@ -162,25 +152,6 @@ static void report_cupti_error(const char *operation, CUptiResult result)
         fprintf(stderr, "xprobe CUPTI: %s failed with code %u\n", operation,
                 (unsigned int)result);
     }
-}
-
-static uint32_t current_tid(void)
-{
-    return (uint32_t)syscall(SYS_gettid);
-}
-
-static int monotonic_timestamp_ns(uint64_t *timestamp_ns)
-{
-    struct timespec timestamp;
-
-    if (clock_gettime(CLOCK_MONOTONIC, &timestamp) != 0) {
-        fprintf(stderr, "xprobe CUPTI: clock_gettime failed: %s\n", strerror(errno));
-        remember_output_error();
-        return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
-    }
-    *timestamp_ns = (uint64_t)timestamp.tv_sec * 1000000000U +
-                    (uint64_t)timestamp.tv_nsec;
-    return XPROBE_CUPTI_AGENT_READY;
 }
 
 #if CUPTI_API_VERSION >= 130000
@@ -335,18 +306,3 @@ static uint64_t normalize_activity_timestamp(uint64_t timestamp_ns)
     return timestamp_ns + (uint64_t)activity_timestamp_offset_ns;
 }
 
-static void copy_name(char destination[XPROBE_CUPTI_NAME_LENGTH],
-                      const char *source)
-{
-    size_t index;
-
-    if (source == NULL) {
-        destination[0] = '\0';
-        return;
-    }
-    for (index = 0U; index + 1U < XPROBE_CUPTI_NAME_LENGTH && source[index] != '\0';
-         ++index) {
-        destination[index] = source[index];
-    }
-    destination[index] = '\0';
-}
