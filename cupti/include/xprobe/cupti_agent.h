@@ -49,7 +49,18 @@ enum xprobe_cupti_feature {
     XPROBE_CUPTI_FEATURE_NVTX_ATTACHED = 1U << 11,
     /* A clock table follows the NVTX table (or the tables before it). */
     XPROBE_CUPTI_FEATURE_CLOCK_TABLE = 1U << 12,
-    XPROBE_CUPTI_FEATURE_KERNEL_RESOURCES = 1U << 13
+    XPROBE_CUPTI_FEATURE_KERNEL_RESOURCES = 1U << 13,
+    /* The ROCm Agent sent this: API records are HIP Runtime calls, and
+     * activity comes from rocprofiler-sdk. */
+    XPROBE_CUPTI_FEATURE_ROCM = 1U << 14,
+    /* ROCm: the target's HSA queues may predate the Agent, and this
+     * rocprofiler-sdk does not see kernels on such queues. */
+    XPROBE_CUPTI_FEATURE_ROCM_QUEUES_MISSED = 1U << 15,
+    /* ROCm: kernels or copies submitted in this capture had not finished
+     * 1 s after STOP and are not in it. */
+    XPROBE_CUPTI_FEATURE_ROCM_UNFINISHED = 1U << 16,
+    /* ROCm: some kernels are recorded as "unknown_kernel". */
+    XPROBE_CUPTI_FEATURE_ROCM_UNNAMED = 1U << 17
 };
 
 enum xprobe_cupti_capture_mode {
@@ -110,7 +121,18 @@ enum xprobe_cupti_stop_reason {
     XPROBE_CUPTI_STOP_NVTX_ATTACH_FAILED = 11,
     /* NVTX_INJECTION64_PATH loads another NVTX tool, which owns the target's
      * NVTX: the Agent does not attach over it. */
-    XPROBE_CUPTI_STOP_NVTX_OTHER_TOOL = 12
+    XPROBE_CUPTI_STOP_NVTX_OTHER_TOOL = 12,
+    /* ROCm: no usable librocprofiler-sdk.so.1 beside the target's ROCm. */
+    XPROBE_CUPTI_STOP_ROCM_SDK_UNAVAILABLE = 13,
+    /* ROCm: rocprofiler-sdk refused the Agent's configuration, for example
+     * because another tool was initializing it. */
+    XPROBE_CUPTI_STOP_ROCM_SDK_REFUSED = 14,
+    /* ROCm: another tool in the target, such as torch.profiler's Kineto,
+     * already initialized rocprofiler-sdk, which takes no further tool before
+     * version 1.4.1. */
+    XPROBE_CUPTI_STOP_ROCM_SDK_IN_USE = 15,
+    /* ROCm: no HIP Runtime function has a selected name. */
+    XPROBE_CUPTI_STOP_ROCM_UNKNOWN_API = 16
 };
 
 enum xprobe_cupti_control_command {
