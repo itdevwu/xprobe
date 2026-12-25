@@ -5,6 +5,7 @@ cuda12_devel_image := "nvidia/cuda:12.9.1-devel-ubuntu24.04@sha256:020bc241a6287
 cuda12_compat_build_image := "nvidia/cuda:12.9.1-devel-ubuntu22.04@sha256:bd4e2680a261c212f1e2fea241606f71497dc67a417f73175d794ec8212b5ba8"
 cuda12_min_devel_image := "nvidia/cuda:12.0.1-devel-ubuntu22.04@sha256:0632323ec456b33654d489f3ddd336f3b3ea1c87e6421a91a37f6768e659f08c"
 cuda13_devel_image := "nvcr.io/nvidia/cuda:13.3.0-devel-ubuntu24.04@sha256:ef2203909e80b8b976cfc672f7e2ae2b00bc0e25c404ee86d89e10a3802f1c52"
+rocm_image := "rocm/dev-ubuntu-24.04:7.2.4"
 pytorch_image := "nvcr.io/nvidia/pytorch:25.06-py3@sha256:3cb18e2c438db8af2d3a659ca27fac5da328640261c38c48a34edcd223c38af9"
 
 default:
@@ -92,6 +93,19 @@ test-cupti-capture-stop image=cuda13_devel_image:
 
 test-cupti-capture-stop-cuda12:
     just test-cupti-capture-stop "{{cuda12_devel_image}}"
+
+# Neither ROCm recipe needs an AMD GPU. The image lacks libdw, which
+# rocprofiler-sdk links.
+[private]
+rocm-test-image base=rocm_image:
+    printf 'FROM %s\nRUN apt-get update -qq && apt-get install -y -qq gcc libdw1 >/dev/null\n' "{{base}}" \
+      | docker build -q -t "xprobe-rocm-test:$(echo "{{base}}" | tr -c 'A-Za-z0-9.\n' -)" - >/dev/null
+
+# Run the ROCm Agent against a stand-in rocprofiler-sdk: every record kind and
+# capture mode, and what happens when the SDK misbehaves.
+test-rocm-agent base=rocm_image flags="-O2": (rocm-test-image base)
+    docker run --rm --security-opt seccomp=unconfined -v "$PWD:/workspace:ro" -w /workspace \
+      "xprobe-rocm-test:$(echo "{{base}}" | tr -c 'A-Za-z0-9.\n' -)" rocm/tests/run-agent-test.sh {{flags}}
 
 test-injection-live: build
     python3 tests/integration/test_inject.py "{{cuda13_devel_image}}"
