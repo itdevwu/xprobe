@@ -89,6 +89,7 @@ static int finish_capture(void)
 
 static int arm_capture(const struct xprobe_cupti_control_request *request)
 {
+    uint32_t previous_mode;
     int status;
     int needs_nvtx = 0;
 
@@ -130,9 +131,12 @@ static int arm_capture(const struct xprobe_cupti_control_request *request)
     if (quiesce_capture_writers() != XPROBE_CUPTI_AGENT_READY) {
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
     }
+    previous_mode = capture_mode;
     capture_mode = request->capture_mode;
     if (allocate_capture(request->record_capacity, needs_nvtx) !=
         XPROBE_CUPTI_AGENT_READY) {
+        /* The reply still describes the earlier capture's storage. */
+        capture_mode = previous_mode;
         remember_output_error();
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
     }

@@ -290,6 +290,25 @@ static void a_late_pop_finds_no_range(void)
     assert(stop_capture() == XPROBE_CUPTI_AGENT_READY);
 }
 
+/* An ARM that cannot allocate still sends a reply, about storage laid out for
+ * the capture before it. */
+static void a_failed_arm_can_be_answered(uint32_t mode)
+{
+    struct xprobe_cupti_control_request request =
+        request_for(XPROBE_CUPTI_GPU_KERNEL_START, XPROBE_CUPTI_GPU_KERNEL_END);
+    int descriptor = open("/dev/null", O_WRONLY);
+
+    assert(descriptor >= 0);
+    assert(arm_capture(&request) == XPROBE_CUPTI_AGENT_READY);
+    assert(stop_capture() == XPROBE_CUPTI_AGENT_READY);
+    request.capture_mode = mode;
+    request.record_capacity = UINT64_C(1) << 44U;
+    assert(arm_capture(&request) != XPROBE_CUPTI_AGENT_READY);
+    (void)write_capture(descriptor, 0, 0U);
+    assert(atomic_load(&capture_state) == XPROBE_CUPTI_CAPTURE_FAILED);
+    assert(close(descriptor) == 0);
+}
+
 int main(void)
 {
 #if CUPTI_API_VERSION < 130000
@@ -299,6 +318,8 @@ int main(void)
 #endif
     stop_waits_for_a_claimed_record();
     a_late_pop_finds_no_range();
+    a_failed_arm_can_be_answered(XPROBE_CUPTI_CAPTURE_AGGREGATE);
+    a_failed_arm_can_be_answered(XPROBE_CUPTI_CAPTURE_RING);
     puts("capture stop: ok");
     /* The Agent was never started, so nothing is left to clean up. */
     return 0;
