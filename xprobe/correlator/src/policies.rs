@@ -444,6 +444,7 @@ fn name_undecidable(selector: Option<&Selector>, event: &Event) -> bool {
     let Some(Selector::Kernel {
         event_type,
         name: Some(pattern),
+        ..
     }) = selector
     else {
         return false;

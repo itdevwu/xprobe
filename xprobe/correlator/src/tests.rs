@@ -1101,3 +1101,67 @@ fn samples_limit_keeps_the_earliest_pairs_and_scores_the_whole_window() {
         10
     );
 }
+
+/// The same event as a ROCm capture reports it.
+fn rocm(mut event: Event, api: Option<&str>) -> Event {
+    event.source = if let Some(name) = api {
+        event.attributes.insert(
+            "cuda_api_domain".to_owned(),
+            xprobe_protocol::HIP_RUNTIME_API.into(),
+        );
+        event
+            .attributes
+            .insert("cuda_api_name".to_owned(), name.into());
+        EventSource::RocprofilerCallback
+    } else {
+        EventSource::RocprofilerBuffer
+    };
+    event
+}
+
+#[test]
+fn hip_and_cuda_selectors_keep_to_their_own_events() {
+    let events = [
+        rocm(
+            event(EventType::CudaApiEntry, 10, 1),
+            Some("hipLaunchKernel"),
+        ),
+        rocm(
+            event(EventType::CudaApiEntry, 11, 2),
+            Some("hipLaunchHostFunc"),
+        ),
+        rocm(event(EventType::GpuKernelStart, 20, 1), None),
+        rocm(event(EventType::GpuKernelEnd, 30, 1), None),
+        // CUPTI's IDs are its own.
+        event(EventType::GpuKernelStart, 100, 1),
+        event(EventType::GpuKernelEnd, 107, 1),
+    ];
+    let run = |from: &str, to: &str| {
+        let mut options = options(MatchPolicy::Exact);
+        options.start_selector = from.to_owned();
+        options.end_selector = to.to_owned();
+        measure(&events, &options)
+    };
+    let launch = run("hip:launch_api:entry", "hip:kernel_start").unwrap();
+    assert_eq!(launch.measurement.samples.matched, 1);
+    assert_eq!(launch.measurement.latency_ns.max, 10);
+    let hip = run("hip:kernel_start:name~^test", "hip:kernel_end").unwrap();
+    assert_eq!(hip.measurement.latency_ns.max, 10);
+    let cuda = run("cuda:kernel_start", "cuda:kernel_end").unwrap();
+    assert_eq!(cuda.measurement.samples.matched, 1);
+    assert_eq!(cuda.measurement.latency_ns.max, 7);
+    for selector in [
+        "hip:driver_api:hipLaunchKernel:entry",
+        "hip:memset_start",
+        "hip:graph_start",
+        "hip:nvtx_range_start:name~^a$",
+    ] {
+        assert!(
+            matches!(
+                run(selector, "hip:kernel_start"),
+                Err(MeasureError::InvalidSelector(_))
+            ),
+            "{selector}"
+        );
+    }
+}

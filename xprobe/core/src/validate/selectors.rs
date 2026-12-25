@@ -155,7 +155,7 @@ pub(super) fn parse_linux_selector(
             "tracepoint selector must be tracepoint:<category>:<name>".to_owned(),
         )),
         _ => Err(ValidateError::InvalidSelector(
-            "expected uprobe:, syscall:, tracepoint:, python:, or cuda: prefix".to_owned(),
+            "expected uprobe:, syscall:, tracepoint:, python:, cuda:, or hip: prefix".to_owned(),
         )),
     }
 }
@@ -206,13 +206,57 @@ fn valid_tracepoint_component(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+/// `hip:` selectors share CUDA's grammar. HIP has no Driver API domain, and
+/// rocprofiler-sdk reports neither memsets (HIP runs them as kernels) nor
+/// NVTX, so those are refused with what to use instead.
+fn parse_hip_selector(
+    selector: &str,
+    rest: &str,
+) -> Result<(ResolvedCudaSelector, EndpointKind, bool), ValidateError> {
+    let event = rest.split(':').next().unwrap_or("");
+    let unsupported = match event {
+        "runtime_api" | "launch_api" | "kernel_start" | "kernel_end" | "memcpy_start"
+        | "memcpy_end" => None,
+        "driver_api" => Some("HIP has no driver_api; use hip:runtime_api"),
+        "memset_start" | "memset_end" => {
+            Some("HIP runs memsets as kernels; use hip:kernel_* or hip:runtime_api:hipMemset*")
+        }
+        "graph_start" | "graph_end" => Some(
+            "whole-graph timing is not implemented for HIP graphs; use hip:runtime_api:hipGraphLaunch and hip:kernel_*",
+        ),
+        "nvtx_range_start" | "nvtx_range_end" => {
+            Some("ROCTx ranges are not implemented for HIP targets")
+        }
+        _ => Some("expected runtime_api, launch_api, kernel_*, or memcpy_*"),
+    };
+    if let Some(reason) = unsupported {
+        return Err(ValidateError::InvalidSelector(format!(
+            "unsupported HIP selector {selector:?}: {reason}"
+        )));
+    }
+    let (mut resolved, mut kind, collectable) = parse_cuda_selector(&format!("cuda:{rest}"))?;
+    if let EndpointKind::CudaApi { domain, .. } = &mut kind {
+        let hip_domain = if event == "launch_api" {
+            xprobe_protocol::HIP_LAUNCH_API
+        } else {
+            xprobe_protocol::HIP_RUNTIME_API
+        };
+        hip_domain.clone_into(domain);
+        resolved.api_domain = Some(hip_domain.to_owned());
+    }
+    Ok((resolved, kind, collectable))
+}
+
 pub(super) fn parse_cuda_selector(
     selector: &str,
 ) -> Result<(ResolvedCudaSelector, EndpointKind, bool), ValidateError> {
+    if let Some(rest) = selector.strip_prefix(crate::rocm::SELECTOR_PREFIX) {
+        return parse_hip_selector(selector, rest);
+    }
     let fields: Vec<&str> = selector.splitn(3, ':').collect();
     if fields.first() != Some(&"cuda") || fields.len() < 2 {
         return Err(ValidateError::InvalidSelector(
-            "expected uprobe:, syscall:, tracepoint:, or cuda: prefix".to_owned(),
+            "expected uprobe:, syscall:, tracepoint:, python:, cuda:, or hip: prefix".to_owned(),
         ));
     }
 

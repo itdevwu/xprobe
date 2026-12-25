@@ -19,10 +19,12 @@ use super::{
     DEVICE_TABLE_HEADER, FEATURE_AGGREGATE_RECORDS, FEATURE_CLOCK_TABLE, FEATURE_DEVICE_TABLE,
     FEATURE_GRAPH_TRACE, FEATURE_HOST_MONOTONIC_TIMESTAMPS, FEATURE_KERNEL_ACTIVITY_ON,
     FEATURE_KERNEL_RESOURCES, FEATURE_MEMORY_KINDS, FEATURE_NVTX_ATTACHED, FEATURE_NVTX_RECORDS,
-    FEATURE_NVTX_TABLE, FEATURE_PEER_MEMCPY, FEATURE_RING_RECORDS, FEATURE_TRANSFER_RECORDS,
-    HEADER_SIZE, HEADER_SIZE_U32, KernelActivityAfterStop, MAX_DEVICES, MAX_NVTX_DOMAINS,
-    NVTX_DOMAIN_ENTRY_SIZE, NVTX_TABLE_HEADER, NvtxRouting, OUTPUT_MAGIC, RECORD_KERNEL_RESOURCES,
-    RECORD_SIZE, RECORD_SIZE_U32, START_UNKNOWN, SUPPORTED_FEATURES, UNKNOWN_U32,
+    FEATURE_NVTX_TABLE, FEATURE_PEER_MEMCPY, FEATURE_RING_RECORDS, FEATURE_ROCM,
+    FEATURE_ROCM_QUEUES_MISSED, FEATURE_ROCM_UNFINISHED, FEATURE_ROCM_UNNAMED,
+    FEATURE_TRANSFER_RECORDS, HEADER_SIZE, HEADER_SIZE_U32, KernelActivityAfterStop, MAX_DEVICES,
+    MAX_NVTX_DOMAINS, NVTX_DOMAIN_ENTRY_SIZE, NVTX_TABLE_HEADER, NvtxRouting, OUTPUT_MAGIC,
+    RECORD_KERNEL_RESOURCES, RECORD_SIZE, RECORD_SIZE_U32, START_UNKNOWN, SUPPORTED_FEATURES,
+    UNKNOWN_U32,
 };
 
 /// Decode an xprobe CUPTI binary capture into versioned protocol events.
@@ -126,6 +128,7 @@ pub fn decode_capture(bytes: &[u8], session_id: &str) -> Result<CuptiCapture, Cu
         record_offset,
         state,
         stop_reason,
+        rocm: rocm_gaps(feature_flags),
         record_capacity,
         observed_records,
         agent_dropped_records,
@@ -534,6 +537,14 @@ fn decode_capture_state(value: u32) -> Result<CuptiCaptureState, CuptiDecodeErro
     }
 }
 
+fn rocm_gaps(feature_flags: u32) -> Option<super::RocmCaptureGaps> {
+    (feature_flags & FEATURE_ROCM != 0).then_some(super::RocmCaptureGaps {
+        queues_missed: feature_flags & FEATURE_ROCM_QUEUES_MISSED != 0,
+        unfinished: feature_flags & FEATURE_ROCM_UNFINISHED != 0,
+        unnamed: feature_flags & FEATURE_ROCM_UNNAMED != 0,
+    })
+}
+
 fn decode_stop_reason(value: u32) -> Result<CuptiStopReason, CuptiDecodeError> {
     match value {
         0 => Ok(CuptiStopReason::None),
@@ -549,6 +560,10 @@ fn decode_stop_reason(value: u32) -> Result<CuptiStopReason, CuptiDecodeError> {
         10 => Ok(CuptiStopReason::NvtxUnavailable),
         11 => Ok(CuptiStopReason::NvtxAttachFailed),
         12 => Ok(CuptiStopReason::NvtxOtherTool),
+        13 => Ok(CuptiStopReason::RocmSdkUnavailable),
+        14 => Ok(CuptiStopReason::RocmSdkRefused),
+        15 => Ok(CuptiStopReason::RocmSdkInUse),
+        16 => Ok(CuptiStopReason::RocmUnknownApi),
         _ => Err(CuptiDecodeError::InvalidStopReason(value)),
     }
 }
@@ -569,6 +584,7 @@ fn record_attributes(
         attributes.insert("cuda_api_name".to_owned(), Value::String(name.to_owned()));
         let domain = match read_u32(record, 36) {
             1 => "driver_api",
+            2 if feature_flags & FEATURE_ROCM != 0 => xprobe_protocol::HIP_RUNTIME_API,
             2 => "runtime_api",
             _ => "unknown",
         };
@@ -609,7 +625,14 @@ fn decode_record(
     nvtx_domains: &BTreeMap<u32, String>,
 ) -> Result<Event, CuptiDecodeError> {
     let kind = read_u32(record, 8);
-    let (source, event_type) = decode_record_kind(kind, index, feature_flags)?;
+    let (mut source, event_type) = decode_record_kind(kind, index, feature_flags)?;
+    if feature_flags & FEATURE_ROCM != 0 {
+        source = if source == EventSource::CuptiCallback {
+            EventSource::RocprofilerCallback
+        } else {
+            EventSource::RocprofilerBuffer
+        };
+    }
     let timestamp_raw = read_u64(record, 0);
     // Only a start flagged as running at STOP may lack its time.
     let unknown_start = matches!(kind, 3 | 5 | 7 | 11) && read_u32(record, 36) & START_UNKNOWN != 0;

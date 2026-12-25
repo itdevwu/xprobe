@@ -15,6 +15,7 @@ pub mod inspect;
 pub mod python_layout;
 pub mod python_sampling;
 pub mod resolve;
+pub mod rocm;
 pub mod syscall_aggregate;
 pub mod syscalls;
 pub mod thread_time;

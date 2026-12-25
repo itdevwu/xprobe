@@ -405,12 +405,26 @@
       ]
     },
     "EventSource": {
-      "type": "string",
-      "enum": [
-        "ebpf",
-        "cupti_callback",
-        "cupti_activity",
-        "marker"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "ebpf",
+            "cupti_callback",
+            "cupti_activity",
+            "marker"
+          ]
+        },
+        {
+          "description": "A HIP Runtime call, reported by rocprofiler-sdk.",
+          "type": "string",
+          "const": "rocprofiler_callback"
+        },
+        {
+          "description": "AMD GPU activity, reported by rocprofiler-sdk.",
+          "type": "string",
+          "const": "rocprofiler_buffer"
+        }
       ]
     },
     "EventType": {

@@ -89,6 +89,16 @@ pub fn event_filters(
             },
         ]);
     }
+    if selector.api_domain.as_deref() == Some(xprobe_protocol::HIP_LAUNCH_API) {
+        // Every launch function's name holds "Launch"; the correlator keeps
+        // the exact set.
+        let mut filter = event_filter(&ResolvedCudaSelector {
+            api_domain: Some(xprobe_protocol::HIP_RUNTIME_API.to_owned()),
+            ..selector.clone()
+        })?;
+        filter.name = CuptiNameFilter::Contains("Launch".to_owned());
+        return Ok(vec![filter]);
+    }
     event_filter(selector).map(|filter| vec![filter])
 }
 
@@ -120,7 +130,8 @@ pub fn event_filter(selector: &ResolvedCudaSelector) -> Result<CuptiEventFilter,
     let api_domain = match selector.api_domain.as_deref() {
         None => CuptiApiDomain::Any,
         Some("driver_api") => CuptiApiDomain::Driver,
-        Some("runtime_api") => CuptiApiDomain::Runtime,
+        // The ROCm Agent numbers the HIP Runtime as CUPTI does CUDA's.
+        Some("runtime_api" | xprobe_protocol::HIP_RUNTIME_API) => CuptiApiDomain::Runtime,
         Some(domain) => return Err(CuptiFilterError::UnsupportedApiDomain(domain.to_owned())),
     };
     let memcpy_kind = match selector.memcpy_kind {
@@ -340,6 +351,27 @@ mod tests {
             Err(CuptiFilterError::UnsupportedApiDomain(
                 "graph_api".to_owned()
             ))
+        );
+    }
+
+    #[test]
+    fn hip_launches_need_one_filter() {
+        let mut launch = selector(EventType::CudaApiEntry);
+        launch.api_domain = Some(xprobe_protocol::HIP_LAUNCH_API.to_owned());
+        let filters = event_filters(&launch).unwrap();
+        assert_eq!(filters.len(), 1);
+        assert_eq!(filters[0].api_domain, CuptiApiDomain::Runtime);
+        assert_eq!(
+            filters[0].name,
+            CuptiNameFilter::Contains("Launch".to_owned())
+        );
+        launch.api_domain = Some(xprobe_protocol::HIP_RUNTIME_API.to_owned());
+        launch.api_name = Some("hipMemcpyAsync".to_owned());
+        let filter = event_filter(&launch).unwrap();
+        assert_eq!(filter.api_domain, CuptiApiDomain::Runtime);
+        assert_eq!(
+            filter.name,
+            CuptiNameFilter::Exact("hipMemcpyAsync".to_owned())
         );
     }
 }

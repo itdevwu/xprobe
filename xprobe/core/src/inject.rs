@@ -29,7 +29,29 @@ const RTLD_NOW: u64 = 2;
 const RTLD_LOCAL: u64 = 0;
 /// Return a library that is already loaded instead of loading it.
 const RTLD_NOLOAD: u64 = 4;
-const AGENT_START_SYMBOL: &str = "xprobe_cupti_agent_start";
+/// Which Agent to load or start in the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentKind {
+    Cupti,
+    Rocm,
+}
+
+impl AgentKind {
+    const fn library(self) -> &'static str {
+        match self {
+            Self::Cupti => "libxprobe-cupti.so",
+            Self::Rocm => crate::rocm::AGENT_LIBRARY,
+        }
+    }
+
+    const fn start_symbol(self) -> &'static str {
+        match self {
+            Self::Cupti => "xprobe_cupti_agent_start",
+            Self::Rocm => crate::rocm::AGENT_START_SYMBOL,
+        }
+    }
+}
+
 /// The name the Agent gives its snapshot thread; remote calls never run on
 /// it, since restarting the Agent joins that thread.
 const AGENT_THREAD_NAME: &str = "xprobe-agent";
@@ -167,7 +189,7 @@ impl fmt::Display for InjectError {
             Self::InvalidAgent(path) => {
                 write!(
                     formatter,
-                    "CUPTI agent is not a regular file: {}",
+                    "the Agent is not a regular file: {}",
                     path.display()
                 )
             }
@@ -195,10 +217,10 @@ impl fmt::Display for InjectError {
                 "no thread of the target stopped inside a system call, outside the dynamic loader, and with 256 KiB of stack below it before the timeout; xprobe loads the Agent from such a thread so that no live vector registers are overwritten and the loader is not entered twice, and a target whose threads all run without system calls cannot be injected",
             ),
             Self::AgentBusy => formatter
-                .write_str("the CUPTI Agent in the target is serving another xprobe session"),
+                .write_str("the Agent in the target is serving another xprobe session"),
             Self::LoadedAgentUnreachable(path) => write!(
                 formatter,
-                "the target maps the CUPTI Agent from {} but its loader no longer finds it by that name; restart the target to profile it again",
+                "the target maps the Agent from {} but its loader no longer finds it by that name; restart the target to profile it again",
                 path.display()
             ),
             Self::RemoteCallTrap {
@@ -264,7 +286,7 @@ impl From<InspectError> for InjectError {
     }
 }
 
-/// Load or reactivate the CUPTI agent in a running target process.
+/// Load or reactivate an Agent in a running target process.
 ///
 /// The target is stopped only while its own dynamic linker and agent entry
 /// point execute. The shared object remains mapped after collection stops.
@@ -275,6 +297,7 @@ impl From<InspectError> for InjectError {
 /// symbols cannot be resolved, or the remote agent fails to start.
 pub fn activate(
     report: &ProcessReport,
+    kind: AgentKind,
     agent_path: &Path,
     socket_path: &Path,
     record_capacity: u64,
@@ -289,12 +312,13 @@ pub fn activate(
     inspect::verify_target(&report.target)?;
     verify_mount_namespace(report)?;
     // The Agent to load, or the start function of one already mapped.
-    let plan = match loaded_agent(report)? {
+    let start_symbol = kind.start_symbol();
+    let plan = match loaded_agent(report, kind)? {
         // The mapped file is still there: read the start function from it.
         Some((path, false)) => Plan::Start(
             resolve::run(
                 report,
-                &format!("uprobe:{}:{AGENT_START_SYMBOL}:entry", path.display()),
+                &format!("uprobe:{}:{start_symbol}:entry", path.display()),
             )
             .map_err(InjectError::Resolve)?
             .runtime_address,
@@ -326,6 +350,7 @@ pub fn activate(
     let outcome = start_agent(
         report,
         &mut remote,
+        start_symbol,
         &plan,
         symbols,
         socket_path,
@@ -339,7 +364,7 @@ pub fn activate(
     }
     if status != 0 {
         return Err(InjectError::RemoteCallFailed {
-            function: AGENT_START_SYMBOL,
+            function: start_symbol,
             result: status,
         });
     }
@@ -364,6 +389,7 @@ enum Plan {
 fn start_agent(
     report: &ProcessReport,
     remote: &mut RemoteProcess,
+    start_symbol: &'static str,
     plan: &Plan,
     symbols: Option<(u64, u64)>,
     socket_path: &Path,
@@ -374,17 +400,13 @@ fn start_agent(
     let start = match (plan, symbols) {
         (Plan::Start(start), _) => {
             let [socket_address] = remote.place_strings([socket])?;
-            return remote.call(
-                AGENT_START_SYMBOL,
-                *start,
-                &[socket_address, record_capacity],
-            );
+            return remote.call(start_symbol, *start, &[socket_address, record_capacity]);
         }
         (Plan::Load { path, loaded }, Some((dlopen, dlsym))) => {
             let [socket_address, path_address, symbol_address] = remote.place_strings([
                 socket,
                 path.as_os_str().as_encoded_bytes(),
-                AGENT_START_SYMBOL.as_bytes(),
+                start_symbol.as_bytes(),
             ])?;
             let flags = if *loaded {
                 RTLD_NOW | RTLD_NOLOAD
@@ -413,7 +435,7 @@ fn start_agent(
         }
         (Plan::Load { .. }, None) => return Err(InjectError::MissingRuntimeSymbol("dlopen")),
     };
-    remote.call(AGENT_START_SYMBOL, start.0, &[start.1, record_capacity])
+    remote.call(start_symbol, start.0, &[start.1, record_capacity])
 }
 
 fn verify_mount_namespace(report: &ProcessReport) -> Result<(), InjectError> {
@@ -477,8 +499,11 @@ fn is_c_library(path: &str) -> bool {
 /// The path the target loaded the Agent from, as its maps name it without a
 /// ` (deleted)` suffix, and whether the file was deleted. `None` when the
 /// target has not loaded the Agent.
-fn loaded_agent(report: &ProcessReport) -> Result<Option<(PathBuf, bool)>, InjectError> {
-    if !report.cuda.xprobe_cupti_loaded {
+fn loaded_agent(
+    report: &ProcessReport,
+    kind: AgentKind,
+) -> Result<Option<(PathBuf, bool)>, InjectError> {
+    if crate::rocm::mapped_library(report, kind.library()).is_none() {
         return Ok(None);
     }
     report
@@ -492,10 +517,10 @@ fn loaded_agent(report: &ProcessReport) -> Result<Option<(PathBuf, bool)>, Injec
             Path::new(path)
                 .file_name()
                 .and_then(|value| value.to_str())
-                .is_some_and(|name| name.starts_with("libxprobe-cupti.so"))
+                .is_some_and(|name| name.starts_with(kind.library()))
         })
         .map(|(path, deleted)| Some((PathBuf::from(path), deleted)))
-        .ok_or(InjectError::MissingRuntimeSymbol(AGENT_START_SYMBOL))
+        .ok_or(InjectError::MissingRuntimeSymbol(kind.start_symbol()))
 }
 
 struct RemoteProcess {

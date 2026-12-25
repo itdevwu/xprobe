@@ -21,7 +21,17 @@ pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
         .chain(kernel_activity_warning(collection))
         .chain(vectors_at_risk_warning(collection))
         .chain(activity_clock_warning(collection))
-        .chain(capture.and_then(|capture| graph_nodes_warning(&capture.events)))
+        .chain(
+            capture
+                .and_then(|capture| capture.rocm)
+                .into_iter()
+                .flat_map(rocm_warnings),
+        )
+        .chain(
+            capture
+                .filter(|capture| capture.rocm.is_none())
+                .and_then(|capture| graph_nodes_warning(&capture.events)),
+        )
         .chain(
             capture
                 .filter(|capture| capture.nvtx_routing == cupti::NvtxRouting::AttachedAfterStart)
@@ -57,6 +67,31 @@ pub(crate) fn capture_warnings(collection: &LiveCollection) -> Vec<Warning> {
         }))
         .chain(capture.and_then(unrecognized_memory_kind_warning))
         .collect()
+}
+
+fn rocm_warnings(gaps: cupti::RocmCaptureGaps) -> Vec<Warning> {
+    let warning = |code: &str, message: &str| Warning {
+        code: code.to_owned(),
+        message: message.to_owned(),
+        details: BTreeMap::new(),
+    };
+    let mut warnings = vec![xprobe_core::validate::rocm_experimental_warning()];
+    if gaps.queues_missed {
+        warnings.push(xprobe_core::validate::rocm_queues_warning());
+    }
+    if gaps.unfinished {
+        warnings.push(warning(
+            "ROCM_ACTIVITY_UNFINISHED",
+            "kernels or copies submitted during the capture had not finished 1 s after it stopped and are not in the result; the target's stderr has their number. Copies that HSA refuses, which HIP then does another way, count too",
+        ));
+    }
+    if gaps.unnamed {
+        warnings.push(warning(
+            "ROCM_KERNELS_UNNAMED",
+            "some kernels are recorded as unknown_kernel: their code object was loaded before rocprofiler-sdk, and they were not launched by a HIP call that names its kernel (HIP's own copy and fill kernels, HIP graphs, or work submitted to HSA directly); name selectors cannot match them",
+        ));
+    }
+    warnings
 }
 
 fn vectors_at_risk_warning(collection: &LiveCollection) -> Option<Warning> {
@@ -106,7 +141,21 @@ pub(super) fn graph_nodes_warning(events: &[Event]) -> Option<Warning> {
 }
 
 fn activity_clock_warning(collection: &LiveCollection) -> Option<Warning> {
-    (collection.cuda_activity_clock == Some(ClockDomain::Cupti)).then(|| Warning {
+    if collection.cuda_activity_clock != Some(ClockDomain::Cupti) {
+        return None;
+    }
+    if collection
+        .latest_cuda
+        .as_ref()
+        .is_some_and(|capture| capture.rocm.is_some())
+    {
+        return Some(Warning {
+            code: "ROCM_CLOCK_UNALIGNED".to_owned(),
+            message: "the offset between rocprofiler-sdk's clock and CLOCK_MONOTONIC changed during the capture, as when the machine suspends, so GPU timestamps cannot be compared with host or HIP API events".to_owned(),
+            details: BTreeMap::new(),
+        });
+    }
+    Some(Warning {
         code: "CUPTI_CLOCK_UNALIGNED".to_owned(),
         message: "GPU timestamps are on CUPTI's own clock, not CLOCK_MONOTONIC, and cannot be compared with host, CUDA API, or NVTX events. CUPTI on CUDA 12 uses the wall clock: if that was set during the capture, GPU intervals that span the change are off by the same amount".to_owned(),
         details: BTreeMap::new(),
@@ -163,6 +212,11 @@ fn kernel_activity_warning(collection: &LiveCollection) -> Option<Warning> {
 }
 
 pub(crate) fn injection_warning(collection: &LiveCollection) -> Warning {
+    let hip = collection
+        .capture_plan
+        .selectors
+        .iter()
+        .any(|selector| xprobe_core::rocm::is_hip_selector(selector));
     let mut details = BTreeMap::new();
     if let Some(major) = collection.agent_major {
         details.insert("cuda_major".to_owned(), serde_json::Value::from(major));
@@ -180,8 +234,16 @@ pub(crate) fn injection_warning(collection: &LiveCollection) -> Warning {
         );
     }
     Warning {
-        code: "CUPTI_AGENT_INJECTED".to_owned(),
-        message: "xprobe injected the CUPTI agent and left the shared object mapped".to_owned(),
+        code: if hip {
+            "ROCM_AGENT_INJECTED"
+        } else {
+            "CUPTI_AGENT_INJECTED"
+        }
+        .to_owned(),
+        message: format!(
+            "xprobe injected the {} agent and left the shared object mapped",
+            if hip { "ROCm" } else { "CUPTI" }
+        ),
         details,
     }
 }
@@ -221,9 +283,14 @@ pub(crate) fn kernel_selector_clues(
     };
     let selectors = [selector("start_selector"), selector("end_selector")];
     let Some(boundary) = selectors.iter().flatten().find_map(|selector| {
-        ["cuda:kernel_start:name~", "cuda:kernel_end:name~"]
-            .into_iter()
-            .find(|prefix| selector.starts_with(prefix))
+        [
+            "cuda:kernel_start:name~",
+            "cuda:kernel_end:name~",
+            "hip:kernel_start:name~",
+            "hip:kernel_end:name~",
+        ]
+        .into_iter()
+        .find(|prefix| selector.starts_with(prefix))
     }) else {
         return error;
     };
@@ -253,9 +320,10 @@ pub(crate) fn kernel_selector_clues(
         }
     }
     if counts.is_empty() {
+        let runtime = boundary.split(':').next().unwrap_or("cuda");
         return match pid {
             Some(pid) => error.with_hint(format!(
-                "no kernel with a matching name ran; `xprobe measure --pid {pid} --from cuda:kernel_start --to cuda:kernel_end --match exact --aggregate --duration-ms 1000` lists the kernels with start_selector_hint"
+                "no kernel with a matching name ran; `xprobe measure --pid {pid} --from {runtime}:kernel_start --to {runtime}:kernel_end --match exact --aggregate --duration-ms 1000` lists the kernels with start_selector_hint"
             )),
             None => error.with_hint("the input holds no kernel with a matching name"),
         };

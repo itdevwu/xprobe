@@ -42,7 +42,15 @@ fn injects_the_agent_without_a_gpu() {
     let socket = env::temp_dir().join(format!("xprobe-inject-agent-{}.sock", child.id()));
 
     let report = inspect::run(child.id()).expect("inspect the target");
-    let result = inject::activate(&report, &agent, &socket, 1024, TIMEOUT).expect("inject");
+    let result = inject::activate(
+        &report,
+        inject::AgentKind::Cupti,
+        &agent,
+        &socket,
+        1024,
+        TIMEOUT,
+    )
+    .expect("inject");
     assert!(result.injected, "{result:?}");
     let maps = fs::read_to_string(format!("/proc/{}/maps", child.id())).unwrap();
     assert!(maps.contains("libxprobe-cupti.so"), "the Agent is mapped");

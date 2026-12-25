@@ -17,6 +17,7 @@ use xprobe_protocol::{
 
 use crate::{
     inspect::{self, InspectError},
+    rocm,
     validate::{self, ValidateError},
 };
 
@@ -172,6 +173,14 @@ pub fn run(
         && (stream_order || has([EventType::GpuKernelStart, EventType::GpuKernelEnd]))
     {
         issues.push(graph_issue(validate::GRAPH_KERNEL_MIX.to_owned()));
+    }
+    let uses = |prefix: &str| {
+        public
+            .iter()
+            .any(|endpoint| endpoint.selector.starts_with(prefix))
+    };
+    if uses("cuda:") && uses(rocm::SELECTOR_PREFIX) {
+        issues.push(graph_issue(validate::MIXED_RUNTIMES.to_owned()));
     }
     warnings.dedup_by(|left, right| left.code == right.code && left.message == right.message);
     inspect::verify_target(&report.target)?;
@@ -460,7 +469,7 @@ mod tests {
     #[test]
     fn refuses_graph_endpoints_beside_kernels_or_stream_order() {
         let report = inspect::run(std::process::id()).unwrap();
-        let graph_issue = |endpoints: &[(&str, &str)], policies: &[MatchPolicy]| {
+        let graph_message = |endpoints: &[(&str, &str)], policies: &[MatchPolicy], message| {
             let mut graph = spec(&[
                 ("replay", "g0", "g1", Some(1)),
                 ("other", "o0", "o1", Some(1)),
@@ -476,13 +485,23 @@ mod tests {
                 .unwrap()
                 .issues
                 .iter()
-                .any(|issue| {
-                    issue.scope == GraphIssueScope::Graph
-                        && issue.message == crate::validate::GRAPH_KERNEL_MIX
-                })
+                .any(|issue| issue.scope == GraphIssueScope::Graph && issue.message == message)
+        };
+        let graph_issue = |endpoints: &[(&str, &str)], policies: &[MatchPolicy]| {
+            graph_message(endpoints, policies, crate::validate::GRAPH_KERNEL_MIX)
         };
         let graph = [("g0", "cuda:graph_start"), ("g1", "cuda:graph_end")];
         let exact = [MatchPolicy::Exact, MatchPolicy::Exact];
+        assert!(graph_message(
+            &[
+                ("g0", "hip:kernel_start"),
+                ("g1", "hip:kernel_end"),
+                ("o0", "cuda:kernel_start"),
+                ("o1", "cuda:kernel_end")
+            ],
+            &exact,
+            crate::validate::MIXED_RUNTIMES
+        ));
         assert!(graph_issue(
             &[
                 graph[0],

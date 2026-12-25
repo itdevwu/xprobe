@@ -122,7 +122,7 @@ fn collect_trigger(request: &TriggerRequest<'_>) -> Result<TriggerResult, Comman
     if plan.requirements.needs_ebpf || !plan.requirements.needs_cupti {
         return Err(CommandFailure::new(
             ErrorCode::InvalidEventSelector,
-            "triggered capture supports CUDA endpoints only",
+            "triggered capture supports GPU endpoints only",
             true,
         )
         .with_hint("measure host endpoints with a bounded --samples or --duration-ms capture"));
@@ -465,12 +465,19 @@ pub(crate) fn trigger_request(
     condition: TriggerCondition,
     events_out: Option<&Path>,
 ) -> TriggerRequest<'_> {
-    // Gap and duration triggers arm on activity endpoints; a latency trigger
-    // arms on its own edge.
+    // Gap and duration triggers arm on activity endpoints of the runtime the
+    // target uses; a latency trigger arms on its own edge.
+    let runtime = if xprobe_core::inspect::run(pid)
+        .is_ok_and(|report| xprobe_core::rocm::hip_only(&report))
+    {
+        "hip"
+    } else {
+        "cuda"
+    };
     let (start_selector, end_selector, match_policy) = match condition.kind {
         TriggerKind::Gap | TriggerKind::Idle | TriggerKind::Duration => (
-            "cuda:kernel_end".to_owned(),
-            "cuda:kernel_start".to_owned(),
+            format!("{runtime}:kernel_end"),
+            format!("{runtime}:kernel_start"),
             MatchPolicy::StreamOrder,
         ),
         TriggerKind::Latency => (
