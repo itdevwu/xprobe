@@ -8,6 +8,8 @@
 #include <signal.h>
 #include <sys/mman.h>
 
+#define STOP_RACES 200000
+
 static CUpti_CallbackFunc subscriber_callback;
 static CUpti_BuffersCallbackCompleteFunc buffer_completed;
 #if CUPTI_API_VERSION < 130000
@@ -309,6 +311,53 @@ static void a_failed_arm_can_be_answered(uint32_t mode)
     assert(close(descriptor) == 0);
 }
 
+/* As a callback does that finds the capture full while STOP ends it. */
+static _Atomic int race_round;
+static _Atomic int race_filled;
+
+static void *fill_capture(void *unused)
+{
+    for (int round = 1; round <= STOP_RACES; ++round) {
+        while (atomic_load(&race_round) != round) {
+        }
+        atomic_fetch_add(&capture_writers, 1);
+        if (atomic_load(&capture_state) == XPROBE_CUPTI_CAPTURE_ACTIVE) {
+            atomic_store(&race_filled, 1);
+            atomic_store(&stop_reason, XPROBE_CUPTI_STOP_RECORD_LIMIT);
+            atomic_store(&capture_state, XPROBE_CUPTI_CAPTURE_LIMIT_REACHED);
+        }
+        atomic_fetch_sub(&capture_writers, 1);
+        atomic_store(&race_round, -round);
+    }
+    return unused;
+}
+
+static void stop_keeps_a_capture_full(void)
+{
+    pthread_t callback;
+
+    assert(pthread_create(&callback, NULL, fill_capture, NULL) == 0);
+    for (int round = 1; round <= STOP_RACES; ++round) {
+        atomic_store(&race_filled, 0);
+        atomic_store(&stop_reason, XPROBE_CUPTI_STOP_NONE);
+        atomic_store(&capture_state, XPROBE_CUPTI_CAPTURE_ACTIVE);
+        atomic_store(&race_round, round);
+        /* Move STOP across the callback. */
+        for (volatile int delay = round % 64; delay > 0; --delay) {
+        }
+        assert(quiesce_capture_writers() == XPROBE_CUPTI_AGENT_READY);
+        while (atomic_load(&race_round) != -round) {
+        }
+        if (atomic_load(&race_filled) != 0 &&
+            (atomic_load(&capture_state) != XPROBE_CUPTI_CAPTURE_LIMIT_REACHED ||
+             atomic_load(&stop_reason) != XPROBE_CUPTI_STOP_RECORD_LIMIT)) {
+            fprintf(stderr, "STOP hid that the capture was full (round %d)\n", round);
+            exit(1);
+        }
+    }
+    assert(pthread_join(callback, NULL) == 0);
+}
+
 int main(void)
 {
 #if CUPTI_API_VERSION < 130000
@@ -320,6 +369,7 @@ int main(void)
     a_late_pop_finds_no_range();
     a_failed_arm_can_be_answered(XPROBE_CUPTI_CAPTURE_AGGREGATE);
     a_failed_arm_can_be_answered(XPROBE_CUPTI_CAPTURE_RING);
+    stop_keeps_a_capture_full();
     puts("capture stop: ok");
     /* The Agent was never started, so nothing is left to clean up. */
     return 0;
