@@ -33,7 +33,8 @@ xprobe has no daemon and no persistent session API. Each foreground `measure` ow
 | `xprobe/correlator` | Pairing policies, trigger span evaluation, statistics, quality verdicts |
 | `xprobe/exporter` | Event JSONL, `.manifest.json`, and Chrome Trace Event Format |
 | `bpf/` | PID-scoped eBPF programs (uprobe, USDT, syscall, tracepoint, syscall aggregate) |
-| `cupti/` | Reusable in-process CUPTI callback, activity, ring, and aggregate Agent (`libxprobe-cupti.so`) |
+| `cupti/` | Reusable in-process CUPTI callback, activity, ring, and aggregate Agent (`libxprobe-cupti.so`); `src/agent/common/` is shared with the ROCm Agent |
+| `rocm/` | Experimental Agent for HIP processes on rocprofiler-sdk (`libxprobe-rocm.so`) |
 
 ## Process identity and discovery
 
@@ -88,6 +89,9 @@ CPU sampling, syscall aggregation, and measurement graphs each have their own va
 - Activity timestamps normalize to `CLOCK_MONOTONIC` when runtime alignment is verified; otherwise GPU-only spans stay in the `cupti` clock and cross CPU/GPU subtraction fails with `CLOCK_ALIGNMENT_FAILED`.
 - NVTX ranges are routed either from startup (`NVTX_INJECTION64_PATH`) or by attaching the target's NVTX libraries when capture starts, which cannot name strings or domains registered before then; see [NVTX ranges](cupti-agent.md#nvtx-ranges).
 - Whole-graph CUDA Graph tracing requires the Agent at startup with `XPROBE_CUPTI_GRAPH_TRACE=1`, so it can trace every graph the target instantiates; see [CUDA Graph tracing](cupti-agent.md#cuda-graph-tracing).
+
+### HIP / rocprofiler-sdk (`rocm/`)
+An experimental second Agent records HIP calls, kernels, and copies of AMD GPU processes for `hip:` selectors. It uses the CUPTI Agent's control protocol, capture storage, and record format, so injection, decoding, correlation, and export are the same code. See [ROCm Agent](rocm-agent.md).
 
 ### Triage snapshot (`--triage`)
 Runs procfs `schedstat`, cgroup `cpu.stat`, CPU sampling, external Python sampling (when CPython), syscall aggregate, NVML device health, and CUDA kernel aggregate concurrently in one window. Each full inventory is written to its own artifact; rule-based `findings` in `xprobe/core/src/triage.rs` are optional hints over those summaries.

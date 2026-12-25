@@ -83,6 +83,10 @@ cuda:memcpy_start|memcpy_end[:kind=HtoD|DtoH|DtoD|HtoH|PtoP]
 cuda:memset_start|memset_end
 cuda:graph_start|graph_end
 cuda:nvtx_range_start|nvtx_range_end:[domain=NAME:]name~REGEX
+hip:runtime_api:<name>:entry|exit
+hip:launch_api:entry|exit
+hip:kernel_start|kernel_end[:name~REGEX]
+hip:memcpy_start|memcpy_end[:kind=HtoD|DtoH|DtoD|HtoH|PtoP]
 ```
 
 - **Host C/C++**: `symbol=` takes a full demangled C++ signature, including `::` and punctuation. Validation returns the mangled ELF name to attach (`symbol`) and `symbol_demangled`. Uprobes do not resolve Python frames.
@@ -102,6 +106,8 @@ cuda:nvtx_range_start|nvtx_range_end:[domain=NAME:]name~REGEX
 - **Kernel selectors that may miss**: `cuda.kernel_name` is the mangled symbol, cut at 127 bytes, so a kernel `name~` regex containing `::` or spaces, or anchored at the end (`gemm$`, `^.*gemm$`), usually matches nothing; `validate` and `measure` warn `KERNEL_SELECTOR_MAY_NOT_MATCH`. A kernel selector that matches nothing fails with `details.kernel_selector_hints`, selectors for the kernels the capture holds, or a hint with the `--aggregate` command that lists them. Selectors copied from `start_selector_hint` match cut names and do not warn.
 - **NVTX domains**: `domain=NAME:` before `name~` keeps ranges of one NVTX domain (`nvtxDomainCreateA`, NVTX3 C++ `domain`, the Python `nvtx` package's `domain=`); the domain name is shorter than 128 bytes and contains no `:`. Without it, ranges of every domain match. Ranges in the default domain have no `nvtx.domain`. The Agent filters by name only, so `--max-events` also counts ranges of that name in other domains.
 - **NVTX without a restart**: `measure` attaches to a running target's NVTX libraries when capture starts (`NVTX_ATTACHED_AFTER_START`). Ranges already open are not paired, strings registered and domains created earlier have no name (`NVTX_RANGES_UNNAMED` or default domain), and stripped NVTX v3 libraries cannot be found — start the target with `NVTX_INJECTION64_PATH` set to the Agent when you need those. Once the Agent routes a target's NVTX (at startup or online), it keeps its CUPTI subscriber for the process lifetime, so `torch.profiler` and Nsight cannot attach afterwards. See [NVTX ranges](cupti-agent.md#nvtx-ranges).
+
+- **HIP (experimental)**: `hip:` selectors measure AMD GPU processes on ROCm 7.0 or later through a separate Agent that release packages do not include yet. [ROCm Agent](rocm-agent.md) covers building it, how to attach, and its warnings.
 
 ## `validate`
 
