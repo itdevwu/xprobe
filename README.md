@@ -153,6 +153,7 @@ Full documentation: [English](https://docs.itdevwu.com/en/xprobe) · [中文](ht
 - [Agent integration](docs/agent-integration.md)
 - [Architecture](docs/architecture.md)
 - [CUPTI agent and injection](docs/cupti-agent.md)
+- [ROCm agent (experimental)](docs/rocm-agent.md)
 - [Benchmarks](docs/benchmarks.md)
 - [Compatibility](docs/compatibility.md)
 - [Datasets (Hugging Face)](https://huggingface.co/datasets/itdevwu/ai-optimizing-ai-infra)
