@@ -225,6 +225,10 @@ fmt-check:
 lint-commits range="origin/master..HEAD":
     gitlint --commits {{range}}
 
+# Known vulnerabilities in the locked dependencies (needs cargo-audit).
+audit:
+    cargo audit
+
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
 
