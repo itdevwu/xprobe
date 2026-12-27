@@ -172,6 +172,7 @@ test-release-live:
     just test-cupti-graph-trace-live-cuda12
     just test-nvtx-live-cuda12
     just test-cupti-live-cuda12-min
+    just test-short-capture-live-cuda12
     just test-injection-live-cuda12
     just test-multisource-live-cuda12
     just test-cupti-capture-stop
@@ -180,6 +181,7 @@ test-release-live:
     just test-cupti-graph-stress-live
     just test-cupti-graph-trace-live
     just test-nvtx-live
+    just test-short-capture-live
     just test-injection-live
     just test-multisource-live
     just test-trigger-live

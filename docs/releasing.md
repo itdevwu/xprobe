@@ -31,7 +31,7 @@ PYTORCH_ENV="$(mamba run -n xprobe-pytorch python -c 'import sys; print(sys.pref
   just test-release-live
 ```
 
-`environment-pytorch.yml` pins Python 3.11 + PyTorch + Triton + NumPy 1.x. `test-release-live` covers BPF/perf, CUDA 12 & 13 CUPTI, injection, NVTX, multi-source, triggers, external Python sampling, PyTorch, triage, and the GPU, aggregate, multiprocess, PyTorch, and CPU benchmarks (run `just benchmark-python-sampling` separately when Python sampling changed).
+`environment-pytorch.yml` pins Python 3.11 + PyTorch + Triton + NumPy 1.x. `test-release-live` covers BPF/perf, CUDA 12 & 13 CUPTI, short captures, injection, NVTX, multi-source, triggers, external Python sampling, PyTorch, triage, and the GPU, aggregate, multiprocess, PyTorch, and CPU benchmarks (run `just benchmark-python-sampling` separately when Python sampling changed).
 
 ## 3. Package and test locally
 
