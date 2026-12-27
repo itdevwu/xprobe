@@ -137,7 +137,12 @@ pub(crate) fn cleanup_failed_arm(
         .socket
         .as_deref()
         .expect("managed activation has a socket");
-    match cupti::close(path, request.timeout, &request.options.session_id, 0) {
+    match cupti::close(
+        path,
+        stop_io_timeout(request),
+        &request.options.session_id,
+        0,
+    ) {
         Ok(_) => Err(failure),
         Err(cleanup) => Err(CommandFailure::new(
             ErrorCode::CleanupFailed,
@@ -435,6 +440,14 @@ pub(crate) fn resolve_agent_path(
     })
 }
 
+/// How long to wait for the Agent's reply to STOP or CLOSE. `--timeout-ms`
+/// bounds the measurement; stopping takes the Agent about 0.2 s after that,
+/// and up to 5 s for each of two flushes while CUPTI delivers slowly. Hanging
+/// up earlier loses the capture.
+fn stop_io_timeout(request: &LiveMeasureRequest) -> Duration {
+    request.timeout.max(Duration::from_secs(15))
+}
+
 /// Reads without progress before a stopped ring's unread tail is lost.
 const RING_DRAIN_RETRIES: u32 = 8;
 const RING_DRAIN_PAUSE: Duration = Duration::from_millis(2);
@@ -450,6 +463,7 @@ pub(crate) fn stop_cupti_agent(
         .socket
         .clone()
         .expect("armed CUPTI agent has a socket");
+    let timeout = stop_io_timeout(request);
     let session = request.options.session_id.as_str();
     let failure = |error: cupti::CuptiSnapshotError| {
         CommandFailure::new(ErrorCode::CleanupFailed, error.to_string(), true)
@@ -459,19 +473,9 @@ pub(crate) fn stop_cupti_agent(
     // A ring reply ends at its first gap, so stop without closing, read the
     // rest, and close only after every record was read.
     let capture = if collection.managed_agent && !request.ring {
-        cupti::close(
-            &socket,
-            request.timeout,
-            session,
-            collection.cuda_record_offset,
-        )
+        cupti::close(&socket, timeout, session, collection.cuda_record_offset)
     } else {
-        cupti::stop(
-            &socket,
-            request.timeout,
-            session,
-            collection.cuda_record_offset,
-        )
+        cupti::stop(&socket, timeout, session, collection.cuda_record_offset)
     }
     .map_err(failure)?;
     append_cuda_capture(collection, capture)?;
@@ -493,8 +497,7 @@ pub(crate) fn stop_cupti_agent(
                 collection.cuda_record_offset = taken;
                 break;
             }
-            let rest =
-                cupti::snapshot(&socket, request.timeout, session, before).map_err(failure)?;
+            let rest = cupti::snapshot(&socket, timeout, session, before).map_err(failure)?;
             append_cuda_capture(collection, rest)?;
             if collection.cuda_record_offset == before {
                 stalled += 1;
@@ -504,13 +507,8 @@ pub(crate) fn stop_cupti_agent(
             }
         }
         if collection.managed_agent {
-            let closed = cupti::close(
-                &socket,
-                request.timeout,
-                session,
-                collection.cuda_record_offset,
-            )
-            .map_err(failure)?;
+            let closed = cupti::close(&socket, timeout, session, collection.cuda_record_offset)
+                .map_err(failure)?;
             append_cuda_capture(collection, closed)?;
         }
     }
