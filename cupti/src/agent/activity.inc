@@ -5,11 +5,7 @@ static void CUPTIAPI activity_buffer_requested(uint8_t **buffer, size_t *size,
                                                size_t *maximum_records)
 {
     void *memory = NULL;
-    size_t buffer_size =
-        atomic_load_explicit(&small_activity_buffers, memory_order_relaxed) != 0
-            ? XPROBE_CUPTI_GRAPH_ACTIVITY_BUFFER_SIZE
-            : XPROBE_CUPTI_ACTIVITY_BUFFER_SIZE;
-    int result = posix_memalign(&memory, 8U, buffer_size);
+    int result = posix_memalign(&memory, 8U, XPROBE_CUPTI_ACTIVITY_BUFFER_SIZE);
 
     if (result != 0) {
         *buffer = NULL;
@@ -18,7 +14,7 @@ static void CUPTIAPI activity_buffer_requested(uint8_t **buffer, size_t *size,
         return;
     }
     *buffer = memory;
-    *size = buffer_size;
+    *size = XPROBE_CUPTI_ACTIVITY_BUFFER_SIZE;
     *maximum_records = 0U;
     atomic_fetch_add_explicit(&requested_buffers, 1U, memory_order_relaxed);
     atomic_fetch_add_explicit(&outstanding_buffers, 1, memory_order_relaxed);

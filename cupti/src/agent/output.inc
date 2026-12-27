@@ -519,7 +519,7 @@ static int flush_activity_pass(int forced, int allow_empty_flush)
     uint64_t completed_before_flush = atomic_load_explicit(progress, memory_order_acquire);
 
     if (forced != 0) {
-        if (flush_forced_with_graph_tracing_off(&result, 1) == 0) {
+        if (flush_forced_with_graph_tracing_off(&result) == 0) {
             fprintf(stderr, "xprobe CUPTI: graph tracing stayed on for a graph being "
                             "instantiated; activity still running at STOP is not "
                             "recorded\n");

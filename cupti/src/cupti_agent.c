@@ -92,8 +92,10 @@ extern CUptiResult CUPTIAPI cuptiNvtxInitialize2(void *get_export_table);
 /* Per recv/send on a control connection. */
 #define XPROBE_CUPTI_CLIENT_IO_TIMEOUT_S 30
 #define XPROBE_CUPTI_DEFAULT_RECORD_CAPACITY 100000U
-#define XPROBE_CUPTI_ACTIVITY_BUFFER_SIZE (8U * 1024U * 1024U)
-#define XPROBE_CUPTI_GRAPH_ACTIVITY_BUFFER_SIZE (128U * 1024U)
+/* About 150 kernels. A default flush returns only buffers whose records are
+ * all complete, so on a GPU that is never idle records wait until their
+ * buffer is full. */
+#define XPROBE_CUPTI_ACTIVITY_BUFFER_SIZE (32U * 1024U)
 #define XPROBE_CUPTI_CLOCK_MARGIN_NS 1000000000U
 /* Launch API entries a snapshot's clock check compares kernels with. */
 #define XPROBE_CUPTI_LAUNCH_SAMPLES 64U
@@ -299,11 +301,7 @@ static _Thread_local int graph_trace_instantiating;
 /* A forced flush with graph tracing on corrupted the target's heap (CUDA
  * 12.9 after about 12 million launches, CUDA 13.3 within minutes when
  * another process shared the GPU), so only STOP forces a flush, after
- * tracing is off. A default flush returns only buffers whose records are all
- * complete, and under a replay loop the buffer being written always holds a
- * running graph; graph captures use small buffers that fill within about
- * 0.1 s, so a snapshot's default flush returns them. */
-static _Atomic int small_activity_buffers;
+ * tracing is off. */
 /* This capture asked for kernel records; set at ARM, kept through STOP. */
 static _Atomic int capture_wants_kernels;
 static char output_path[PATH_MAX];
@@ -387,7 +385,7 @@ static void prepare_nvtx_libraries(void);
 static int request_needs_nvtx(const struct xprobe_cupti_control_request *request);
 static void release_prepared_nvtx(void);
 static int capture_needs_record_kind(uint32_t first_kind, uint32_t second_kind);
-static int flush_forced_with_graph_tracing_off(CUptiResult *result, int mark_forced);
+static int flush_forced_with_graph_tracing_off(CUptiResult *result);
 
 #include "agent/capture.inc"
 #include "agent/nvtx_names.inc"

@@ -131,6 +131,10 @@ impl LiveEvaluator for SingleEdge<'_> {
 
 type HostCaptureHandle = JoinHandle<Result<HostCaptureResult, CommandFailure>>;
 pub(crate) const SNAPSHOT_QUIET_PERIOD: Duration = Duration::from_millis(100);
+/// Pause between two looks at a running capture. A snapshot makes the target
+/// flush CUPTI; without a pause, targets that launch short kernels ran at a
+/// tenth of their speed.
+const POLL_PAUSE: Duration = Duration::from_millis(10);
 
 pub(crate) struct HostCollectors {
     pub(crate) cancelled: Arc<AtomicBool>,
@@ -266,9 +270,7 @@ fn run_live_loop<E: LiveEvaluator>(
         } else if collection.collection_end.is_some_and(|end| now >= end) {
             SessionStatus::Completed
         } else {
-            if duration_only || collection.socket.is_none() {
-                thread::sleep(Duration::from_millis(10));
-            }
+            thread::sleep(POLL_PAUSE);
             continue;
         };
         collection.collectors.cancel();

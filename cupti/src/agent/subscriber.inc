@@ -117,7 +117,6 @@ static int stop_graph_trace_capture(void)
     }
     result = graph_trace_use_locked(-1);
     graph_trace_capture = 0;
-    atomic_store_explicit(&small_activity_buffers, 0, memory_order_relaxed);
     (void)pthread_mutex_unlock(&graph_trace_mutex);
     if (result != CUPTI_SUCCESS) {
         report_cupti_error("cuptiActivityDisable(GRAPH_TRACE)", result);
@@ -130,7 +129,7 @@ static int stop_graph_trace_capture(void)
  * instantiate call turns it on meanwhile: a forced flush with graph tracing
  * on corrupts memory. Waits up to 1 s for instantiate calls in progress;
  * returns 0 without flushing if they keep tracing on. */
-static int flush_forced_with_graph_tracing_off(CUptiResult *result, int mark_forced)
+static int flush_forced_with_graph_tracing_off(CUptiResult *result)
 {
     uint64_t now_ns = 0U;
     uint64_t deadline_ns;
@@ -138,7 +137,7 @@ static int flush_forced_with_graph_tracing_off(CUptiResult *result, int mark_for
     /* Marked only once the forced flush runs: buffers delivered while
      * waiting are ordinary ones. The caller clears the mark. */
     if (atomic_load_explicit(&graph_trace_startup, memory_order_acquire) == 0) {
-        atomic_store_explicit(&forced_flush_active, mark_forced, memory_order_release);
+        atomic_store_explicit(&forced_flush_active, 1, memory_order_release);
         *result = cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
         return 1;
     }
@@ -151,7 +150,7 @@ static int flush_forced_with_graph_tracing_off(CUptiResult *result, int mark_for
             return 0;
         }
         if (graph_trace_users == 0 && graph_trace_stuck_on == 0) {
-            atomic_store_explicit(&forced_flush_active, mark_forced, memory_order_release);
+            atomic_store_explicit(&forced_flush_active, 1, memory_order_release);
             *result = cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
             (void)pthread_mutex_unlock(&graph_trace_mutex);
             return 1;
@@ -672,17 +671,6 @@ static int start_graph_trace_capture(void)
 {
     CUptiResult result;
 
-    atomic_store_explicit(&small_activity_buffers, 1, memory_order_relaxed);
-    /* Hand back the buffers CUPTI already holds, which may be large, so
-     * graph records go to small ones. Forcing is safe only with graph tracing
-     * and kernel activity off. */
-    if ((enabled_activity_mask & XPROBE_CUPTI_ACTIVITY_KERNEL) == 0U &&
-        flush_forced_with_graph_tracing_off(&result, 0) != 0) {
-        if (result != CUPTI_SUCCESS) {
-            report_cupti_error("cuptiActivityFlushAll", result);
-            return XPROBE_CUPTI_AGENT_CUPTI_ERROR;
-        }
-    }
     if (pthread_mutex_lock(&graph_trace_mutex) != 0) {
         remember_output_error();
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;

@@ -93,6 +93,14 @@ test-cupti-capture-stop image=cuda13_devel_image:
 test-cupti-capture-stop-cuda12:
     just test-cupti-capture-stop "{{cuda12_devel_image}}"
 
+# Short and polled captures on a busy GPU: --timeout-ms below STOP's own time,
+# the target's speed while --samples polls it, and a GPU that is never idle.
+test-short-capture-live: build
+    python3 tests/integration/test_short_capture.py "{{cuda13_devel_image}}"
+
+test-short-capture-live-cuda12: build
+    python3 tests/integration/test_short_capture.py "{{cuda12_devel_image}}"
+
 test-injection-live: build
     python3 tests/integration/test_inject.py "{{cuda13_devel_image}}"
 
