@@ -21,6 +21,7 @@ static void CUPTIAPI activity_buffer_requested(uint8_t **buffer, size_t *size,
     *size = buffer_size;
     *maximum_records = 0U;
     atomic_fetch_add_explicit(&requested_buffers, 1U, memory_order_relaxed);
+    atomic_fetch_add_explicit(&outstanding_buffers, 1, memory_order_relaxed);
 }
 
 /* Mark the start record of an activity still running at STOP; see
@@ -427,6 +428,7 @@ static void CUPTIAPI activity_buffer_completed(CUcontext context, uint32_t strea
     atomic_fetch_sub_explicit(&capture_writers, 1, memory_order_seq_cst);
     free(buffer);
     atomic_fetch_add_explicit(&completed_buffers, 1U, memory_order_release);
+    atomic_fetch_sub_explicit(&outstanding_buffers, 1, memory_order_release);
 }
 
 static void read_activity_buffer(CUcontext context, uint32_t stream_id, uint8_t *buffer,
@@ -564,7 +566,8 @@ static void read_activity_buffer(CUcontext context, uint32_t stream_id, uint8_t 
 /*
  * Wait after a flush until `progress` grows and then holds for 100 ms, or,
  * when `allow_empty_flush`, until `empty_wait_ns` pass without it growing.
- * CUPTI delivers flushed buffers on its own thread.
+ * CUPTI delivers flushed buffers on its own thread. Once it holds none, 100 ms
+ * are enough to tell that nothing more comes.
  */
 static int wait_for_activity_buffers(const _Atomic uint64_t *progress,
                                      uint64_t completed_before_flush,
@@ -574,7 +577,7 @@ static int wait_for_activity_buffers(const _Atomic uint64_t *progress,
     struct timespec now;
     struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
     uint64_t deadline_ns;
-    uint64_t empty_deadline_ns;
+    uint64_t started_ns;
     uint64_t quiet_since_ns = 0U;
     uint64_t previous_completed = 0U;
 
@@ -582,10 +585,8 @@ static int wait_for_activity_buffers(const _Atomic uint64_t *progress,
         fprintf(stderr, "xprobe CUPTI: clock_gettime failed: %s\n", strerror(errno));
         return XPROBE_CUPTI_AGENT_OUTPUT_ERROR;
     }
-    deadline_ns = (uint64_t)now.tv_sec * 1000000000U + (uint64_t)now.tv_nsec +
-                  5000000000U;
-    empty_deadline_ns = (uint64_t)now.tv_sec * 1000000000U +
-                        (uint64_t)now.tv_nsec + empty_wait_ns;
+    started_ns = (uint64_t)now.tv_sec * 1000000000U + (uint64_t)now.tv_nsec;
+    deadline_ns = started_ns + 5000000000U;
 
     for (;;) {
         uint64_t completed = atomic_load_explicit(progress, memory_order_acquire);
@@ -609,7 +610,10 @@ static int wait_for_activity_buffers(const _Atomic uint64_t *progress,
         previous_completed = completed;
 
         if (allow_empty_flush != 0 && completed == completed_before_flush &&
-            now_ns >= empty_deadline_ns) {
+            now_ns - started_ns >=
+                (atomic_load_explicit(&outstanding_buffers, memory_order_acquire) <= 0
+                     ? 100000000U
+                     : empty_wait_ns)) {
             return XPROBE_CUPTI_AGENT_READY;
         }
 

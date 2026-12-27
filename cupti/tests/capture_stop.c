@@ -358,6 +358,43 @@ static void stop_keeps_a_capture_full(void)
     assert(pthread_join(callback, NULL) == 0);
 }
 
+/* CUPTI returns nothing after STOP's flush. STOP waits for a buffer it still
+ * holds, and is quick once it holds none. */
+static uint64_t time_stop(void)
+{
+    struct xprobe_cupti_control_request request =
+        request_for(XPROBE_CUPTI_GPU_KERNEL_START, XPROBE_CUPTI_GPU_KERNEL_END);
+    uint64_t before;
+    uint64_t after;
+
+    assert(arm_capture(&request) == XPROBE_CUPTI_AGENT_READY);
+    assert(monotonic_timestamp_ns(&before) == XPROBE_CUPTI_AGENT_READY);
+    assert(stop_capture() == XPROBE_CUPTI_AGENT_READY);
+    assert(monotonic_timestamp_ns(&after) == XPROBE_CUPTI_AGENT_READY);
+    return after - before;
+}
+
+static void stop_waits_only_for_held_buffers(void)
+{
+    uint8_t *buffer;
+    size_t size;
+    size_t maximum_records;
+    uint64_t none_held = time_stop();
+    uint64_t one_held;
+
+    activity_buffer_requested(&buffer, &size, &maximum_records);
+    assert(buffer != NULL);
+    one_held = time_stop();
+    /* It outlives its capture and still counts as returned. */
+    buffer_completed(NULL, 0U, buffer, size, 0U);
+    assert(atomic_load(&outstanding_buffers) == 0);
+    if (none_held > 800000000U || one_held < 1000000000U) {
+        fprintf(stderr, "STOP took %llu ns with no buffer held and %llu ns with one\n",
+                (unsigned long long)none_held, (unsigned long long)one_held);
+        exit(1);
+    }
+}
+
 int main(void)
 {
 #if CUPTI_API_VERSION < 130000
@@ -370,6 +407,7 @@ int main(void)
     a_failed_arm_can_be_answered(XPROBE_CUPTI_CAPTURE_AGGREGATE);
     a_failed_arm_can_be_answered(XPROBE_CUPTI_CAPTURE_RING);
     stop_keeps_a_capture_full();
+    stop_waits_only_for_held_buffers();
     puts("capture stop: ok");
     /* The Agent was never started, so nothing is left to clean up. */
     return 0;

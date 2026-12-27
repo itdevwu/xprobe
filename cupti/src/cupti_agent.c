@@ -215,6 +215,8 @@ static _Atomic uint64_t kept_while_stopping;
 static _Atomic uint64_t unknown_records;
 static _Atomic uint64_t requested_buffers;
 static _Atomic uint64_t completed_buffers;
+/* Buffers CUPTI holds now, across captures. */
+static _Atomic int64_t outstanding_buffers;
 static _Atomic int agent_status = XPROBE_CUPTI_AGENT_UNAVAILABLE;
 static _Atomic int capture_state = XPROBE_CUPTI_CAPTURE_IDLE;
 static _Atomic int stop_reason = XPROBE_CUPTI_STOP_NONE;
